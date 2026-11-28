@@ -52,6 +52,7 @@ name = "bismuth-kernel"
 version = "0.0.0"
 dependencies = [
  "bismuth-acpi",
+ "bismuth-apic",
  "bismuth-descriptors",
  "bismuth-elf",
  "bismuth-frames",
@@ -86,6 +87,7 @@ name = "xtask"
 version = "0.0.0"
 dependencies = [
  "bismuth-acpi",
+ "bismuth-apic",
  "bismuth-descriptors",
  "bismuth-elf",
  "bismuth-frames",

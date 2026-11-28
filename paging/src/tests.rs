@@ -164,8 +164,16 @@ fn walk(memory: &Memory, address: u64) -> Found {
             );
             table = entry & ADDRESS;
         } else {
+            // Present, maybe writable and no-execute, and either both
+            // caching bits (write-through and cache-disable, bits 3 and 4)
+            // or neither; never PAT (bit 7) or anything else.
+            let caching = entry & 0b1_1000;
+            assert!(
+                caching == 0 || caching == 0b1_1000,
+                "page entry {entry:#x} for {address:#x}"
+            );
             assert_eq!(
-                entry & !(ADDRESS | WRITABLE | NO_EXECUTE),
+                entry & !(ADDRESS | WRITABLE | NO_EXECUTE | caching),
                 PRESENT,
                 "page entry {entry:#x} for {address:#x}"
             );
@@ -804,6 +812,8 @@ struct Model {
     tables: BTreeSet<(u8, u64)>,
     /// The virtual address of every 2 MiB page.
     large: BTreeSet<u64>,
+    /// Every 4 KiB page mapped uncached; the rest are write-back.
+    uncached: BTreeSet<u64>,
     frames_left: u64,
 }
 
@@ -891,6 +901,7 @@ impl Model {
         physical: u64,
         length: u64,
         permissions: Permissions,
+        caching: Caching,
     ) -> Result<(), Error> {
         if !start.is_multiple_of(PAGE)
             || !physical.is_multiple_of(PAGE)
@@ -922,6 +933,9 @@ impl Model {
                 self.table(level, low)?;
             }
             self.pages.insert(page, (physical + i * PAGE, permissions));
+            if caching == Caching::Uncached {
+                self.uncached.insert(page);
+            }
         }
         Ok(())
     }
@@ -931,6 +945,32 @@ impl Model {
             Some(&(physical, permissions)) => Found::Page(physical, permissions),
             None => Found::Unmapped,
         }
+    }
+
+    /// What [`translate_caching`] must say about `page`'s caching: nothing
+    /// if it is not mapped, else uncached if it was mapped so.
+    fn expected_caching(&self, page: u64) -> Option<Option<Caching>> {
+        self.pages.get(&page)?;
+        Some(Some(if self.uncached.contains(&page) {
+            Caching::Uncached
+        } else {
+            Caching::WriteBack
+        }))
+    }
+}
+
+/// Checks that [`translate_caching`] reports `page`'s caching as `model`
+/// expects, and, for a 4 KiB page, that its entry's bits say the same.
+fn assert_caching(memory: &mut Memory, model: &Model, page: u64) {
+    let root = memory.root();
+    let expected = model.expected_caching(page);
+    assert_eq!(
+        translate_caching(memory, root, page).map(|(_, _, caching)| caching),
+        expected,
+        "{page:#x}"
+    );
+    if expected.is_some() && !model.large.contains(&(page & !(LARGE - 1))) {
+        assert_eq!(Some(walked_caching(memory, page)), expected, "{page:#x}");
     }
 }
 
@@ -962,6 +1002,7 @@ fn random_mappings_match_the_model() {
             pages: BTreeMap::new(),
             tables: BTreeSet::new(),
             large: BTreeSet::new(),
+            uncached: BTreeSet::new(),
             frames_left: frames,
         };
         for _ in 0..100 {
@@ -996,14 +1037,35 @@ fn random_mappings_match_the_model() {
                 write: random.below(2) == 0,
                 execute: random.below(2) == 0,
             };
+            // One in three uncached, through `map_with_caching`; the rest
+            // through `map` itself, which writes write-back.
+            let caching = if random.below(3) == 0 {
+                Caching::Uncached
+            } else {
+                Caching::WriteBack
+            };
 
-            let expected = model.map(start, physical, length, permissions);
+            let expected = model.map(start, physical, length, permissions, caching);
             let root = memory.root();
-            let actual = map(&mut memory, root, start, physical, length, permissions);
+            let actual = match caching {
+                Caching::WriteBack => map(&mut memory, root, start, physical, length, permissions),
+                Caching::Uncached => map_with_caching(
+                    &mut memory,
+                    root,
+                    start,
+                    physical,
+                    length,
+                    permissions,
+                    caching,
+                ),
+            };
             assert_eq!(
                 actual, expected,
-                "map({start:#x}, {physical:#x}, {length:#x}, {permissions:?})"
+                "map({start:#x}, {physical:#x}, {length:#x}, {permissions:?}, {caching:?})"
             );
+            if caching == Caching::Uncached {
+                *outcomes.entry("uncached").or_default() += 1;
+            }
             assert_eq!(memory.taken(), model.tables.len());
             *outcomes.entry(outcome(actual)).or_default() += 1;
 
@@ -1016,6 +1078,7 @@ fn random_mappings_match_the_model() {
                     if canonical(page) {
                         assert_eq!(walk(&memory, page), model.expected(page), "{page:#x}");
                         assert_translates_as_walked(&mut memory, page);
+                        assert_caching(&mut memory, &model, page);
                     }
                 }
             }
@@ -1023,7 +1086,9 @@ fn random_mappings_match_the_model() {
         for &page in model.pages.keys() {
             assert_eq!(walk(&memory, page), model.expected(page), "{page:#x}");
             assert_translates_as_walked(&mut memory, page);
+            assert_caching(&mut memory, &model, page);
         }
+        *outcomes.entry("uncached pages").or_default() += model.uncached.len() as u32;
     }
     // Every outcome of either kind of mapping must be common, or the test
     // explores too little: all but a table in the way, which only 2 MiB
@@ -1045,6 +1110,8 @@ fn random_mappings_match_the_model() {
         "large already mapped",
         "large table in the way",
         "large out of frames",
+        "uncached",
+        "uncached pages",
     ] {
         let count = outcomes.get(name).copied().unwrap_or(0);
         assert!(count >= 20, "{name}: {outcomes:?}");
@@ -1247,6 +1314,259 @@ fn follows_large_pages_on_the_way() {
     // A page-size bit in a top-level entry is reserved: not a 512 GiB page.
     memory.frames[0][1] = (BASE + PAGE) | 1 << 7 | WRITABLE | PRESENT;
     assert_eq!(translate(&mut memory, root, 1 << 39), None);
+}
+
+/// Page-level write-through and cache-disable, bits 3 and 4 of an entry
+/// that maps a 4 KiB page (SDM vol. 3A ch. 4, the table "Format of a
+/// Page-Table Entry that Maps a 4-KByte Page").
+const PWT: u64 = 1 << 3;
+const PCD: u64 = 1 << 4;
+/// PAT, bit 7 of an entry that maps a 4 KiB page.
+const PAT_4K: u64 = 1 << 7;
+/// PAT, bit 12 of an entry that maps a 2 MiB page.
+const PAT_2M: u64 = 1 << 12;
+
+/// The raw entry that maps the 4 KiB page at `address`, found by division
+/// as [`walk`] does, or `None` if a table on the way is missing.
+fn page_entry(memory: &Memory, address: u64) -> Option<u64> {
+    let page_number = (address % (1 << 48)) / PAGE;
+    let indices = [
+        page_number / (512 * 512 * 512),
+        page_number / (512 * 512) % 512,
+        page_number / 512 % 512,
+        page_number % 512,
+    ];
+    let mut table = memory.root();
+    for index in &indices[..3] {
+        let entry = memory.frame(table)[*index as usize];
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        table = entry & ADDRESS;
+    }
+    Some(memory.frame(table)[indices[3] as usize])
+}
+
+/// What the page entry at `address` says about caching, read from its
+/// bits as the SDM gives them: PWT and PCD both clear, PAT clear, is
+/// write-back; both set, PAT clear, uncached; anything else neither.
+fn walked_caching(memory: &Memory, address: u64) -> Option<Caching> {
+    let entry = page_entry(memory, address)?;
+    match entry & (PWT | PCD | PAT_4K) {
+        0 => Some(Caching::WriteBack),
+        bits if bits == PWT | PCD => Some(Caching::Uncached),
+        _ => None,
+    }
+}
+
+#[test]
+fn uncached_page_entries_are_the_ones_worked_out_by_hand() {
+    let device = 0xFFFF_8080_0000_0000;
+    let mut memory = Memory::new(100);
+    let root = memory.root();
+    assert_eq!(
+        map_with_caching(
+            &mut memory,
+            root,
+            device,
+            0xFEE0_0000,
+            PAGE,
+            READ_WRITE,
+            Caching::Uncached
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        map_with_caching(
+            &mut memory,
+            root,
+            device + PAGE,
+            0xFEC0_0000,
+            PAGE,
+            READ_EXECUTE,
+            Caching::Uncached
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        map_with_caching(
+            &mut memory,
+            root,
+            device + 2 * PAGE,
+            0x1234_5000,
+            PAGE,
+            READ_WRITE,
+            Caching::WriteBack
+        ),
+        Ok(())
+    );
+    // Frames 1, 2 and 3 are the directory-pointer table, the directory and
+    // the last-level table; top-level entry 257, then index 0 below it.
+    assert_eq!(memory.taken(), 3);
+    assert_eq!(memory.frames[0][257], (BASE + PAGE) | PRESENT | WRITABLE);
+    assert_eq!(memory.frames[1][0], (BASE + 2 * PAGE) | PRESENT | WRITABLE);
+    assert_eq!(memory.frames[2][0], (BASE + 3 * PAGE) | PRESENT | WRITABLE);
+    let table = memory.frame(BASE + 3 * PAGE);
+    // Address, present, writable, write-through, cache-disable, no-execute.
+    assert_eq!(table[0], 0x8000_0000_FEE0_001B);
+    // Address, present, write-through, cache-disable: read and run.
+    assert_eq!(table[1], 0x0000_0000_FEC0_0019);
+    // Write-back is what `map` writes: no caching bit.
+    assert_eq!(table[2], 0x8000_0000_1234_5003);
+    assert_eq!(table[3..], [0; 509]);
+    assert_eq!(walk(&memory, device), Found::Page(0xFEE0_0000, READ_WRITE));
+    assert_eq!(walked_caching(&memory, device), Some(Caching::Uncached));
+    assert_eq!(
+        walked_caching(&memory, device + 2 * PAGE),
+        Some(Caching::WriteBack)
+    );
+}
+
+#[test]
+fn map_writes_what_write_back_caching_writes() {
+    let mut plain = Memory::new(100);
+    let mut chosen = Memory::new(100);
+    let root = plain.root();
+    for (i, permissions) in [READ, READ_WRITE, READ_EXECUTE, ALL]
+        .into_iter()
+        .enumerate()
+    {
+        let address = 0x7000_0000 + i as u64 * 3 * PAGE;
+        let physical = 0x9000_0000 + i as u64 * PAGE;
+        let mapped = map(&mut plain, root, address, physical, 3 * PAGE, permissions);
+        let with = map_with_caching(
+            &mut chosen,
+            root,
+            address,
+            physical,
+            3 * PAGE,
+            permissions,
+            Caching::WriteBack,
+        );
+        assert_eq!((mapped, with), (Ok(()), Ok(())));
+    }
+    assert_eq!(plain.frames, chosen.frames);
+}
+
+#[test]
+fn an_uncached_mapping_is_refused_as_map_refuses() {
+    for (virtual_start, physical_start, length) in [
+        (0x1001, 0x1000, PAGE),
+        (0x1000, 0x1000, 0),
+        (0x0000_7FFF_FFFF_F000, 0, 2 * PAGE),
+        (0x0000_8000_0000_0000, 0, PAGE),
+        (0x1000, (1 << 52) - PAGE, 2 * PAGE),
+    ] {
+        let mut memory = Memory::new(100);
+        let root = memory.root();
+        let result = map_with_caching(
+            &mut memory,
+            root,
+            virtual_start,
+            physical_start,
+            length,
+            READ_WRITE,
+            Caching::Uncached,
+        );
+        assert_eq!(
+            result,
+            Err(refused(virtual_start, physical_start, length)),
+            "{virtual_start:#x} {physical_start:#x} {length:#x}"
+        );
+        assert_eq!(memory.taken(), 0);
+        assert_eq!(memory.frames[0], [0; 512]);
+    }
+    // A page already mapped, whatever caching it was mapped with.
+    let mut memory = Memory::new(100);
+    map_pages(&mut memory, 0x5000, 0x1000, 1, READ);
+    let root = memory.root();
+    assert_eq!(
+        map_with_caching(
+            &mut memory,
+            root,
+            0x4000,
+            0x8000,
+            2 * PAGE,
+            READ,
+            Caching::Uncached
+        ),
+        Err(Error::AlreadyMapped(0x5000))
+    );
+    // The page before it is mapped, uncached; the one refused is as it was.
+    assert_eq!(walked_caching(&memory, 0x4000), Some(Caching::Uncached));
+    assert_eq!(walked_caching(&memory, 0x5000), Some(Caching::WriteBack));
+    assert_eq!(walk(&memory, 0x5000), Found::Page(0x1000, READ));
+}
+
+#[test]
+fn translate_reports_a_pages_caching_and_ignores_it_for_the_rest() {
+    let (mut memory, on_the_way) = lone();
+    let root = memory.root();
+    let (frame, index) = on_the_way[3];
+    assert_eq!(
+        translate_caching(&mut memory, root, LONE + 5),
+        Some((0x9_8005, ALL, Some(Caching::WriteBack)))
+    );
+    // Each pattern of the three caching bits: only none and PWT with PCD
+    // are choices the library writes; `translate` sees the same page
+    // whatever they are.
+    for (bits, caching) in [
+        (0, Some(Caching::WriteBack)),
+        (PWT | PCD, Some(Caching::Uncached)),
+        (PWT, None),
+        (PCD, None),
+        (PAT_4K, None),
+        (PAT_4K | PWT | PCD, None),
+    ] {
+        memory.frames[frame][index] = (memory.frames[frame][index] & !(PWT | PCD | PAT_4K)) | bits;
+        assert_eq!(
+            translate_caching(&mut memory, root, LONE + 5),
+            Some((0x9_8005, ALL, caching)),
+            "{bits:#x}"
+        );
+        assert_eq!(
+            translate(&mut memory, root, LONE + 5),
+            Some((0x9_8005, ALL)),
+            "{bits:#x}"
+        );
+    }
+    // Caching bits in an upper-level entry say how that level's table is
+    // read, not the page: the page's own bits decide.
+    memory.frames[frame][index] = (memory.frames[frame][index] & !(PWT | PCD | PAT_4K)) | PWT | PCD;
+    for &(frame, index) in &on_the_way[..3] {
+        memory.frames[frame][index] |= PWT | PCD;
+    }
+    assert_eq!(
+        translate_caching(&mut memory, root, LONE),
+        Some((0x9_8000, ALL, Some(Caching::Uncached)))
+    );
+    assert_eq!(translate_caching(&mut memory, root, LONE + PAGE), None);
+}
+
+#[test]
+fn translate_reports_a_large_pages_caching_from_its_own_pat_bit() {
+    let mut memory = Memory::new(100);
+    let root = memory.root();
+    assert_eq!(
+        map_large(&mut memory, root, 0x4000_0000, 0x60_0000, LARGE, READ),
+        Ok(())
+    );
+    assert_eq!(
+        translate_caching(&mut memory, root, 0x4000_1234),
+        Some((0x60_1234, READ, Some(Caching::WriteBack)))
+    );
+    // The directory is frame 2; bit 12 is PAT in a 2 MiB page's entry, bit
+    // 7 its page size.
+    memory.frames[2][0] |= PAT_2M;
+    assert_eq!(
+        translate_caching(&mut memory, root, 0x4000_1234),
+        Some((0x60_1234, READ, None))
+    );
+    memory.frames[2][0] = (memory.frames[2][0] & !PAT_2M) | PWT | PCD;
+    assert_eq!(
+        translate_caching(&mut memory, root, 0x4000_1234),
+        Some((0x60_1234, READ, Some(Caching::Uncached)))
+    );
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! Deliberate faults, for the boot test: with one of the kernel's `fault-*`
-//! features on, the kernel makes that fault once its tables are loaded and
-//! it has read the hand-off structure and checked the map of physical
-//! memory, and the test checks the kernel's own report of it. Each one that
+//! features on, the kernel makes that fault once its tables are loaded, it
+//! has read the hand-off structure, checked the map of physical memory,
+//! read the ACPI tables, set up its free memory, switched to its own
+//! address table and mapped the local interrupt controller, so every fault
+//! is taken on the kernel's own table, and the test checks the kernel's own
+//! report of it. Each one that
 //! is about a page's permissions shows the processor enforcing what the
 //! boot stage mapped. With no such feature on, [`make_if_asked`] does
 //! nothing.
@@ -35,6 +38,8 @@ pub struct Targets<'a> {
     pub frame: u64,
     /// A 2 MiB block inside the reach that holds no memory, if any.
     pub hole: Option<u64>,
+    /// Where the local interrupt controller's registers are mapped.
+    pub device: u64,
 }
 
 /// Makes the fault the build's `fault-*` feature asks for, if any.
@@ -42,8 +47,10 @@ pub fn make_if_asked(targets: &Targets) {
     if cfg!(feature = "fault-run-map")
         && let Ok(address) = targets.physical.address(targets.frame, 8)
     {
-        // SAFETY: the frame is free memory the proof has just written and
-        // restored through the map; `ret` (0xC3) goes in its first byte.
+        // SAFETY: the frame is free memory the proof wrote and restored
+        // through the map; the tracker has it free (the leak test
+        // freed every frame it took), so nothing holds it. `ret`
+        // (0xC3) goes in its first byte.
         let written = unsafe { targets.physical.write_u64(targets.frame, 0xC3) };
         if written.is_ok() {
             // SAFETY: the map is never executable, so fetching from it
@@ -64,6 +71,22 @@ pub fn make_if_asked(targets: &Targets) {
             asm!("mov {}, qword ptr [{}]", out(reg) _, in(reg) address,
                 options(nostack, readonly));
         }
+    }
+    if cfg!(feature = "fault-read-lower") {
+        // SAFETY: the free frame's physical address, read as a lower-half
+        // address: the firmware mapped it to itself, but the kernel's own
+        // table maps nothing in the lower half, so the read raises #PF;
+        // only the declared output register could change.
+        unsafe {
+            asm!("mov {}, qword ptr [{}]", out(reg) _, in(reg) targets.frame,
+                options(nostack, readonly));
+        }
+    }
+    if cfg!(feature = "fault-run-device") {
+        // SAFETY: device mappings are never executable, so fetching from
+        // the local interrupt controller's page raises #PF before anything
+        // is read from it; the handler never returns.
+        unsafe { asm!("call {}", in(reg) targets.device) }
     }
     if cfg!(feature = "fault-divide") {
         // SAFETY: divides by zero, which raises #DE before anything

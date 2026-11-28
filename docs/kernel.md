@@ -7,8 +7,10 @@ so that from then on a fault in the kernel is reported by the kernel. This
 explains what those tables are, how they are loaded, what happens when the
 processor takes a fault, how the kernel reaches physical memory and proves
 the map it does that through, how it reads the ACPI tables through it,
-how it tracks its free memory and tests that for leaks, and what the
-fault scenarios in the boot test show.
+how it tracks its free memory and tests that for leaks, how it moves onto
+an address table of its own, what lies where in its half of the address
+range, how it maps device memory, and what the fault scenarios in the
+boot test show.
 
 ## The three tables
 
@@ -314,8 +316,10 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-11,424 bytes (10,720 before the ACPI reading added its locals to
-`kernel_main`, 11,280 before the free memory it keeps there, below);
+11,520 bytes (10,720 before the ACPI reading added its locals to
+`kernel_main`, 11,280 before the free memory it keeps there, below,
+11,424 before the switch to its own table and the device mapping, whose
+results it keeps there too);
 the test allows up to 24,576, so a
 change that makes it much deeper fails there while 40 KiB of the stack are
 still free. (The write test once kept its 4 KiB of saved words in an array
@@ -386,8 +390,10 @@ names one (revision 2 or more and a non-zero address), else the RSDT, and
 it must have the signature the root pointer said; then, in the order the
 table of tables lists them, the header of each table until one is the
 MADT, which is read whole. A listed table that may not be read stops the
-reading, even if it is not the MADT. The reading comes after the
-deliberate faults, so the fault scenarios do not depend on it.
+reading, even if it is not the MADT. The reading comes before the
+deliberate faults, which now run on the kernel's own address table and
+so after the switch; the local interrupt controller's address it gives is
+what the kernel maps first.
 
 **The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
 lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
@@ -535,9 +541,9 @@ free=<n> in-use=<n> bitmap=<address>`: frames the tracker covers, the
 usable pages held back below 1 MiB, the frames given to the tracker, free,
 in use (the block), and where the block is. With 256 MiB:
 
-`BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 in-use=5 bitmap=0x0000000000100000`
+`BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52426 free=52421 in-use=5 bitmap=0x0000000000100000`
 
-and with 5 GiB `covered=1834752 held=160 usable=1297627 free=1297514
+and with 5 GiB `covered=1834752 held=160 usable=1297606 free=1297493
 in-use=113`. Before printing it the kernel checks the running counts are
 the ones the plan worked out and that a recount of the bitmap agrees.
 The boot test holds `usable` to the boot stage's usable pages of the same
@@ -551,7 +557,9 @@ memory nearly full and frees and allocations in turn, one allocation can
 examine up to 28,668 words, the whole bitmap's free words. With 256 MiB
 that is 1,014.
 
-**The leak test.** Right after the line, the kernel allocates 2048 frames,
+**The leak test.** Once the kernel runs on its own address table and has
+mapped the local interrupt controller (below), so that the tables have
+taken their frames, the kernel allocates 2048 frames,
 more than the first range above 1 MiB holds on QEMU's machines, so the
 allocations cross the gaps between regions. It writes each whole frame
 through the map: in its first word the address of the frame allocated
@@ -564,11 +572,13 @@ must be the ones before less 2048 free and 2048 more in use, and after,
 running and recounted from the bitmap, exactly the ones before. It
 prints:
 
-`BISMUTH KERNEL LEAK TEST frames=2048 before=52442 during=50394 after=52442 in-use=5 recount=52442`
+`BISMUTH KERNEL LEAK TEST frames=2048 before=52417 during=50369 after=52417 in-use=9 recount=52417`
 
 with the free frames before, with the frames allocated, after and
 recounted, and the frames in use after, which the boot test holds to the
-`FRAMES` line. It runs on every boot rather than in a scenario of its
+`FRAMES` line: the block's frames and the four table frames the switch
+and the device mapping took (`FRAMES` said `free=52421 in-use=5` on that
+boot). It runs on every boot rather than in a scenario of its
 own: its cost does not grow with memory (2048 frames whatever the
 machine), it needs no kernel file of its own, it runs on both machines in
 each of the four scenarios that end normally, and the tracker is the
@@ -616,21 +626,275 @@ descriptor of another kind would still go unnoticed. The hand-off
 window's length is the same constant in both (`HANDOFF_PAGES` in
 `elf/src/place.rs`), so it cannot drift.
 
+## The kernel's own address tables
+
+Until here the kernel runs on the top-level table the boot stage built,
+which is a copy of the firmware's: everything the firmware mapped in the
+lower half is still mapped (`docs/boot.md`, "Address tables"). Once its
+free memory is tracked, the kernel builds a top-level table of its own
+and switches to it, so that nothing of the firmware's is mapped any more
+and the lower half is free for programs. The decisions are in
+`kernel/src/space.rs`, which has no hardware code and is tested through
+`xtask`; `switch` in `kernel/src/main.rs` makes the reads and the switch.
+
+**The kernel's half.** One top-level entry covers 512 GiB. What the
+kernel's own table holds under each:
+
+| Top-level entry | Addresses | What is there | Built by | What may change |
+|---|---|---|---|---|
+| 0 to 255 | `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | Nothing: the lower half, for programs | Nobody: the kernel's table leaves them empty | Programs' mappings, later |
+| 256 | `0xFFFF_8000_0000_0000` to `0xFFFF_807F_FFFF_FFFF` | The map of physical memory, 2 MiB pages | The boot stage; the kernel keeps its lower tables as they are | Nothing today; hardening it (issue 77) may split blocks into 4 KiB pages |
+| 257 | `0xFFFF_8080_0000_0000` to `0xFFFF_80FF_FFFF_FFFF` | The device area: devices' registers, uncached | The kernel, from its frame tracker | Grows upward, one mapping at a time; nothing is ever unmapped or handed out twice |
+| 258 to 510 | `0xFFFF_8100_0000_0000` to `0xFFFF_FF7F_FFFF_FFFF` | Nothing | Nobody | Free for later parts of the kernel |
+| 511 | `0xFFFF_FF80_0000_0000` to the top | The kernel's image at `0xFFFF_FFFF_8000_0000`, its stack, guard page and the hand-off window below it | The boot stage; the kernel keeps its lower tables as they are | Nothing |
+
+The device area takes entry 257 because it is the next one after the
+map, so the two blocks of the kernel's half that hold physical addresses
+sit together at its start, far from the kernel's image at the top; 512
+GiB is far more than the registers a machine's drivers map (QEMU's PCI
+Express configuration window, the largest a driver here will want soon,
+is 256 MiB), so the area can be handed out upward and never reused
+without running short for a long while. It is apart from the map, so a device's bytes never share
+the map's write-back pages. (The `moved-physical-map` scenario's boot
+stage moves the map's base under 257; that kernel faults on its first
+read through the map, long before anything is mapped there, and the
+switch would refuse such a base: it requires the map at entry 256.)
+
+**What the switch keeps and what it drops.** The kernel reads the boot
+stage's top-level table (the one in CR3) through the map and keeps
+exactly two entries, 256 and 511, as they are: they point at the boot
+stage's lower tables, in frames the hand-off lists as the kernel's.
+Every other present entry is dropped; under QEMU two are, both in the
+lower half, the firmware's (`dropped=` on the line). The new table is one
+frame from the tracker, written whole: the two entries and 510 zeros,
+since a frame comes out of the tracker as its last user left it. No
+lower table is copied: the kernel's code, stack, window and map stay on
+the very tables the processor used a moment before.
+
+**Before the switch** the kernel checks that nothing it still needs is in
+the lower half. It looks up 35 addresses under the boot stage's table:
+its code; each page of its stack, and the guard page below, which must
+stay missing; each page of the hand-off window; the bases of the segment
+table and the interrupt table as the processor holds them (`sgdt`,
+`sidt`); the task state segment and the last eight bytes of each of the
+three emergency stacks; and through the map, physical address 0, the
+last page below the reach and the frame tracker's block. Each must be
+mapped, but the guard page, and each it needs must lie under entry 256 or
+511. They do: the descriptor tables, the task state segment and the
+emergency stacks are statics in the kernel's writable segment, which the
+kernel itself set up (`takeover`), and the serial port the fault report
+writes to is reached through I/O ports, not memory. Had the interrupt
+table or the task state segment been in the lower half, the first fault
+after the switch would have been undeliverable, and the processor would
+have reset (a triple fault); the fault scenarios below, which now all
+fault after the switch, show the reports still come.
+
+**The switch** is one write to CR3 (Intel SDM vol. 3A ch. 4, "4-Level
+Paging and 5-Level Paging", the table "Use of CR3 with 4-Level Paging and
+5-Level Paging and CR4.PCIDE = 0") with the new table's address and the
+write-through and cache-disable bits clear, then `CR4.PGE` flipped and
+put back. Writing CR3 empties the processor's cached translations except
+global ones (SDM vol. 3A ch. 4, "Operations that Invalidate TLBs and
+Paging-Structure Caches"). The boot stage writes no global page: the
+`paging` library never sets the global bit, 8, and the kernel's walk of
+the map refuses it. The firmware's own lower-half entries could have it,
+though, if the firmware turned `CR4.PGE` on, and a cached global
+translation would outlive the switch; a write to CR4 that changes `PGE`
+empties every cached translation, global ones included (same section),
+so the kernel makes two, whatever `PGE` was.
+
+**After the switch** it reads CR3, which must hold the new table; looks
+the 35 addresses up again, now under the new table, and each must lead
+to the same physical address with the same permissions as before, or be
+missing on both sides (the guard page); and reads the new table through
+the map: every lower-half entry must be empty (zero) and in the kernel's
+half only entries 256 and 511 present, as written but for the accessed
+bit the processor may set. Then it prints:
+
+`BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=2 checked=35 frames=1`
+
+the new table's physical address (the first free frame after the block:
+`0x171000` with 5 GiB), the boot stage's entries dropped, the addresses
+compared, and the frames taken. Anything wrong prints `BISMUTH KERNEL
+ADDRESS SPACE ERROR: ` and one of: `the map of physical memory is not at
+top-level entry 256 but at <address>`, `the boot stage's top-level table
+has no entry <index>` (256 or 511), `before the switch the lookup is not
+what it must be at <address>`, `something the kernel needs is outside the
+entries it keeps at <address>`, `no free frame for the top-level table`,
+`the table's frame may not be written at <address>`, `CR3 does not hold
+the kernel's table at <address>`, `after the switch the lookup differs at
+<address>`, `a lower-half top-level entry is not empty: <index>`, `a
+top-level entry is not what the kernel wrote: <index>`, `a table is
+outside the map at <address>`; and the kernel stops with its failure
+code. The name is not `TABLES`, which the processor's descriptor tables'
+line already uses.
+
+**What becomes of the boot stage's tables.** Its top-level table's frame
+is no longer used by anything; it is one of the frames the hand-off lists
+as the kernel's, which never go to the tracker, so it stays unreclaimed,
+4 KiB, until the kernel reclaims its own boot-time memory, a later task.
+The firmware's lower tables, in boot-services memory, are no longer
+reachable from CR3 either; boot-services memory is free to reclaim from
+here, but the kernel does not reclaim it yet (and the tracker does not
+cover all of it: issue 77).
+
+**Where it sits in the order.** The proof of the map, the ACPI reading
+and the tracker come first: the switch needs the map proved (it reads
+the tables through it) and a frame from the tracker, and the tracker's
+block and the copy of the regions are reached through the map with
+`'static` lifetimes, which hold only while the map stays where it is. The
+switch keeps entry 256, and with it every address of the map, exactly
+where it was: one of the 35 addresses compared is the block's. The
+device mapping comes next, under the new table, then the leak test, so
+its counts include the table frames, then the deliberate faults, so they
+run on the kernel's own table.
+
+**The kernel's tables in memory.** The `paging` library asks for a table
+as `&mut [u64; 512]`. `physical::OwnTables` gives it frames from the
+tracker and lends each table through the map, as words of usable memory
+(`Physical::usable_words`, which refuses anything not usable inside the
+reach; it never lends the tracker's block). That is sound because every
+table it is asked for is either a frame just taken from the tracker or
+a table of the kernel's own tree (its top-level table, or a table under
+the device area's entry) that the tracker handed to the kernel for good
+and nothing else lends or references; and the trait's `&mut self` means
+only one is lent at a time. Its one `unsafe` is the contract of
+`OwnTables::new`, which the two callers state. The processor reads the
+tables in use and may set the accessed and dirty bits of their present
+entries meanwhile; the library only reads entries and writes ones that
+are not present, which the processor never writes. A table that may not
+be lent reads as an empty scratch table whose writes go nowhere, and the
+refusal is reported after the mapping (`the table's frame may not be
+written`, `a table may not be written`).
+
+## Device memory
+
+Device registers are not memory and are deliberately left out of the
+map. `device::map` (`kernel/src/device.rs`) maps a physical range into
+the device area: the range is rounded out to whole pages and refused,
+before anything changes, if it is empty, if its end rounded up wraps
+past the top of the address range, if it reaches past 2^52, if it
+overlaps a region of a kind the map covers (`Kind::in_physical_map`), if
+it shares a 2 MiB block below the reach with such a region (the map
+maps that block whole, write-back, so a second, uncached mapping would
+give the same bytes two memory types, which the SDM advises against:
+vol. 3A, chapter "Memory Cache Control", "Programming the PAT"), or if
+it does not fit what is left of the device area (`space::plan`). An
+accepted range's addresses are handed out at once, upward, and never
+again, even if the mapping then fails part way. Its tables come from the
+tracker, zeroed by the library; its pages are readable and writable,
+never executable, and uncached; it returns the address of the first
+byte asked for. Nothing is unmapped, in this task or the device area's
+design: a device's mapping lasts as long as the kernel. No translation
+needs flushing: every entry written was not present, and the processor
+caches no translation from an entry that is not present (SDM vol. 3A
+ch. 4, "Invalidation of TLBs and Paging-Structure Caches", "Optional
+Invalidation").
+
+**Uncached.** A 4 KiB page's entry picks its memory type with three
+bits, write-through (PWT, bit 3), cache-disable (PCD, bit 4) and PAT
+(bit 7) (SDM vol. 3A ch. 4, the table "Format of a Page-Table Entry that
+Maps a 4-KByte Page"), as an index, PAT × 4 + PCD × 2 + PWT, into the
+eight entries of the page attribute table, the `IA32_PAT` register (vol.
+3A, "Memory Cache Control", "Selecting a Memory Type from the PAT").
+The `paging` library's uncached choice sets PWT and PCD and leaves PAT
+clear: entry 3, which the processor starts with as UC, strong uncached,
+which a range register cannot make cached ("Memory Cache Control", the
+table of effective memory types). Firmware may reprogram the table, so
+before mapping, the kernel reads `IA32_PAT` (MSR 277h) and refuses with
+`the page attribute table does not make entry 3 uncached: <value>`
+unless entry 3's type is 0, UC. QEMU's is as the processor starts:
+`0x7040600070406` (WB, WT, UC-, UC, twice). A frame buffer wants
+write-combining, which no entry of that table holds as it starts:
+reprogramming it is a later task, and so is mapping with the PAT bit.
+After mapping, the kernel looks every page up again from CR3 with
+`bismuth_paging::translate_caching`, and each must lead to its own
+physical page, readable, writable, not executable, uncached.
+
+**The register access.** Touching a device's registers is `unsafe` by
+nature: a read may change the device's state. `device::Registers`, which
+only `device::map` makes, is the kernel's one way to do it: `read_u32`
+makes one aligned volatile 32-bit load at an offset it holds to the
+mapping, and its contract is that the four bytes are a register that may
+be read whole and that the read has no effect the caller has not
+accounted for. There is no write yet; nothing needs one.
+
+**The first mapping, and its line.** The kernel maps the local interrupt
+controller, at the address the ACPI line gives (`0xfee00000` under
+QEMU), one page, the 4 KiB its registers take, and reads its version
+register at offset 0x30, which is read-only and changes nothing when
+read (SDM vol. 3A, "Local APIC Version Register"). It does not program
+the controller; that is issue 59. The MADT always gives an address (its
+32-bit field is not optional), and an ACPI error stops the kernel before
+this, so there is always one to map; one in covered memory would be
+refused with its own line. It prints:
+
+`BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 register=0x50014 version=0x14 entries=6 pat=0x7040600070406 frames=3 in-use=9`
+
+the controller's address and where it is mapped, the register as read,
+its version (bits 7:0) and its number of local vector table entries
+(bits 23:16, plus one) as the `bismuth-apic` library reads them, the page
+attribute table, the frames the mapping took (a directory-pointer table,
+a directory and a last-level table under the empty entry 257) and the
+frames now in use: the block and every table frame. QEMU's controller
+read `0x50014`. A failure prints `BISMUTH KERNEL DEVICE ERROR: ` and one
+of: `the range is empty at <address>`, `the range wraps past the top at
+<address>`, `the range reaches past 2^52 from <address>`, `the range
+overlaps memory the map covers at <address>`, `the range shares a 2 MiB
+block the map maps at <address>`, `the range does not fit what is left
+of the device area, pages: <n>`, `no free frame for a table`, `a table
+may not be written at <address>`, `the table builder refused the mapping
+at <address>`, `the page is not mapped as it should be at <address>`,
+`the page attribute table does not make entry 3 uncached: <value>`, `the
+register may not be read at <offset>`; and the kernel stops. The
+refusals of ranges, those two among them, are tested on the development
+machine (`kernel/src/space.rs`), not booted: QEMU's tables give no range
+that would meet them.
+
+**The accounting.** The tracker's in-use frames after the device mapping
+are the block plus exactly the table frames the kernel took: one for its
+top-level table and three for the device mapping. The `DEVICE` line's
+`in-use=` must be the `FRAMES` line's plus four, and the leak test,
+which runs after, must find the free frames the `FRAMES` line gave less
+those four, before and after, and the same in use (`docs/boot.md`, "How
+it is tested").
+
+**Where the rules come from.** Intel SDM vol. 3A: ch. 4, "4-Level Paging
+and 5-Level Paging" for the entry formats, the use of CR3 and the bits
+of a 4 KiB page's entry (PWT 3, PCD 4, PAT 7, global 8, execute-disable
+63), and that a reserved bit set in an entry makes any access through it
+a page fault with the reserved-bit flag in its error code ("Page-Fault
+Exceptions"); ch. 4, "Invalidation of TLBs and Paging-Structure Caches"
+for what a CR3 write and a change of `CR4.PGE` empty, and that an entry
+going from not present to present needs no invalidation; "Control
+Registers" for `CR4.PGE` (bit 7); "Memory Cache Control" for the page
+attribute table's index, its value at reset, its memory-type encodings
+(UC 0, WC 1, WT 4, WP 5, WB 6, UC- 7), the effective type when the
+table and a range register disagree, and the advice against mapping the
+same memory with two types; vol. 2B for `SGDT`, `SIDT` and `RDMSR`; vol.
+4 for `IA32_PAT`'s number, 277h; and vol. 3A, "Local APIC Version
+Register" and "Local APIC Register Address Map" for the controller.
+
 ## The fault scenarios
 
 The boot test builds one more kernel file per deliberate fault, each with
 one of the kernel's `fault-*` features (`kernel/src/deliberate.rs`). Each
 boots like the normal kernel up to `BISMUTH KERNEL TABLES OK` and then,
-on its own tables, reads the hand-off structure and prints its `MEMORY`
-line (`docs/boot.md`), proves the map of physical memory and prints its
-line, then makes its fault, and must print the kernel's own `FAULT` line, never `BISMUTH
-KERNEL OK`, and exit with 67. The line's vector, name and error code must be
+on its own descriptor tables, reads the hand-off structure and prints its
+`MEMORY` line (`docs/boot.md`), proves the map of physical memory, reads
+the ACPI tables, sets up its free memory, switches to its own address
+table, maps the local interrupt controller and runs its leak test,
+printing each line, then makes its fault, on its own address table, and
+must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
+exit with 67. The line's vector, name and error code must be
 exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
 same kernel file. "Code", "read-only" and "writable" are the kernel's
 segments of those permissions; "stack" is the kernel's 64 KiB stack;
-"the map" is the 512 GiB from `0xFFFF_8000_0000_0000`. All run with
-256 MiB but the last, which runs with 5 GiB, since only then does QEMU
-have a 2 MiB block inside the reach that holds no memory.
+"the map" is the 512 GiB from `0xFFFF_8000_0000_0000`; "lower" is the
+pages below 256 MiB as lower-half addresses; "the device page" is the
+first page of the device area, `0xFFFF_8080_0000_0000`. All run with
+256 MiB but `fault-read-hole`, which runs with 5 GiB, since only then
+does QEMU have a 2 MiB block inside the reach that holds no memory.
 
 | Scenario | What the kernel does | Expected | RIP in | RSP in | CR2 in |
 |---|---|---|---|---|---|
@@ -643,6 +907,8 @@ have a 2 MiB block inside the reach that holds no memory.
 | `fault-last-vector` | raises vector 255 with `int 255` | `vector=255 interrupt error=0x0` | code | stack | - |
 | `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the map | stack | the map |
 | `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | the map |
+| `fault-read-lower` | reads the free page's physical address as a lower-half address, which the firmware mapped to itself | `vector=14 #PF error=0x0` | code | stack | lower |
+| `fault-run-device` | calls the local interrupt controller's mapping | `vector=14 #PF error=0x11` | the device page | stack | the device page |
 
 **What they prove.** That the kernel's tables are in use, not the
 firmware's: the line is the kernel's and no firmware banner appears. That
@@ -662,7 +928,15 @@ covers all 256 vectors: with one entry fewer, `int 255` raises a
 general-protection fault instead. The last two show the processor holds
 the map of physical memory to what the boot stage built: its pages do not
 run (0x11, at an address in the map), and a block it leaves out is really
-missing (0x0, a read).
+missing (0x0, a read). And every one of them is taken on the kernel's
+own address table, so the interrupt table, the task state segment, the
+emergency stacks and the stubs are all reached through it: had any of
+them been in the lower half, the first fault after the switch would not
+have been delivered. The new two show the switch removed the firmware's
+mappings (the page the read hits was the firmware's, mapped to itself,
+until the switch; QEMU's run printed `cr2=0xfe45000`) and that a device
+mapping does not run (0x11 at `0xffff808000000000`, no read of the
+controller made).
 
 **What they do not prove.** Only these vectors are raised; the other
 stubs are checked only through the shared mask and the table's test. The
@@ -692,7 +966,9 @@ Interrupt Reference" (its entries for the double fault and the page fault
 give the error codes above). `CR0.WP`, CR2 and CR3 are volume 3A, chapter
 "System Architecture Overview", section "Control Registers"; the address
 of the top-level table in CR3 and the entry layouts the map's count reads
-are volume 3A, chapter 4, "4-Level Paging and 5-Level Paging". The ACPI
+are volume 3A, chapter 4, "4-Level Paging and 5-Level Paging". What
+the kernel's own address tables and its device mapping rely on is listed
+with them, under "Where the rules come from" above. The ACPI
 tables' layouts are the `bismuth-acpi` library's (ACPI 6.5, chapter 5,
 with the section named at each item in `acpi/src/lib.rs`); the kernel's
 reading names the ones it relies on itself (5.2.6 for the header,

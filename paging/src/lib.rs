@@ -1,11 +1,16 @@
 //! Builds x86-64 4-level page tables ("address tables"): maps a range of
 //! virtual addresses to a range of physical addresses, 4 KiB at a time
-//! ([`map`]) or 2 MiB at a time ([`map_large`]).
+//! ([`map`]) or 2 MiB at a time ([`map_large`]). 4 KiB pages can also be
+//! mapped uncached, for a device's registers ([`map_with_caching`]); every
+//! other mapping is write-back. Looking an address up ([`translate`],
+//! [`translate_caching`]) reads tables the way the processor does.
 //!
 //! The library holds no memory of its own. The caller lends it page-sized
 //! frames and access to them through [`PhysicalMemory`], and names the
-//! top-level table. 1 GiB pages, unmapping, changing permissions and 5-level
-//! paging are not supported.
+//! top-level table. 1 GiB pages, unmapping, changing permissions, caching
+//! other than write-back and uncached (write-combining among it, which
+//! needs the page attribute table reprogrammed), and 5-level paging are
+//! not supported.
 //!
 //! The table and entry layouts come from the Intel 64 and IA-32 Architectures
 //! Software Developer's Manual (SDM), volume 3A, chapter 4 "Paging", section
@@ -120,8 +125,57 @@ pub fn map(
     length: u64,
     permissions: Permissions,
 ) -> Result<(), Error> {
+    map_with_caching(
+        memory,
+        root,
+        virtual_start,
+        physical_start,
+        length,
+        permissions,
+        Caching::WriteBack,
+    )
+}
+
+/// How the processor may cache a 4 KiB page that [`map_with_caching`]
+/// maps, through the page entry's write-through (PWT, bit 3), cache-disable
+/// (PCD, bit 4) and PAT (bit 7) bits (SDM vol. 3A ch. 4, the table "Format
+/// of a Page-Table Entry that Maps a 4-KByte Page"). The three bits pick
+/// one of the eight entries of the page attribute table, `IA32_PAT`, as
+/// PAT × 4 + PCD × 2 + PWT (SDM vol. 3A, chapter "Memory Cache Control",
+/// "Selecting a Memory Type from the PAT"); the memory type is what that
+/// entry holds, combined with the memory-type range registers. The library
+/// never sets PAT, so it reaches only the first four entries, and writes
+/// only two choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caching {
+    /// No caching bit: PAT entry 0, write-back as the processor starts.
+    /// What [`map`] and [`map_large`] write, for memory.
+    WriteBack,
+    /// Write-through and cache-disable both set: PAT entry 3, uncached (UC)
+    /// as the processor starts, for a device's registers. A page whose PAT
+    /// entry is UC is uncached whatever the range registers say ("Memory
+    /// Cache Control", the table of effective memory types for a PAT and
+    /// an MTRR type). That the firmware left entry 3 as it was is the
+    /// caller's to check.
+    Uncached,
+}
+
+/// [`map`] with the caching `caching` in every page entry, in place of the
+/// write-back `map` writes. Every other rule is `map`'s: the same checks in
+/// the same order, the same refusals, and upper-level entries written
+/// exactly as `map` writes them, with no caching bit, since theirs say how
+/// the tables themselves are read.
+pub fn map_with_caching(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    virtual_start: u64,
+    physical_start: u64,
+    length: u64,
+    permissions: Permissions,
+    caching: Caching,
+) -> Result<(), Error> {
     check_arguments(virtual_start, physical_start, length, PAGE_SIZE)?;
-    let flags = leaf_flags(permissions);
+    let flags = leaf_flags(permissions) | caching_bits(caching);
     // Neither sum below can overflow: both ranges were checked above.
     for offset in (0..length).step_by(PAGE_SIZE as usize) {
         let page = virtual_start.wrapping_add(offset);
@@ -227,6 +281,14 @@ fn leaf_flags(permissions: Permissions) -> u64 {
     flags
 }
 
+/// The bits of a 4 KiB page entry that give `caching`.
+fn caching_bits(caching: Caching) -> u64 {
+    match caching {
+        Caching::WriteBack => 0,
+        Caching::Uncached => WRITE_THROUGH | CACHE_DISABLE,
+    }
+}
+
 /// Follows the entries for `page` from the table at `root` through the
 /// levels whose index starts at each of `shifts`, taking a zeroed table from
 /// `memory` for each missing one, and returns the physical address of the
@@ -271,11 +333,31 @@ fn descend(
 /// and the accessed and dirty bits the processor sets, are ignored. Bit 63
 /// is read as execute-disable, which is what it means to the processor
 /// only while `IA32_EFER.NXE` is on; while it is off the bit is reserved.
+/// [`translate_caching`] also reports the caching bits.
 pub fn translate(
     memory: &mut impl PhysicalMemory,
     root: u64,
     address: u64,
 ) -> Option<(u64, Permissions)> {
+    translate_caching(memory, root, address)
+        .map(|(physical, permissions, _)| (physical, permissions))
+}
+
+/// [`translate`], with what the entry that maps the page says about
+/// caching: [`Caching::WriteBack`] if its write-through, cache-disable and
+/// PAT bits are all clear, [`Caching::Uncached`] if write-through and
+/// cache-disable are set and PAT is clear, and `None` for the other six
+/// patterns, which pick PAT entries the library never writes. PAT is bit 7
+/// of a 4 KiB page's entry and bit 12 of a 2 MiB or 1 GiB page's (SDM vol.
+/// 3A ch. 4, the tables "Format of a Page-Directory Entry that Maps a
+/// 2-MByte Page" and "Format of a Page-Directory-Pointer-Table Entry
+/// (PDPTE) that Maps a 1-GByte Page"). The caching bits of the entries on
+/// the way say how the next table is read, not the page, and are ignored.
+pub fn translate_caching(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    address: u64,
+) -> Option<(u64, Permissions, Option<Caching>)> {
     half(address)?;
     let mut permissions = Permissions {
         write: true,
@@ -297,9 +379,16 @@ pub fn translate(
             if in_page == 0 {
                 return None;
             }
+            let pat = if shift == 12 { PAT_SMALL } else { PAT_LARGE };
+            let caching = match current & (WRITE_THROUGH | CACHE_DISABLE | pat) {
+                0 => Some(Caching::WriteBack),
+                bits if bits == WRITE_THROUGH | CACHE_DISABLE => Some(Caching::Uncached),
+                _ => None,
+            };
             return Some((
                 (current & ADDRESS & !in_page) | (address & in_page),
                 permissions,
+                caching,
             ));
         }
         table = current & ADDRESS;
@@ -315,9 +404,20 @@ pub fn translate(
 const PRESENT: u64 = 1 << 0;
 /// Read/write: writes are allowed (in an upper-level entry, below it).
 const WRITABLE: u64 = 1 << 1;
+/// Page-level write-through (PWT): with [`CACHE_DISABLE`] and the PAT bit,
+/// picks the page's entry of the page attribute table; in an upper-level
+/// entry, how the next table is read.
+const WRITE_THROUGH: u64 = 1 << 3;
+/// Page-level cache-disable (PCD), the same way.
+const CACHE_DISABLE: u64 = 1 << 4;
 /// Page size: in a directory-pointer or directory entry, the entry maps a
 /// 1 GiB or 2 MiB page instead of pointing to a table.
 const PAGE_SIZE_BIT: u64 = 1 << 7;
+/// PAT in an entry that maps a 4 KiB page: the same bit as the page size
+/// of the levels above.
+const PAT_SMALL: u64 = 1 << 7;
+/// PAT in an entry that maps a 2 MiB or 1 GiB page.
+const PAT_LARGE: u64 = 1 << 12;
 /// Execute-disable (AMD: no-execute): instruction fetches are not allowed.
 const NO_EXECUTE: u64 = 1 << 63;
 /// The physical address of the frame an entry points to: bits 51:12. Bits
