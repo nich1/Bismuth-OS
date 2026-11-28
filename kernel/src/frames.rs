@@ -1,0 +1,1092 @@
+//! What the kernel decides about free memory, apart from the memory itself:
+//! which ranges of the hand-off's regions go to the frame tracker
+//! (`bismuth-frames`), what is held back below 1 MiB, where the block that
+//! holds the kernel's copy of the regions and the tracker's bitmap goes, the
+//! counts the tracker must then report, and the leak test that allocates,
+//! writes, reads back and frees frames (`docs/kernel.md`, "Free memory").
+//! `kernel/src/main.rs` lends the memory through `physical`.
+//!
+//! The rules:
+//!
+//! - Only memory the hand-off lists as usable goes to the tracker: never
+//!   boot-services memory (the firmware's lower address tables and its
+//!   interrupt table are there while the kernel runs on the boot stage's
+//!   tables), loader memory (the hand-off window among it), the kernel's
+//!   own, firmware runtime, ACPI, device, persistent or reserved memory.
+//! - Usable memory below 1 MiB ([`HELD_BELOW`]) is held back, all of it:
+//!   frame 0 among it, and the low pages starting the other processors will
+//!   need. QEMU's firmware lists 0 to 0xA0000 as usable: 160 pages.
+//! - The tracker covers the frames from the first usable frame it is given
+//!   to the end of the last; the gaps between regions are covered but never
+//!   made usable, so they are never handed out. Regions are used, never the
+//!   map's 2 MiB blocks, which can hold bytes that are not memory.
+//! - The block (the copy of the regions, then the bitmap, in whole pages)
+//!   goes at the start of the first range, in address order, that holds it
+//!   whole. Its frames are made usable alone first and allocated, so they
+//!   are in use, and no allocation can ever hand them out.
+//!
+//! This file has no hardware code, so `xtask` also compiles it on the
+//! development machine (with `#[path]`) and runs the tests at the bottom.
+
+// `xtask` tests the decisions; some helpers only the kernel calls.
+#![cfg_attr(test, allow(dead_code))]
+
+use bismuth_frames::{Counts, Error as TrackerError, Tracker, bitmap_words};
+use bismuth_handoff::{Kind, PAGE_SIZE, Region};
+
+/// The most regions the kernel copies out of the hand-off: QEMU's machines
+/// list 40 to 43. A structure listing more is refused, not cut short.
+pub const MAX_REGIONS: u64 = 256;
+/// Usable memory below this address is held back from the tracker.
+pub const HELD_BELOW: u64 = 0x10_0000;
+/// Words of the block one copied region takes: its start, its pages and its
+/// kind's number.
+pub const REGION_WORDS: u64 = 3;
+/// How many frames the leak test allocates: more than the first usable range
+/// above 1 MiB holds on QEMU's machines (1792 pages less the block), so the
+/// allocations cross the gaps between regions.
+pub const LEAK_FRAMES: u64 = 2048;
+/// Words in a frame.
+pub const FRAME_WORDS: usize = 512;
+
+/// A way the kernel cannot track its free memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramesError {
+    /// The hand-off lists this many regions, more than [`MAX_REGIONS`].
+    TooManyRegions(u64),
+    /// The region starting here starts before the end of the one before it.
+    Unsorted(u64),
+    /// No usable memory is listed at or above [`HELD_BELOW`].
+    NoUsable,
+    /// No usable range holds the block, this many pages, whole.
+    NoRoom(u64),
+    /// The block at this physical address may not be lent: it is not all
+    /// usable memory inside the map's reach.
+    NotLent(u64),
+    /// The tracker refused a call for the range or frame at this address.
+    Refused(TrackerError, u64),
+    /// Allocating the block's frames handed out another frame than this
+    /// one of the block.
+    NotInPlace(u64),
+    /// The running counts are not the ones the plan expects.
+    Counts,
+    /// A recount of the bitmap differs from the running counts.
+    Recount,
+}
+
+/// A number an error line ends with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Value {
+    /// A count, printed in decimal.
+    Count(u64),
+    /// A physical address, printed in hexadecimal.
+    Address(u64),
+}
+
+/// What went wrong, as the text after `BISMUTH KERNEL FRAMES ERROR: `, and
+/// the number to print after it, if there is one.
+pub fn reason(error: FramesError) -> (&'static str, Option<Value>) {
+    match error {
+        FramesError::TooManyRegions(count) => (
+            "the hand-off lists more regions than the kernel copies (256):",
+            Some(Value::Count(count)),
+        ),
+        FramesError::Unsorted(at) => ("the regions are out of order at", Some(Value::Address(at))),
+        FramesError::NoUsable => ("no usable memory at or above 1 MiB", None),
+        FramesError::NoRoom(pages) => (
+            "no usable range holds the copy of the regions and the bitmap, pages:",
+            Some(Value::Count(pages)),
+        ),
+        FramesError::NotLent(at) => (
+            "the block is not usable memory at",
+            Some(Value::Address(at)),
+        ),
+        FramesError::Refused(_, at) => {
+            ("the tracker refused the range at", Some(Value::Address(at)))
+        }
+        FramesError::NotInPlace(at) => (
+            "the block's frame was not handed out at",
+            Some(Value::Address(at)),
+        ),
+        FramesError::Counts => ("the counts are not the ones expected", None),
+        FramesError::Recount => ("the recount differs from the counts", None),
+    }
+}
+
+/// Where everything goes, decided from the regions alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    /// How many regions there are.
+    pub regions: u64,
+    /// The first frame the tracker covers, and how many it covers.
+    pub base: u64,
+    pub covered: u64,
+    /// Usable pages below [`HELD_BELOW`], held back.
+    pub held: u64,
+    /// Where the block goes and how many pages it takes: the copy of the
+    /// regions, [`REGION_WORDS`] each, then the bitmap.
+    pub block: u64,
+    pub block_pages: u64,
+    /// The counts the tracker must report once built.
+    pub expected: Counts,
+}
+
+impl Plan {
+    /// The words of the block before the bitmap: the copy of the regions.
+    pub fn region_words(&self) -> u64 {
+        self.regions * REGION_WORDS
+    }
+
+    /// All the words of the block.
+    pub fn block_words(&self) -> u64 {
+        self.block_pages * (PAGE_SIZE / 8)
+    }
+}
+
+/// The ranges of `regions` that go to the tracker, as a start and a number
+/// of pages: each usable region, less what lies below [`HELD_BELOW`].
+pub fn tracked(regions: impl Iterator<Item = Region>) -> impl Iterator<Item = (u64, u64)> {
+    regions
+        .filter(|region| region.kind == Kind::Usable)
+        .filter_map(|region| {
+            let start = region.start.max(HELD_BELOW);
+            let end = region.end();
+            (end > start).then(|| (start, (end - start) / PAGE_SIZE))
+        })
+}
+
+/// The usable pages of `regions` below [`HELD_BELOW`].
+pub fn held(regions: impl Iterator<Item = Region>) -> u64 {
+    regions
+        .filter(|region| region.kind == Kind::Usable)
+        .map(|region| {
+            let end = region.end().min(HELD_BELOW);
+            end.saturating_sub(region.start) / PAGE_SIZE
+        })
+        .fold(0, u64::saturating_add)
+}
+
+/// Decides, from the hand-off's `regions`, what the tracker covers, what
+/// goes to it, and where the block goes. Refuses more than [`MAX_REGIONS`]
+/// regions, regions out of order or overlapping, no usable memory to track,
+/// and a block no single usable range holds. Neighbouring usable regions
+/// are not joined to hold the block; the boot stage's builder merges them
+/// anyway. `regions` gives the regions afresh each time it is called.
+pub fn plan<I: Iterator<Item = Region>>(regions: impl Fn() -> I) -> Result<Plan, FramesError> {
+    let mut count = 0u64;
+    let mut previous_end = 0;
+    for region in regions() {
+        count += 1;
+        if count > MAX_REGIONS {
+            return Err(FramesError::TooManyRegions(regions().count() as u64));
+        }
+        if region.start < previous_end {
+            return Err(FramesError::Unsorted(region.start));
+        }
+        previous_end = region.end();
+    }
+    let (mut base, mut end, mut usable) = (None, 0, 0u64);
+    for (start, pages) in tracked(regions()) {
+        base.get_or_insert(start);
+        end = start + pages * PAGE_SIZE;
+        usable += pages;
+    }
+    let base = base.ok_or(FramesError::NoUsable)?;
+    let covered = (end - base) / PAGE_SIZE;
+    // At most 256 regions and 2^40 frames below 2^52: no overflow.
+    let words = count * REGION_WORDS + bitmap_words(covered);
+    let block_pages = (words * 8).div_ceil(PAGE_SIZE);
+    let block = tracked(regions())
+        .find(|&(_, pages)| pages >= block_pages)
+        .map(|(start, _)| start)
+        .ok_or(FramesError::NoRoom(block_pages))?;
+    Ok(Plan {
+        regions: count,
+        base,
+        covered,
+        held: held(regions()),
+        block,
+        block_pages,
+        expected: Counts {
+            covered,
+            usable,
+            free: usable - block_pages,
+            in_use: block_pages,
+        },
+    })
+}
+
+/// The kernel's copy of the regions, in the block.
+#[derive(Debug, Clone, Copy)]
+pub struct Copied<'a> {
+    words: &'a [[u64; 3]],
+}
+
+impl<'a> Copied<'a> {
+    /// Copies `regions` into `words`, three words each, and gives the copy.
+    /// Refuses more regions than `words` holds, as
+    /// [`FramesError::TooManyRegions`]; [`plan`] sizes the block for them.
+    pub fn store(
+        regions: impl Iterator<Item = Region>,
+        words: &'a mut [u64],
+    ) -> Result<Copied<'a>, FramesError> {
+        let (chunks, _) = words.as_chunks_mut::<3>();
+        let mut stored = 0;
+        let mut regions = regions;
+        for (slot, region) in chunks.iter_mut().zip(regions.by_ref()) {
+            *slot = [region.start, region.pages, u64::from(region.kind.number())];
+            stored += 1;
+        }
+        let more = regions.count() as u64;
+        if more > 0 {
+            return Err(FramesError::TooManyRegions(stored as u64 + more));
+        }
+        let chunks: &'a [[u64; 3]] = chunks;
+        Ok(Copied {
+            words: chunks.get(..stored).unwrap_or_default(),
+        })
+    }
+
+    /// The regions, as they were copied.
+    pub fn regions(&self) -> impl Iterator<Item = Region> + Clone + use<'a> {
+        self.words.iter().map(|&[start, pages, kind]| Region {
+            start,
+            pages,
+            // Written from a `Kind`'s own number, so it reads back the same.
+            kind: Kind::from_number(kind as u32),
+        })
+    }
+}
+
+/// A tracker of the frames `plan` covers in `bitmap`, given every tracked
+/// range of `regions`, with the block's frames in use: they are made usable
+/// on their own first and allocated, so each must come back at its place.
+/// Then the counts, running and recounted, must be the plan's.
+pub fn build<'a>(
+    plan: &Plan,
+    regions: impl Iterator<Item = Region>,
+    bitmap: &'a mut [u64],
+) -> Result<Tracker<'a>, FramesError> {
+    let refused = |at: u64| move |error: TrackerError| FramesError::Refused(error, at);
+    let mut tracker = Tracker::new(bitmap, plan.base, plan.covered).map_err(refused(plan.base))?;
+    tracker
+        .add_usable(plan.block, plan.block_pages)
+        .map_err(refused(plan.block))?;
+    for page in 0..plan.block_pages {
+        let wanted = plan.block + page * PAGE_SIZE;
+        if tracker.allocate() != Some(wanted) {
+            return Err(FramesError::NotInPlace(wanted));
+        }
+    }
+    for (start, pages) in tracked(regions) {
+        // The block is at the start of its range: the rest of it. A range
+        // that does not hold it is given whole, and the tracker refuses it.
+        let (start, pages) = match pages.checked_sub(plan.block_pages) {
+            Some(rest) if start == plan.block => (start + plan.block_pages * PAGE_SIZE, rest),
+            _ => (start, pages),
+        };
+        if pages > 0 {
+            tracker.add_usable(start, pages).map_err(refused(start))?;
+        }
+    }
+    if tracker.counts() != plan.expected {
+        return Err(FramesError::Counts);
+    }
+    if tracker.recount() != tracker.counts() {
+        return Err(FramesError::Recount);
+    }
+    Ok(tracker)
+}
+
+/// The usable regions of `regions` cut to at most `pages` pages each, for
+/// the `frames-no-room` kernel: a hand-off whose usable memory is in pieces
+/// too small for the block.
+pub fn cut(region: Region, pages: u64) -> Region {
+    if region.kind == Kind::Usable {
+        Region {
+            pages: region.pages.min(pages),
+            ..region
+        }
+    } else {
+        region
+    }
+}
+
+/// Frames lent for the leak test to write and read.
+pub trait FrameMemory {
+    /// The words of the frame at `address`, which the tracker has just
+    /// handed out, or `None` if it may not be lent.
+    fn frame(&mut self, address: u64) -> Option<&mut [u64; FRAME_WORDS]>;
+}
+
+/// A way the leak test failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeakError {
+    /// The tracker had no free frame left after this many allocations.
+    OutOfFrames(u64),
+    /// The frame at this address could not be lent.
+    NotLent(u64),
+    /// What was written to the frame at this address did not read back.
+    Changed(u64),
+    /// Freeing the frame at this address was refused.
+    NotFreed(u64),
+    /// The frames written do not link back to the first one: the chain
+    /// ends early, or at this address.
+    Chain(u64),
+    /// With the frames allocated, the counts are not the ones before less
+    /// them.
+    During,
+    /// With the frames freed, the counts are not the ones before.
+    After,
+    /// A recount of the bitmap differs from the running counts.
+    Recount,
+}
+
+/// What went wrong, as the text after `BISMUTH KERNEL LEAK TEST ERROR: `,
+/// and the number to print after it, if there is one.
+pub fn leak_reason(error: LeakError) -> (&'static str, Option<Value>) {
+    match error {
+        LeakError::OutOfFrames(count) => ("no free frame after", Some(Value::Count(count))),
+        LeakError::NotLent(at) => ("a frame may not be written at", Some(Value::Address(at))),
+        LeakError::Changed(at) => ("a frame did not read back at", Some(Value::Address(at))),
+        LeakError::NotFreed(at) => ("freeing a frame was refused at", Some(Value::Address(at))),
+        LeakError::Chain(at) => ("the frames do not link back at", Some(Value::Address(at))),
+        LeakError::During => ("the counts with the frames allocated are wrong", None),
+        LeakError::After => ("the counts after freeing differ from before", None),
+        LeakError::Recount => ("the recount differs from the counts", None),
+    }
+}
+
+/// What the leak test saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leak {
+    /// The frames allocated and freed.
+    pub frames: u64,
+    /// The counts before, with the frames allocated, after, and recounted
+    /// after.
+    pub before: Counts,
+    pub during: Counts,
+    pub after: Counts,
+    pub recount: Counts,
+}
+
+/// No frame: the link in the first frame written. Not on a page, so never a
+/// frame's address.
+const NONE: u64 = u64::MAX;
+
+/// The word written at `index` (from 1) of the frame at `address`:
+/// different for every word and frame.
+pub fn pattern(address: u64, index: u64) -> u64 {
+    0x1EA4_0000_0000_0000 ^ address.rotate_left(13) ^ index
+}
+
+/// Allocates `count` frames from `tracker`, writes each through `memory` (in
+/// word 0 the address of the frame allocated before it, in the rest
+/// [`pattern`]), then from the last back to the first reads every word
+/// back and frees the frame. The counts with the frames allocated must be
+/// the ones before less them, and after, both running and recounted, the
+/// ones before. Two addresses that reach the same memory show: the
+/// earlier one's words read back as the later one's. A frame handed out
+/// twice shows too: the tracker refuses to free it the second time.
+pub fn leak_test(
+    tracker: &mut Tracker,
+    memory: &mut impl FrameMemory,
+    count: u64,
+) -> Result<Leak, LeakError> {
+    let before = tracker.counts();
+    let mut last = NONE;
+    for position in 0..count {
+        let address = tracker.allocate().ok_or(LeakError::OutOfFrames(position))?;
+        let frame = memory.frame(address).ok_or(LeakError::NotLent(address))?;
+        for (index, word) in (0u64..).zip(frame.iter_mut()) {
+            *word = if index == 0 {
+                last
+            } else {
+                pattern(address, index)
+            };
+        }
+        last = address;
+    }
+    let during = tracker.counts();
+    let wanted = Counts {
+        free: before.free.wrapping_sub(count),
+        in_use: before.in_use.wrapping_add(count),
+        ..before
+    };
+    if during != wanted {
+        return Err(LeakError::During);
+    }
+    let mut address = last;
+    for _ in 0..count {
+        if address == NONE {
+            return Err(LeakError::Chain(address));
+        }
+        let frame = memory.frame(address).ok_or(LeakError::NotLent(address))?;
+        let mut words = (0u64..).zip(frame.iter());
+        let link = words.next().map_or(NONE, |(_, &word)| word);
+        if !words.all(|(index, &word)| word == pattern(address, index)) {
+            return Err(LeakError::Changed(address));
+        }
+        tracker
+            .free(address)
+            .map_err(|_| LeakError::NotFreed(address))?;
+        address = link;
+    }
+    if address != NONE {
+        return Err(LeakError::Chain(address));
+    }
+    let after = tracker.counts();
+    if after != before {
+        return Err(LeakError::After);
+    }
+    let recount = tracker.recount();
+    if recount != after {
+        return Err(LeakError::Recount);
+    }
+    Ok(Leak {
+        frames: count,
+        before,
+        during,
+        after,
+        recount,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    fn regions(list: &[(u64, u64, u32)]) -> Vec<Region> {
+        list.iter()
+            .map(|&(start, pages, kind)| Region {
+                start,
+                pages,
+                kind: Kind::from_number(kind),
+            })
+            .collect()
+    }
+
+    /// The regions of a boot under QEMU with 256 MiB, as the kernel read
+    /// them from the hand-off (43 regions; the boot stage counted 52629
+    /// usable pages).
+    fn small() -> Vec<Region> {
+        regions(&[
+            (0x0, 160, 1),
+            (0x100000, 1792, 1),
+            (0x800000, 8, 7),
+            (0x808000, 3, 1),
+            (0x80b000, 1, 7),
+            (0x80c000, 5, 1),
+            (0x811000, 239, 7),
+            (0x900000, 3712, 3),
+            (0x1780000, 41964, 1),
+            (0xbb6c000, 32, 3),
+            (0xbb8c000, 8632, 1),
+            (0xdd44000, 4, 4),
+            (0xdd48000, 115, 2),
+            (0xddbb000, 54, 4),
+            (0xddf1000, 1, 1),
+            (0xddf2000, 8, 4),
+            (0xddfa000, 5, 2),
+            (0xddff000, 33, 4),
+            (0xde20000, 1942, 3),
+            (0xe5b6000, 1, 1),
+            (0xe5b7000, 2, 3),
+            (0xe5b9000, 1, 1),
+            (0xe5ba000, 2, 4),
+            (0xe5bc000, 6, 3),
+            (0xe5c2000, 1, 4),
+            (0xe5c3000, 1150, 3),
+            (0xea41000, 193, 5),
+            (0xeb02000, 2539, 3),
+            (0xf4ed000, 512, 5),
+            (0xf6ed000, 128, 10),
+            (0xf76d000, 18, 6),
+            (0xf77f000, 128, 7),
+            (0xf7ff000, 1537, 3),
+            (0xfe00000, 70, 1),
+            (0xfe46000, 106, 3),
+            (0xfeb0000, 4, 10),
+            (0xfeb4000, 2, 7),
+            (0xfeb6000, 62, 3),
+            (0xfef4000, 132, 5),
+            (0xff78000, 136, 7),
+            (0xe0000000, 65536, 10),
+            (0xffc00000, 1024, 8),
+            (0xfd00000000, 3145728, 10),
+        ])
+    }
+
+    /// The same with 5 GiB (40 regions; 1297809 usable pages).
+    fn large() -> Vec<Region> {
+        regions(&[
+            (0x0, 160, 1),
+            (0x100000, 1792, 1),
+            (0x800000, 8, 7),
+            (0x808000, 3, 1),
+            (0x80b000, 1, 7),
+            (0x80c000, 5, 1),
+            (0x811000, 239, 7),
+            (0x900000, 3712, 3),
+            (0x1780000, 500716, 1),
+            (0x7bb6c000, 32, 3),
+            (0x7bb8c000, 8684, 1),
+            (0x7dd78000, 12, 4),
+            (0x7dd84000, 124, 2),
+            (0x7de00000, 33, 4),
+            (0x7de21000, 1944, 3),
+            (0x7e5b9000, 1, 1),
+            (0x7e5ba000, 2, 4),
+            (0x7e5bc000, 6, 3),
+            (0x7e5c2000, 1, 4),
+            (0x7e5c3000, 1150, 3),
+            (0x7ea41000, 193, 5),
+            (0x7eb02000, 2539, 3),
+            (0x7f4ed000, 512, 5),
+            (0x7f6ed000, 128, 10),
+            (0x7f76d000, 18, 6),
+            (0x7f77f000, 128, 7),
+            (0x7f7ff000, 1537, 3),
+            (0x7fe00000, 70, 1),
+            (0x7fe46000, 106, 3),
+            (0x7feb0000, 4, 10),
+            (0x7feb4000, 2, 7),
+            (0x7feb6000, 62, 3),
+            (0x7fef4000, 132, 5),
+            (0x7ff78000, 136, 7),
+            (0xe0000000, 65536, 10),
+            (0xffc00000, 1024, 8),
+            (0x100000000, 262144, 1),
+            (0x140000000, 54, 4),
+            (0x140036000, 524234, 1),
+            (0xfd00000000, 3145728, 10),
+        ])
+    }
+
+    fn plan_of(list: &[Region]) -> Result<Plan, FramesError> {
+        plan(|| list.iter().copied())
+    }
+
+    /// Builds the tracker `list` plans for, in a bitmap of its own.
+    fn built(list: &[Region], bitmap: &mut Vec<u64>) -> Result<(Plan, Counts), FramesError> {
+        let plan = plan_of(list)?;
+        bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
+        let tracker = build(&plan, list.iter().copied(), bitmap)?;
+        Ok((plan, tracker.counts()))
+    }
+
+    #[test]
+    fn the_256_mib_machine() {
+        let list = small();
+        let usable: u64 = list
+            .iter()
+            .filter(|r| r.kind == Kind::Usable)
+            .map(|r| r.pages)
+            .sum();
+        assert_eq!(usable, 52629);
+        let plan = plan_of(&list).unwrap();
+        // From 1 MiB to the end of the usable region at 0xFE00000.
+        let covered = (0xfe46000 - MIB) / 4096;
+        assert_eq!(covered, 64838);
+        // 43 regions of three words, then two words per 64 frames.
+        let bytes = (43 * 3 + covered.div_ceil(64) * 2) * 8;
+        assert_eq!(bytes, 17256);
+        assert_eq!(
+            plan,
+            Plan {
+                regions: 43,
+                base: MIB,
+                covered,
+                held: 160,
+                block: MIB,
+                block_pages: 5,
+                expected: Counts {
+                    covered,
+                    usable: 52629 - 160,
+                    free: 52629 - 160 - 5,
+                    in_use: 5,
+                },
+            }
+        );
+        let mut bitmap = Vec::new();
+        assert_eq!(built(&list, &mut bitmap), Ok((plan, plan.expected)));
+    }
+
+    #[test]
+    fn the_5_gib_machine() {
+        let list = large();
+        let plan = plan_of(&list).unwrap();
+        // The last usable region ends at 7 GiB.
+        let covered = (7 * GIB - MIB) / 4096;
+        assert_eq!(covered, 1_834_752);
+        assert_eq!(plan.regions, 40);
+        assert_eq!(plan.held, 160);
+        assert_eq!((plan.base, plan.block), (MIB, MIB));
+        // (40 * 3 + 57336) words of 8 bytes: 459648 bytes, 113 pages.
+        assert_eq!(plan.block_pages, 113);
+        assert_eq!(
+            plan.expected,
+            Counts {
+                covered,
+                usable: 1_297_809 - 160,
+                free: 1_297_809 - 160 - 113,
+                in_use: 113,
+            }
+        );
+        let mut bitmap = Vec::new();
+        assert_eq!(built(&list, &mut bitmap), Ok((plan, plan.expected)));
+    }
+
+    #[test]
+    fn only_usable_memory_at_or_above_1_mib_is_tracked() {
+        // Every kind but usable, at 1 MiB and above, and usable memory
+        // reaching across 1 MiB.
+        let list = regions(&[
+            (0, 0x200, 1),
+            (0x200000, 0x10, 2),
+            (0x210000, 0x10, 3),
+            (0x220000, 0x10, 4),
+            (0x230000, 0x10, 5),
+            (0x240000, 0x10, 6),
+            (0x250000, 0x10, 7),
+            (0x260000, 0x10, 8),
+            (0x270000, 0x10, 9),
+            (0x280000, 0x10, 10),
+            (0x290000, 0x10, 1),
+        ]);
+        let ranges: Vec<_> = tracked(list.iter().copied()).collect();
+        assert_eq!(ranges, [(MIB, 0x100), (0x290000, 0x10)]);
+        assert_eq!(held(list.iter().copied()), 0x100);
+        let plan = plan_of(&list).unwrap();
+        assert_eq!((plan.base, plan.covered), (MIB, (0x2A0000 - MIB) / 4096));
+        assert_eq!(plan.expected.usable, 0x110);
+        // A region starting at 0: frame 0 is never tracked.
+        let list = regions(&[(0, 0x1000, 1)]);
+        let plan = plan_of(&list).unwrap();
+        assert_eq!(plan.base, MIB);
+        assert_eq!(plan.held, 256);
+        let mut bitmap = Vec::new();
+        let plan = plan_of(&list).unwrap();
+        bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
+        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut lowest = u64::MAX;
+        while let Some(frame) = tracker.allocate() {
+            lowest = lowest.min(frame);
+        }
+        assert_eq!(lowest, MIB + 4096);
+        assert_eq!(tracker.counts().in_use, 0x1000 - 256);
+    }
+
+    #[test]
+    fn usable_memory_below_1_mib_only_is_nothing_to_track() {
+        for list in [
+            regions(&[(0, 160, 1), (0x100000, 0x100, 3)]),
+            regions(&[(0x1000, 1, 1)]),
+            regions(&[(0x100000, 0x100, 3)]),
+            regions(&[]),
+        ] {
+            assert_eq!(plan_of(&list), Err(FramesError::NoUsable), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_small_region() {
+        // One page above 1 MiB: the block alone takes it, nothing is free.
+        let list = regions(&[(MIB, 1, 1)]);
+        let plan = plan_of(&list).unwrap();
+        assert_eq!((plan.covered, plan.block_pages, plan.block), (1, 1, MIB));
+        let mut bitmap = Vec::new();
+        let (_, counts) = built(&list, &mut bitmap).unwrap();
+        assert_eq!(
+            counts,
+            Counts {
+                covered: 1,
+                usable: 1,
+                free: 0,
+                in_use: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_block_goes_in_the_first_range_that_holds_it() {
+        // Ranges of 1, 4 and 8 pages, then a large one: a 5-page block goes
+        // at the 8-page range, which keeps 3 free pages after it.
+        let list = regions(&[
+            (MIB, 1, 1),
+            (2 * MIB, 4, 1),
+            (3 * MIB, 8, 1),
+            (8 * MIB, 0x1_0000, 1),
+            (8 * MIB + 0x1000_0000, 0x100, 3),
+        ]);
+        let plan = plan_of(&list).unwrap();
+        let covered = (8 * MIB + 0x1000_0000 - MIB) / 4096;
+        assert_eq!(plan.covered, covered);
+        assert_eq!(
+            plan.block_pages,
+            (5 * 3 + covered.div_ceil(64) * 2) * 8 / 4096 + 1
+        );
+        assert_eq!(plan.block_pages, 5);
+        assert_eq!(plan.block, 3 * MIB);
+        let mut bitmap = vec![0; (plan.block_words() - plan.region_words()) as usize];
+        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        // The lowest free frames: the 1- and 4-page ranges, then the three
+        // after the block, then the large range.
+        let mut handed = Vec::new();
+        for _ in 0..9 {
+            handed.push(tracker.allocate().unwrap());
+        }
+        assert_eq!(
+            handed,
+            [
+                MIB,
+                2 * MIB,
+                2 * MIB + 0x1000,
+                2 * MIB + 0x2000,
+                2 * MIB + 0x3000,
+                3 * MIB + 0x5000,
+                3 * MIB + 0x6000,
+                3 * MIB + 0x7000,
+                8 * MIB
+            ]
+        );
+    }
+
+    #[test]
+    fn regions_too_small_for_the_block_are_refused() {
+        // QEMU's 256 MiB machine with every usable region cut to 4 pages,
+        // as the `frames-no-room` kernel cuts them: the block needs 5.
+        let list: Vec<_> = small().into_iter().map(|r| cut(r, 4)).collect();
+        assert_eq!(plan_of(&list), Err(FramesError::NoRoom(5)));
+        // Touching usable regions are not joined to hold the block: two of
+        // 10 pages, and one page 960 MiB on, which makes the block 16 pages
+        // (3 regions and 245761 frames: 9 + 7682 words).
+        let list = regions(&[
+            (MIB, 10, 1),
+            (MIB + 0xA000, 10, 1),
+            (MIB + 0x3C00_0000, 1, 1),
+        ]);
+        assert_eq!(plan_of(&list), Err(FramesError::NoRoom(16)));
+        // With one page more in the second, it holds the block.
+        let list = regions(&[
+            (MIB, 10, 1),
+            (MIB + 0xA000, 16, 1),
+            (MIB + 0x3C00_0000, 1, 1),
+        ]);
+        assert_eq!(plan_of(&list).map(|plan| plan.block), Ok(MIB + 0xA000));
+        // Too small even for a block of one page.
+        let list = regions(&[(MIB, 1, 3)]);
+        assert_eq!(plan_of(&list), Err(FramesError::NoUsable));
+        // Cutting leaves every other kind as it is.
+        let reserved = Region {
+            start: 0,
+            pages: 100,
+            kind: Kind::Reserved,
+        };
+        assert_eq!(cut(reserved, 4), reserved);
+    }
+
+    #[test]
+    fn touching_regions_go_to_the_tracker_one_by_one() {
+        let list = regions(&[
+            (MIB, 0x10, 1),
+            (MIB + 0x10_000, 0x10, 1),
+            (MIB + 0x20_000, 0x10, 3),
+            (MIB + 0x30_000, 0x10, 1),
+        ]);
+        let mut bitmap = Vec::new();
+        let (plan, counts) = built(&list, &mut bitmap).unwrap();
+        assert_eq!(plan.block_pages, 1);
+        assert_eq!(counts.usable, 0x30);
+        assert_eq!(counts.covered, 0x40);
+        assert_eq!(counts.in_use, 1);
+    }
+
+    #[test]
+    fn usable_memory_above_4_gib_only() {
+        let list = regions(&[(0, 0x100, 3), (0x100000, 0x7FF00, 3), (4 * GIB, 0x40000, 1)]);
+        let mut bitmap = Vec::new();
+        let (plan, counts) = built(&list, &mut bitmap).unwrap();
+        assert_eq!((plan.base, plan.block, plan.held), (4 * GIB, 4 * GIB, 0));
+        assert_eq!(counts.covered, 0x40000);
+        assert_eq!(counts.usable, 0x40000);
+    }
+
+    #[test]
+    fn the_largest_sizes_do_not_overflow() {
+        // Usable memory from 1 MiB to the hand-off's limit, 2^52.
+        let pages = ((1 << 52) - MIB) / 4096;
+        let list = regions(&[(MIB, pages, 1)]);
+        let plan = plan_of(&list).unwrap();
+        assert_eq!(plan.covered, pages);
+        assert_eq!(
+            plan.block_pages,
+            (3 + pages.div_ceil(64) * 2) * 8 / 4096 + 1
+        );
+        assert_eq!(plan.expected.free, pages - plan.block_pages);
+        // Two regions at the ends of the address range, too far apart for
+        // the small one to hold the block.
+        let list = regions(&[(MIB, 1, 1), ((1 << 52) - 4096, 1, 1)]);
+        assert!(matches!(plan_of(&list), Err(FramesError::NoRoom(_))));
+    }
+
+    #[test]
+    fn more_regions_than_the_bound_are_refused() {
+        // A large region, then one-page regions with gaps between them.
+        let list: Vec<_> = (0..300u64)
+            .map(|i| Region {
+                start: MIB + i * 0x10_0000,
+                pages: if i == 0 { 100 } else { 1 },
+                kind: Kind::Usable,
+            })
+            .collect();
+        assert_eq!(plan_of(&list), Err(FramesError::TooManyRegions(300)));
+        assert_eq!(plan_of(&list[..257]), Err(FramesError::TooManyRegions(257)));
+        assert!(plan_of(&list[..256]).is_ok());
+        // The copy refuses more than its words hold.
+        let mut words = [0u64; 7];
+        assert_eq!(
+            Copied::store(list[..3].iter().copied(), &mut words).map(|_| ()),
+            Err(FramesError::TooManyRegions(3))
+        );
+    }
+
+    #[test]
+    fn regions_out_of_order_or_overlapping_are_refused() {
+        let list = regions(&[(2 * MIB, 1, 1), (MIB, 1, 1)]);
+        assert_eq!(plan_of(&list), Err(FramesError::Unsorted(MIB)));
+        let list = regions(&[(MIB, 2, 1), (MIB + 0x1000, 1, 3)]);
+        assert_eq!(plan_of(&list), Err(FramesError::Unsorted(MIB + 0x1000)));
+    }
+
+    #[test]
+    fn the_copy_reads_back_as_the_regions() {
+        let list = small();
+        let mut words = vec![0u64; list.len() * 3 + 5];
+        let copied = Copied::store(list.iter().copied(), &mut words).unwrap();
+        assert_eq!(copied.regions().collect::<Vec<_>>(), list);
+        assert_eq!(plan(|| copied.regions()), plan_of(&list));
+    }
+
+    #[test]
+    fn a_tracker_that_breaks_the_plan_is_refused() {
+        let list = small();
+        let plan = plan_of(&list).unwrap();
+        let mut bitmap = vec![0u64; (plan.block_words() - plan.region_words()) as usize];
+        // Fed the block's range twice: the tracker refuses the overlap.
+        let twice = list.iter().copied().chain([Region {
+            start: plan.block,
+            pages: 1,
+            kind: Kind::Usable,
+        }]);
+        assert_eq!(
+            build(&plan, twice, &mut bitmap).map(|_| ()),
+            Err(FramesError::Refused(TrackerError::Overlap, plan.block))
+        );
+        // A bitmap too small.
+        let mut short = vec![0u64; 10];
+        assert_eq!(
+            build(&plan, list.iter().copied(), &mut short).map(|_| ()),
+            Err(FramesError::Refused(
+                TrackerError::BitmapTooSmall,
+                plan.base
+            ))
+        );
+        // A region missing: the counts are not the plan's.
+        let fewer = list.iter().copied().filter(|r| r.start != 0xfe00000);
+        assert_eq!(
+            build(&plan, fewer, &mut bitmap).map(|_| ()),
+            Err(FramesError::Counts)
+        );
+        // A block outside what the tracker covers.
+        let mut outside = plan;
+        outside.block = plan.base + plan.covered * 4096;
+        assert_eq!(
+            build(&outside, list.iter().copied(), &mut bitmap).map(|_| ()),
+            Err(FramesError::Refused(
+                TrackerError::OutOfRange,
+                outside.block
+            ))
+        );
+    }
+
+    /// Frames as a map from address to words, as the leak test sees them.
+    #[derive(Default)]
+    struct Frames {
+        words: BTreeMap<u64, [u64; FRAME_WORDS]>,
+        /// Addresses that share the frame of another.
+        alias: BTreeMap<u64, u64>,
+        /// An address that may not be lent.
+        refuse: Option<u64>,
+        /// A word index whose writes are lost.
+        lose: Option<usize>,
+        /// A frame whose link is changed to another address when lent.
+        relink: Option<(u64, u64)>,
+    }
+
+    impl FrameMemory for Frames {
+        fn frame(&mut self, address: u64) -> Option<&mut [u64; FRAME_WORDS]> {
+            if self.refuse == Some(address) {
+                return None;
+            }
+            let address = self.alias.get(&address).copied().unwrap_or(address);
+            let frame = self.words.entry(address).or_insert([0; FRAME_WORDS]);
+            if let Some(index) = self.lose {
+                frame[index] = 0;
+            }
+            if let Some((_, link)) = self.relink.filter(|&(at, _)| at == address) {
+                frame[0] = link;
+            }
+            Some(frame)
+        }
+    }
+
+    /// The tracker for the 256 MiB machine, in `bitmap`.
+    fn small_tracker(bitmap: &mut Vec<u64>) -> Tracker<'_> {
+        let list = small();
+        let plan = plan_of(&list).unwrap();
+        bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
+        build(&plan, list.iter().copied(), bitmap).unwrap()
+    }
+
+    #[test]
+    fn the_leak_test_returns_every_count_to_where_it_was() {
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let before = tracker.counts();
+        let mut frames = Frames::default();
+        let leak = leak_test(&mut tracker, &mut frames, LEAK_FRAMES).unwrap();
+        assert_eq!(leak.frames, 2048);
+        assert_eq!(leak.before, before);
+        assert_eq!(leak.after, before);
+        assert_eq!(leak.recount, before);
+        assert_eq!(leak.during.free, before.free - 2048);
+        assert_eq!(leak.during.in_use, 5 + 2048);
+        // It crossed the gaps: frames of the first three ranges and the
+        // fourth, each written whole.
+        assert_eq!(frames.words.len(), 2048);
+        assert!(frames.words.contains_key(&0x808000));
+        assert!(frames.words.contains_key(&0x80c000));
+        assert!(frames.words.contains_key(&0x1780000));
+        assert!(!frames.words.keys().any(|&a| a < MIB + 5 * 4096));
+        let frame = frames.words[&0x1780000];
+        assert_eq!(frame[7], pattern(0x1780000, 7));
+        assert_eq!(frame[0], 0x80c000 + 4 * 4096);
+        // And again, the same.
+        assert_eq!(leak_test(&mut tracker, &mut frames, LEAK_FRAMES), Ok(leak));
+    }
+
+    #[test]
+    fn the_leak_test_finds_a_frame_handed_out_twice() {
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        // Two addresses lead to the same memory: the earlier one's words
+        // read back as the later one's.
+        let mut frames = Frames::default();
+        frames.alias.insert(0x110000, 0x120000);
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, LEAK_FRAMES),
+            Err(LeakError::Changed(0x110000))
+        );
+    }
+
+    #[test]
+    fn the_leak_test_finds_lost_writes_and_refused_frames() {
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let mut frames = Frames {
+            lose: Some(300),
+            ..Frames::default()
+        };
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 3),
+            Err(LeakError::Changed(MIB + 7 * 4096))
+        );
+        // A lost link leads to a frame that holds nothing written.
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let mut frames = Frames {
+            lose: Some(0),
+            ..Frames::default()
+        };
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 3),
+            Err(LeakError::Changed(0))
+        );
+        // A first frame whose link leads on: the chain does not end there.
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let mut frames = Frames {
+            relink: Some((MIB + 5 * 4096, 0x900000)),
+            ..Frames::default()
+        };
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 3),
+            Err(LeakError::Chain(0x900000))
+        );
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let mut frames = Frames {
+            refuse: Some(MIB + 6 * 4096),
+            ..Frames::default()
+        };
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 3),
+            Err(LeakError::NotLent(MIB + 6 * 4096))
+        );
+    }
+
+    #[test]
+    fn the_leak_test_stops_when_frames_run_out() {
+        let list = regions(&[(MIB, 4, 1)]);
+        let plan = plan_of(&list).unwrap();
+        let mut bitmap = vec![0u64; 2];
+        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut frames = Frames::default();
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 4),
+            Err(LeakError::OutOfFrames(3))
+        );
+        // Exactly the free frames is fine.
+        let mut bitmap = vec![0u64; 2];
+        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        assert!(leak_test(&mut tracker, &mut frames, 3).is_ok());
+    }
+
+    #[test]
+    fn every_reason_reads_differently() {
+        let errors = [
+            FramesError::TooManyRegions(0),
+            FramesError::Unsorted(0),
+            FramesError::NoUsable,
+            FramesError::NoRoom(0),
+            FramesError::NotLent(0),
+            FramesError::Refused(TrackerError::Overlap, 0),
+            FramesError::NotInPlace(0),
+            FramesError::Counts,
+            FramesError::Recount,
+        ];
+        let mut texts: Vec<_> = errors.map(|error| reason(error).0).to_vec();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), errors.len());
+        let errors = [
+            LeakError::OutOfFrames(0),
+            LeakError::NotLent(0),
+            LeakError::Changed(0),
+            LeakError::NotFreed(0),
+            LeakError::Chain(0),
+            LeakError::During,
+            LeakError::After,
+            LeakError::Recount,
+        ];
+        let mut texts: Vec<_> = errors.map(|error| leak_reason(error).0).to_vec();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), errors.len());
+    }
+}

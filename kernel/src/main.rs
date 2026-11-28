@@ -18,6 +18,7 @@ mod cpu;
 mod deliberate;
 mod entry;
 mod fault;
+mod frames;
 mod handoff;
 mod load;
 mod physical;
@@ -170,6 +171,9 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         }
     }
     serial.write_str("\n");
+    // The free memory, kept here for as long as the kernel runs: this
+    // function never returns. Later steps borrow it to allocate.
+    let _memory = free_memory(&read, &physical, &serial);
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);
@@ -279,6 +283,169 @@ impl acpi::Memory for AcpiMemory<'_> {
         // the FACS is rewritten, and it is never asked for. So the slice
         // stays as it is while it lives.
         unsafe { self.physical.bytes(at, length) }.map_err(|_| acpi::Refusal::OutsideReach)
+    }
+}
+
+/// The kernel's free memory: the frame tracker, whose bitmap and the copy
+/// of the hand-off's regions lie in one block of usable memory reached
+/// through the map (`frames::plan` says where), marked in use for good.
+struct Memory {
+    tracker: bismuth_frames::Tracker<'static>,
+    regions: frames::Copied<'static>,
+    plan: frames::Plan,
+}
+
+/// The start of the line printed when the kernel cannot track its memory.
+const FRAMES_ERROR: &str = "BISMUTH KERNEL FRAMES ERROR: ";
+/// The start of the line printed when the leak test fails.
+const LEAK_ERROR: &str = "BISMUTH KERNEL LEAK TEST ERROR: ";
+
+/// Sets up the frame tracker and prints `BISMUTH KERNEL FRAMES ...`, then
+/// runs the leak test and prints `BISMUTH KERNEL LEAK TEST ...`; on any
+/// failure prints its error line and stops.
+fn free_memory(
+    read: &bismuth_handoff::Handoff,
+    physical: &physical::Physical,
+    serial: &serial::Com1,
+) -> Memory {
+    let fail = |start: &str, (text, value): (&str, Option<frames::Value>)| -> ! {
+        serial.write_str(start);
+        serial.write_str(text);
+        match value {
+            Some(frames::Value::Count(count)) => {
+                serial.write_str(" ");
+                serial.write_str(entry::decimal(count, &mut [0; 20]));
+            }
+            Some(frames::Value::Address(at)) => {
+                serial.write_str(" ");
+                serial.write_hex(at);
+            }
+            None => {}
+        }
+        serial.write_str("\n");
+        stop_failed()
+    };
+    let mut memory = match track_frames(read, physical) {
+        Ok(memory) => memory,
+        Err(error) => fail(FRAMES_ERROR, frames::reason(error)),
+    };
+    let counts = memory.tracker.counts();
+    let mut digits = [0; 20];
+    serial.write_str("BISMUTH KERNEL FRAMES covered=");
+    serial.write_str(entry::decimal(counts.covered, &mut digits));
+    serial.write_str(" held=");
+    serial.write_str(entry::decimal(memory.plan.held, &mut digits));
+    serial.write_str(" usable=");
+    serial.write_str(entry::decimal(counts.usable, &mut digits));
+    serial.write_str(" free=");
+    serial.write_str(entry::decimal(counts.free, &mut digits));
+    serial.write_str(" in-use=");
+    serial.write_str(entry::decimal(counts.in_use, &mut digits));
+    serial.write_str(" bitmap=");
+    serial.write_hex(memory.plan.block);
+    serial.write_str("\n");
+    let mut lent = LeakMemory {
+        physical,
+        regions: memory.regions,
+        plan: memory.plan,
+    };
+    match frames::leak_test(&mut memory.tracker, &mut lent, frames::LEAK_FRAMES) {
+        Ok(leak) => {
+            serial.write_str("BISMUTH KERNEL LEAK TEST frames=");
+            serial.write_str(entry::decimal(leak.frames, &mut digits));
+            serial.write_str(" before=");
+            serial.write_str(entry::decimal(leak.before.free, &mut digits));
+            serial.write_str(" during=");
+            serial.write_str(entry::decimal(leak.during.free, &mut digits));
+            serial.write_str(" after=");
+            serial.write_str(entry::decimal(leak.after.free, &mut digits));
+            serial.write_str(" in-use=");
+            serial.write_str(entry::decimal(leak.after.in_use, &mut digits));
+            serial.write_str(" recount=");
+            serial.write_str(entry::decimal(leak.recount.free, &mut digits));
+            serial.write_str("\n");
+        }
+        Err(error) => fail(LEAK_ERROR, frames::leak_reason(error)),
+    }
+    memory
+}
+
+/// Plans the frame tracker from the hand-off's regions, lends the block
+/// the plan places, copies the regions into it and builds the tracker in
+/// the rest. With `frames-no-room`, every usable region is cut to 4 pages
+/// first, for the boot test.
+fn track_frames(
+    read: &bismuth_handoff::Handoff,
+    physical: &physical::Physical,
+) -> Result<Memory, frames::FramesError> {
+    let cut = cfg!(feature = "frames-no-room");
+    let regions = || {
+        read.regions()
+            .map(move |region| if cut { frames::cut(region, 4) } else { region })
+    };
+    let plan = frames::plan(regions)?;
+    let lend = |refused: physical::Lend| {
+        let (physical::Lend::Unaligned(at)
+        | physical::Lend::Outside(at)
+        | physical::Lend::NotUsable(at)) = refused;
+        frames::FramesError::NotLent(at)
+    };
+    // SAFETY: `regions` are the hand-off's (with `frames-no-room`, cut
+    // shorter, so still only usable memory), and the map was proved before
+    // the ACPI reading. This runs once, from `free_memory`, which
+    // `kernel_main` calls once. The block is the start of a range the plan gives the
+    // tracker, which does not exist yet, so nothing has been handed out from
+    // it; nothing else in the kernel touches usable memory (the proof's
+    // write test put back what it found and is over). From here the block is
+    // the tracker's bitmap and the copy of the regions, its frames in use
+    // in the tracker, so it is never lent again: `LeakMemory` refuses it.
+    // It is never given back, and the map is permanent, so `'static`.
+    let block: &'static mut [u64] =
+        unsafe { physical.usable_words(regions(), plan.block, plan.block_words()) }
+            .map_err(lend)?;
+    let (copy, bitmap) = block
+        .split_at_mut_checked(plan.region_words() as usize)
+        .ok_or(frames::FramesError::NotLent(plan.block))?;
+    let copied = frames::Copied::store(regions(), copy)?;
+    let tracker = frames::build(&plan, copied.regions(), bitmap)?;
+    Ok(Memory {
+        tracker,
+        regions: copied,
+        plan,
+    })
+}
+
+/// The frames the leak test writes, lent one at a time through the map,
+/// only inside what the tracker covers and never in the block.
+struct LeakMemory<'a> {
+    physical: &'a physical::Physical,
+    regions: frames::Copied<'static>,
+    plan: frames::Plan,
+}
+
+impl frames::FrameMemory for LeakMemory<'_> {
+    fn frame(&mut self, address: u64) -> Option<&mut [u64; frames::FRAME_WORDS]> {
+        let page = bismuth_handoff::PAGE_SIZE;
+        let covered = self.plan.base..self.plan.base + self.plan.covered * page;
+        let block = self.plan.block..self.plan.block + self.plan.block_pages * page;
+        if !covered.contains(&address) || block.contains(&address) {
+            return None;
+        }
+        // SAFETY: the regions are the kernel's copy of the hand-off's and
+        // the map is proved. The leak test asks only for frames the tracker
+        // has just handed it and that it has not freed yet: the address
+        // came from `allocate`, or is a link it wrote itself into such a
+        // frame. Inside what the tracker covers and outside the block, so
+        // not the bitmap or the copy; `usable_words` checks it is usable.
+        // Nothing else in the kernel touches it, and the slice lives only
+        // while `self` is borrowed: the test is done with it before it asks
+        // for the next.
+        let words: &mut [u64] = unsafe {
+            self.physical
+                .usable_words(self.regions.regions(), address, 512)
+        }
+        .ok()?;
+        words.try_into().ok()
     }
 }
 

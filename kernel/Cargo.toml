@@ -19,6 +19,8 @@ bismuth-elf = { path = "../elf" }
 bismuth-handoff = { path = "../handoff" }
 # The table walk, for the kernel's check of the map of physical memory.
 bismuth-paging = { path = "../paging" }
+# The frame tracker, for the kernel's free memory.
+bismuth-frames = { path = "../frames" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only
@@ -41,3 +43,7 @@ fault-last-vector = []
 # block inside its reach that holds no memory.
 fault-run-map = []
 fault-read-hole = []
+# Cut every usable region to at most 4 pages before planning the frame
+# tracker, so no range holds its bitmap and the kernel prints its error
+# line. Only the boot test turns this on, for a kernel file of its own.
+frames-no-room = []
