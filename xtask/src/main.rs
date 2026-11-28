@@ -685,14 +685,24 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
     )
 }
 
+/// The line the kernel prints just before its first read through the map
+/// of physical memory, with the base the hand-off states.
+const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
+
+/// The most bytes of its 64 KiB stack the kernel's proof of the map may
+/// use, as its line reports them: 24 KiB, against about 10 KiB measured in
+/// the debug kernel the boot test runs, so a change that makes the proof
+/// much deeper fails here while 40 KiB of the stack are still unused.
+const PROOF_STACK_LIMIT: u64 = 24 * 1024;
+
 /// The kernel's line once it has proved the map on `machine`: the same
 /// pages, tables and reach as the boot stage's line, counted from its own
-/// side, and the page it wrote to.
+/// side, the page it wrote to, and how deep the proof took its stack.
 fn kernel_physical_line(machine: &Machine) -> String {
     let (least, most) = machine.frame;
     format!(
         "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-         frame=[{least}..={most}]"
+         frame=[{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
     )
 }
 
@@ -838,6 +848,7 @@ fn started_on(
         jump_line(&elf),
         TABLES_MARKER.to_string(),
         memory_line(kernel, &elf),
+        CHECKING_MAP.to_string(),
         kernel_physical_line(machine),
         last.to_string(),
     ]);
@@ -1230,7 +1241,9 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
 /// kernel's failure code.
 fn panic_scenario(panicking: &[u8]) -> Result<Scenario> {
     let mut scenario = started("kernel-panic", panicking, KERNEL_PANIC, KERNEL_FAILURE_EXIT)?;
-    // It panics before it checks the map of physical memory.
+    // It panics before it checks the map of physical memory, so neither
+    // the line announcing the check nor the proof's line is printed.
+    scenario.lines.remove(scenario.lines.len() - 2);
     scenario.lines.remove(scenario.lines.len() - 2);
     scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
@@ -1514,7 +1527,9 @@ fn damaged_handoff_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
         "BISMUTH KERNEL HANDOFF ERROR: the marker is wrong",
         KERNEL_FAILURE_EXIT,
     )?;
-    // The kernel's `MEMORY` and physical map lines are not printed.
+    // The kernel's `MEMORY` line, the line announcing the map's check and
+    // the proof's line are not printed.
+    scenario.lines.remove(scenario.lines.len() - 2);
     scenario.lines.remove(scenario.lines.len() - 2);
     scenario.lines.remove(scenario.lines.len() - 2);
     scenario.absent.push(KERNEL_MARKER.to_string());
@@ -1535,6 +1550,51 @@ fn damaged_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
     }
     Ok(scenario)
 }
+
+/// The real kernel file `kernel`, started by the boot image `boot`, built
+/// with the boot stage's `move-physical-map` feature, which moves the
+/// physical map's base in the hand-off structure by 512 GiB, under
+/// top-level entry 257, where nothing is mapped: the base still keeps the
+/// reader's rules, so the kernel prints the line announcing the map's
+/// check with the moved base, and its first read through the map raises a
+/// page fault (not present, a read) at an address under entry 257, which
+/// it reports with its own line.
+fn moved_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = started("moved-physical-map", kernel, "", KERNEL_FAILURE_EXIT)?;
+    // No proof line and no last line: the announcement, with the base
+    // moved, is the last line before the fault.
+    scenario.lines.pop();
+    scenario.lines.pop();
+    if let Some(last) = scenario.lines.last_mut() {
+        *last = CHECKING_MAP.replace("0xffff800000000000", "0xffff808000000000");
+    }
+    scenario.fault = Some(FaultLine {
+        start: "BISMUTH KERNEL FAULT vector=14 #PF error=0x0".to_string(),
+        rip: Some(kernel_code(kernel)?),
+        rsp: KERNEL_STACK,
+        cr2: Some(PHYSICAL_MAP.end..PHYSICAL_MAP.end + (PHYSICAL_MAP.end - PHYSICAL_MAP.start)),
+    });
+    scenario.absent.push(KERNEL_MARKER.to_string());
+    scenario.boot = Some(boot);
+    Ok(scenario)
+}
+
+/// The addresses of `kernel`'s one executable segment.
+fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
+    let elf = bismuth_elf::Elf::parse(kernel)
+        .map_err(|error| format!("the ELF reader rejected the kernel: {error:?}"))?;
+    let mut code = elf
+        .segments()
+        .filter(|segment| segment.memory_size > 0 && segment.flags.execute);
+    match (code.next(), code.next()) {
+        (Some(segment), None) => Ok(segment.address..segment.address + segment.memory_size),
+        _ => Err("the kernel needs exactly one executable segment".into()),
+    }
+}
+
+/// Where the boot image built with `move-physical-map` is kept for its
+/// scenario.
+const MOVED_MAP_BOOT: &str = "target/boot-moved-map/BOOTX64.EFI";
 
 /// Where the boot image built with `damage-physical-map` is kept for its
 /// scenario.
@@ -1560,6 +1620,11 @@ fn test() -> Result<()> {
         &build_boot(&["qemu-exit", "damage-physical-map"])?,
         &damaged_map,
     )?;
+    let moved_map = root().join(MOVED_MAP_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "move-physical-map"])?,
+        &moved_map,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -1570,6 +1635,7 @@ fn test() -> Result<()> {
     all.push(panic_scenario(&panicking)?);
     all.push(damaged_handoff_scenario(&kernel, damaged)?);
     all.push(damaged_map_scenario(&kernel, damaged_map)?);
+    all.push(moved_map_scenario(&kernel, moved_map)?);
     all.push(started_on(
         "large-memory",
         &kernel,
@@ -1956,6 +2022,8 @@ fn check() -> Result<()> {
 }
 
 /// A QEMU command set up to boot the folder `disk` through UEFI firmware, with
+/// `memory` (its `-m` argument) on QEMU's q35 machine and no network card;
+/// the caller adds the serial port, display and exit device it needs.
 ///
 /// It runs from the repository root so the disk can be given as a relative
 /// path, which avoids quoting problems with drive letters and spaces.
@@ -2173,9 +2241,9 @@ mod tests {
     use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
         Result, Scenario, Step, Stop, boot_failure, copied_line, damaged_handoff_scenario,
-        damaged_map_scenario, describe_kernel, fault_scenario, get_u64, locate_qemu, page_images,
-        panic_scenario, paths_in_markdown, placed_line, remap_config, run_steps, scenarios,
-        set_u64, split_kernel, started_on,
+        damaged_map_scenario, describe_kernel, fault_scenario, get_u64, locate_qemu,
+        moved_map_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
+        remap_config, run_steps, scenarios, set_u64, split_kernel, started_on,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -2723,7 +2791,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 12, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 13, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -2742,23 +2810,31 @@ mod tests {
             );
             assert_eq!(
                 scenario.lines[10],
-                "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-                 frame=[1..=65535]"
+                "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000"
             );
-            assert_eq!(scenario.lines[11], "BISMUTH KERNEL OK");
+            assert_eq!(
+                scenario.lines[11],
+                "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
+                 frame=[1..=65535] stack=[1..=24576]"
+            );
+            assert_eq!(scenario.lines[12], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
         let large =
             started_on("large-memory", &kernel, KERNEL_MARKER, 65, &LARGE).expect("scenario");
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 12);
+        assert_eq!(large.lines.len(), 13);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
         assert!(large.lines[6].contains("usable=[usable:1200000..=1310720]"));
-        assert!(large.lines[10].ends_with("frame=[1048576..=1835007]"));
-        for at in [1, 2, 3, 5, 7, 8, 9, 11] {
+        assert!(
+            large.lines[11].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
+            "{}",
+            large.lines[11]
+        );
+        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // The kernel exits now, so nothing expects the boot stage's success.
@@ -2773,7 +2849,9 @@ mod tests {
         assert_eq!(leaving, ["normal", "long-segment"]);
         let panic = panic_scenario(&kernel).expect("scenario");
         assert_eq!(panic.name, "kernel-panic");
-        // It panics once the `MEMORY` line is out, before the map's check.
+        // It panics once the `MEMORY` line is out, before the map's check
+        // and the line that announces it.
+        assert_eq!(panic.lines.len(), 11);
         assert_eq!(panic.lines[..10], all[0].lines[..10]);
         assert_eq!(panic.lines[10..], ["BISMUTH KERNEL PANIC"]);
         assert_eq!(panic.absent, ["BISMUTH KERNEL OK"]);
@@ -2798,6 +2876,27 @@ mod tests {
         );
         assert_eq!(map.absent, ["BISMUTH KERNEL OK"]);
         assert_eq!(map.boot.as_deref(), Some(Path::new("map.efi")));
+        // The map's base moved under top-level entry 257, where nothing is
+        // mapped: the kernel says where it is about to check the map, and
+        // its first read through it faults there.
+        let moved = moved_map_scenario(&kernel, "moved.efi".into()).expect("scenario");
+        assert_eq!(moved.name, "moved-physical-map");
+        assert_eq!(moved.lines[..10], all[0].lines[..10]);
+        assert_eq!(
+            moved.lines[10..],
+            ["BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000"]
+        );
+        assert_eq!(moved.absent, ["BISMUTH KERNEL OK"]);
+        assert_eq!(moved.boot.as_deref(), Some(Path::new("moved.efi")));
+        assert_eq!(moved.exit_code, 67);
+        let fault = moved.fault.as_ref().expect("a fault");
+        assert_eq!(fault.start, "BISMUTH KERNEL FAULT vector=14 #PF error=0x0");
+        assert_eq!(
+            fault.cr2,
+            Some(0xFFFF_8080_0000_0000..0xFFFF_8100_0000_0000)
+        );
+        assert_eq!(fault.rsp, STACK_BOTTOM..STACK_TOP);
+        assert!(fault.rip.is_some());
         assert_eq!(map.exit_code, 67);
         // Only they boot another image.
         assert!(all.iter().all(|s| s.boot.is_none()) && panic.boot.is_none());
@@ -2988,7 +3087,7 @@ LEFT u=42
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..11], "{name}");
+            assert_eq!(scenario.lines[..], boot.lines[..12], "{name}");
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
             let fault = scenario.fault.as_ref().expect("a fault");

@@ -17,6 +17,11 @@ damage-handoff = []
 # so the boot test can check that the kernel refuses it. Only the boot test
 # turns this on.
 damage-physical-map = []
+# Move the physical map's base in the hand-off structure by 512 GiB, under
+# top-level entry 257 where nothing is mapped, so the boot test can check
+# that the kernel's first read through it faults with its own report. Only
+# the boot test turns this on.
+move-physical-map = []
 
 [dependencies]
 # Part of this repository, not a third-party package.

@@ -105,9 +105,13 @@ bytes, since every later minor version keeps 1.1's fields.
 Any other number is read as reserved. Number 0 is not used, so an entry
 left as zeros is never mistaken for free memory.
 
-**What the physical map covers.** Kinds 1 to 7 are memory the kernel may
-read or write, and the boot stage maps every 2 MiB block that holds any
-of them; kinds 8 (device), 9 (persistent) and 10 (reserved) are left out.
+**What the physical map covers.** Kinds 1 to 7 are covered by the map:
+the boot stage maps every 2 MiB block that holds any of them, writable;
+kinds 8 (device), 9 (persistent) and 10 (reserved) are left out. Covered
+is not the same as the kernel's to change: firmware runtime (5) and ACPI
+preserved (7) memory are covered but must never be touched, and neither
+must the bytes of a left-out region that share a 2 MiB block with
+covered memory, which the map also reaches, writable.
 Device registers get mappings of their own from the drivers that need
 them; persistent memory is a storage-like device that will get its own;
 reserved memory, which also stands for unusable memory, processor
@@ -226,8 +230,11 @@ the builder checks. Every refusal stops the boot with a line starting
 `BISMUTH HANDOFF ERROR:`.
 
 **What counts as the kernel's own:** each loaded segment's pages, the
-stack's 16 pages and the whole block of table frames, used or not: 54
-for the kernel's addresses and the ones the physical map took.
+stack's 16 pages and the whole block of table frames set aside, used or
+not: 54 for the kernel's addresses and as many as the first reading of the
+memory map called for the physical map, which is more than the map took if
+the second reading needs fewer (`docs/boot.md`, "The map of physical
+memory").
 The kernel runs from all of them, and the tables in use are made of the
 last. All are loader data, so all lie in loader memory, as the builder
 requires. **What stays loader memory:** the boot stage's own code and

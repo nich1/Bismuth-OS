@@ -124,6 +124,76 @@ pub fn selectors() -> [u16; 7] {
     [cs, ds, es, ss, fs, gs, tr]
 }
 
+/// What [`mark_stack`] fills the unused stack with: "STACKMRK" read as
+/// little-endian bytes.
+const STACK_MARKER: u64 = u64::from_le_bytes(*b"STACKMRK");
+
+/// Fills the kernel's stack (`STACK_BOTTOM` to `STACK_TOP`,
+/// `elf/src/place.rs`) with [`STACK_MARKER`] from its lowest address up to
+/// the stack pointer, so that [`stack_used`] can later find how deep it
+/// went. Does nothing unless the stack pointer is on that stack.
+///
+/// `REP STOSQ` (SDM vol. 2B, "STOS/STOSB/STOSW/STOSD/STOSQ—Store String"
+/// and "REP/REPE/REPZ/REPNE/REPNZ—Repeat String Operation Prefix") writes
+/// `rax` to `rcx` words from `rdi` upwards, the direction flag being clear
+/// on entry to an `asm!` block.
+pub fn mark_stack() {
+    // SAFETY: only the words below the stack pointer are written, and only
+    // when it lies on the kernel's stack, whose pages are mapped writable
+    // down to `STACK_BOTTOM`. Nothing live is below the stack pointer: the
+    // kernel's target has no red zone (`disable-redzone` in the
+    // `x86_64-unknown-none` target specification), so compiled code keeps
+    // nothing there, and interrupts are off (the entry check refuses
+    // `RFLAGS.IF` set and nothing in the kernel turns it on). The
+    // non-maskable interrupt and the machine check, which could still
+    // arrive, run on interrupt stacks of their own; any other exception is
+    // reported and the kernel stops. The block pushes nothing, and
+    // declares every register it changes.
+    unsafe {
+        asm!(
+            "mov rcx, rsp",
+            "cmp rcx, {top}",
+            "ja 2f",
+            "sub rcx, rdi",
+            "jbe 2f",
+            "shr rcx, 3",
+            "rep stosq",
+            "2:",
+            top = in(reg) bismuth_elf::place::STACK_TOP,
+            inout("rdi") bismuth_elf::place::STACK_BOTTOM => _,
+            in("rax") STACK_MARKER,
+            out("rcx") _,
+            options(nostack),
+        );
+    }
+}
+
+/// How many bytes below `STACK_TOP` the stack has been used since
+/// [`mark_stack`]: from the top to the lowest word that no longer holds
+/// [`STACK_MARKER`]. `REPE SCASQ` (SDM vol. 2B, "SCAS/SCASB/SCASW/SCASD—Scan
+/// String", and the `REP` prefixes) compares `rax` with the words from
+/// `rdi` upwards until one differs, leaving `rdi` just past it.
+pub fn stack_used() -> u64 {
+    use bismuth_elf::place::{PAGE_SIZE, STACK_BOTTOM, STACK_PAGES, STACK_TOP};
+    let past: u64;
+    // SAFETY: reads the kernel's stack, mapped readable from `STACK_BOTTOM`
+    // to `STACK_TOP`, `rcx` words of it at most, so never past the top;
+    // writes no memory, pushes nothing, and declares every register it
+    // changes.
+    unsafe {
+        asm!(
+            "repe scasq",
+            inout("rdi") STACK_BOTTOM => past,
+            inout("rcx") STACK_PAGES * PAGE_SIZE / 8 => _,
+            in("rax") STACK_MARKER,
+            options(nostack, readonly),
+        );
+    }
+    // `rdi` is eight bytes past the first word that differed, and at most
+    // `STACK_TOP`.
+    STACK_TOP - (past - 8)
+}
+
 /// Stops the processor for good, waking only to go back to sleep.
 pub fn halt_forever() -> ! {
     loop {

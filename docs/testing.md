@@ -35,13 +35,15 @@ segments, its size and the checksum of its pages; and from the memory
 QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in.
 
-There are twenty-five scenarios: a good boot, kernel files that are
+There are twenty-six scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
-hand-off structure with damaged physical map fields, a good boot with
-5 GiB, memory above 4 GiB, and nine deliberate faults, two of them
-through the map of physical memory (the last with 5 GiB too). All but
-those two run with 256 MiB. `docs/boot.md`, "How it is tested", lists
+hand-off structure with damaged physical map fields, one whose map base
+is moved to where nothing is mapped (the kernel's first read through it
+faults), a good boot with 5 GiB, memory above 4 GiB, and nine deliberate
+faults, two of them through the map of physical memory. Two run with
+5 GiB, `large-memory` and the fault `fault-read-hole`; the rest, among
+them `fault-run-map`, run with 256 MiB. `docs/boot.md`, "How it is tested", lists
 them with their lines, and `docs/kernel.md` describes the fault
 scenarios. Without hardware acceleration a 256 MiB boot takes about 1.5 s
 on the development machine and a 5 GiB one about 2 s; the code host's

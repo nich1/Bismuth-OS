@@ -1,9 +1,12 @@
 //! The kernel's map of all physical memory: every 2 MiB block that holds
-//! memory the firmware's memory map lists of a type the kernel may read or
-//! write ([`mapped_type`]), at [`BASE`] plus its physical address, readable
-//! and writable, never executable. Device registers, reserved, unusable,
-//! persistent and unaccepted memory are left out. `docs/boot.md`, "The map
-//! of physical memory", explains it.
+//! memory the firmware's memory map lists of a type the map covers
+//! ([`mapped_type`]), at [`BASE`] plus its physical address, readable and
+//! writable, never executable. Device registers, reserved, unusable,
+//! persistent and unaccepted memory are left out, unless they share a
+//! 2 MiB block with covered memory. Covered firmware runtime and ACPI NVS
+//! memory, and left-out bytes in a covered block, must never be touched
+//! through the map. `docs/boot.md`, "The map of physical memory", explains
+//! it.
 //!
 //! How many tables it needs, from a memory map; building it with the table
 //! builder; and checking what the tables in use hold, by other code than
@@ -135,7 +138,9 @@ pub struct Extent {
 /// becomes, so the map and the memory map the kernel gets cannot disagree.
 /// That is types 1 to 7, 9 and 10 (UEFI 2.10, section 7.2): loader code and
 /// data, boot-services code and data, runtime-services code and data,
-/// conventional memory, ACPI reclaimable memory and ACPI NVS. A descriptor
+/// conventional memory, ACPI reclaimable memory and ACPI NVS, covered by
+/// the map though runtime-services and ACPI NVS memory must never be
+/// touched. A descriptor
 /// marked `EFI_MEMORY_SP` arrives here as reserved and is left out too.
 pub fn mapped_type(firmware_type: u32) -> bool {
     Kind::from_firmware_type(firmware_type).in_physical_map()

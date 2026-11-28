@@ -1,8 +1,10 @@
 //! Deliberate faults, for the boot test: with one of the kernel's `fault-*`
 //! features on, the kernel makes that fault once its tables are loaded and
 //! it has read the hand-off structure and checked the map of physical
-//! memory, and the test checks the kernel's own report of it. Each one that is about a page's permissions shows the
-//! processor enforcing what the boot stage mapped. With no such feature on, [`make_if_asked`] does nothing.
+//! memory, and the test checks the kernel's own report of it. Each one that
+//! is about a page's permissions shows the processor enforcing what the
+//! boot stage mapped. With no such feature on, [`make_if_asked`] does
+//! nothing.
 //!
 //! Each fault is made by one instruction in an `asm!` block, so what the
 //! processor sees is exactly that instruction. If a fault did not happen,
@@ -45,8 +47,9 @@ pub fn make_if_asked(targets: &Targets) {
         let written = unsafe { targets.physical.write_u64(targets.frame, 0xC3) };
         if written.is_ok() {
             // SAFETY: the map is never executable, so fetching from it
-            // raises #PF; were it run, the `ret` comes straight back and
-            // changes nothing but the stack pointer, back to where it was.
+            // raises #PF; were it run, the `ret` comes straight back with
+            // the stack pointer where it was, and the frame keeps the byte
+            // written to it, free memory nothing else uses.
             unsafe { asm!("call {}", in(reg) address) }
         }
     }

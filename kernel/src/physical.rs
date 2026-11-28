@@ -5,9 +5,15 @@
 //! map's base plus the physical address, if it lies inside the reach;
 //! outside it is refused with an error, never a panic.
 //!
-//! Inside the reach, a 2 MiB block that holds no memory the kernel may use
-//! is not mapped, so touching it faults: [`Physical::address`] does not
-//! know which blocks those are, only the hand-off's regions do.
+//! Inside the reach, a 2 MiB block that holds no memory the map covers
+//! ([`bismuth_handoff::Kind::in_physical_map`]) is not mapped, so touching
+//! it faults: [`Physical::address`] does not know which blocks those are,
+//! only the hand-off's regions do. A block that does hold covered memory
+//! is mapped whole, writable, even where part of it is left out: with
+//! 256 MiB, QEMU's 512 KiB of reserved memory at 0xF6ED000 shares a block
+//! with usable memory, and block 0 holds the unlisted hole below 1 MiB.
+//! Such bytes, like firmware runtime and ACPI preserved memory, which are
+//! covered, must never be touched through the map.
 //!
 //! The address arithmetic has no hardware code, so `xtask` also compiles
 //! this file on the development machine (with `#[path]`) and runs the tests
@@ -33,10 +39,11 @@ pub struct Physical {
 }
 
 impl Physical {
-    /// The map the checked hand-off structure names; the reader has held
-    /// its fields to the rules of [`PhysicalMap::is_valid`].
-    pub fn new(map: PhysicalMap) -> Self {
-        Physical { map }
+    /// The map `map` describes, or `None` unless its fields keep the rules
+    /// of [`PhysicalMap::is_valid`], the ones the hand-off reader holds
+    /// them to: [`Physical::address`]'s sum relies on them.
+    pub fn new(map: PhysicalMap) -> Option<Self> {
+        map.is_valid().then_some(Physical { map })
     }
 
     /// Where physical address 0 appears.
@@ -182,7 +189,37 @@ mod tests {
     const BASE: u64 = 0xFFFF_8000_0000_0000;
 
     fn map(reach: u64) -> Physical {
-        Physical::new(PhysicalMap { base: BASE, reach })
+        Physical::new(PhysicalMap { base: BASE, reach }).expect("a valid map")
+    }
+
+    #[test]
+    fn a_map_the_hand_off_reader_would_refuse_is_refused() {
+        for (base, reach) in [
+            // Its end does not fit in 64 bits: `address(0x1000, 8)` would
+            // overflow.
+            (0xFFFF_FFFF_FFFF_F000, 2 << 20),
+            (0xFFFF_FFFF_FFE0_0000, 2 << 20),
+            (0xFFFF_FFFF_FFC0_0000, 4 << 20),
+            // In the lower half, off 2 MiB, no reach, a reach off 2 MiB.
+            (0x0000_7FFF_FFE0_0000, 2 << 20),
+            (BASE + 0x1000, 2 << 20),
+            (BASE, 0),
+            (BASE, (2 << 20) + 0x1000),
+        ] {
+            assert_eq!(
+                Physical::new(PhysicalMap { base, reach }),
+                None,
+                "{base:#x} {reach:#x}"
+            );
+        }
+        // Ending 2 MiB below the end of the address range is still a valid
+        // map.
+        let last = Physical::new(PhysicalMap {
+            base: 0xFFFF_FFFF_FFC0_0000,
+            reach: 2 << 20,
+        })
+        .expect("a valid map");
+        assert_eq!(last.address(0x1000, 8), Ok(0xFFFF_FFFF_FFC0_1000));
     }
 
     #[test]

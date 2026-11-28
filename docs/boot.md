@@ -119,10 +119,11 @@ The boot stage then does eight things:
    own processor tables and prints `BISMUTH KERNEL TABLES OK`
    (`docs/kernel.md`), reads the structure, prints `BISMUTH KERNEL MEMORY
    regions=41 usable=52425 kernel=101` (the numbers are an example),
+   prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093` (QEMU with 256 MiB), then `BISMUTH KERNEL OK` on the
-   serial port, and stops.
+   frame=65093 stack=10720` (QEMU with 256 MiB), then `BISMUTH KERNEL OK`
+   on the serial port, and stops.
 
 Each failure gets its own line, and then the boot stage stops, putting the
 processor to sleep in a loop, because it is the only thing running. There
@@ -211,14 +212,17 @@ structure (`docs/handoff.md`) with the `handoff` library, from the saved
 map, in `boot/src/handoff.rs`: every firmware descriptor, stepping by the
 entry size the firmware states, then the kernel's own ranges set aside:
 each segment's pages, the stack's 16 pages and the whole block of table
-frames: 54 for the kernel's addresses and those the map of physical
-memory took (two under QEMU with 256 MiB). It also records the map's
+frames set aside: 54 for the kernel's addresses and as many as the first
+reading of the memory map called for the map of physical memory (two
+under QEMU with 256 MiB), more than the map took if the second reading
+needs fewer. It also records the map's
 base and reach. It writes the structure into the hand-off window's pages,
 allocated before the map was read, and never writes them again. Any
 refusal stops the boot with a `BISMUTH HANDOFF ERROR:` line. The test
 build with the `damage-handoff` feature also damages the structure's
-marker once it is written, and the one with `damage-physical-map` moves
-the map's base 4 KiB off 2 MiB, for the boot test.
+marker once it is written, the one with `damage-physical-map` moves
+the map's base 4 KiB off 2 MiB, and the one with `move-physical-map`
+moves it by 512 GiB, under top-level entry 257, for the boot test.
 
 ### How the kernel is entered
 
@@ -436,14 +440,17 @@ before it leaves the firmware, and the kernel learns where it is from the
 hand-off structure (`docs/handoff.md`).
 
 **What it covers.** Every 2 MiB block that overlaps a descriptor of the
-firmware's memory map whose type is memory the kernel may read or write:
-UEFI types 1 to 7, 9 and 10 (UEFI 2.10, section 7.2), that is loader code
+firmware's memory map of a type the map covers: UEFI types 1 to 7, 9 and
+10 (UEFI 2.10, section 7.2), that is loader code
 and data, boot-services code and data, runtime-services code and data,
 conventional memory, ACPI reclaimable memory and ACPI NVS. In the
 hand-off's terms those are the kinds usable, kernel, boot services,
 loader, firmware runtime, ACPI reclaimable and ACPI preserved; the boot
 stage and the hand-off library use the one rule, `Kind::in_physical_map`,
-so they cannot disagree. Left out:
+so they cannot disagree. Covered is not the same as the kernel's to
+change: runtime-services memory and ACPI NVS are covered, writable, and
+must never be touched. Left out, unless they share a 2 MiB block with
+covered memory:
 
 | Type | Number | Why it is left out |
 |---|---|---|
@@ -455,9 +462,13 @@ so they cannot disagree. Left out:
 | `EfiUnacceptedMemoryType` | 15 | Must not be touched before it is accepted |
 | Any other number, and memory marked `EFI_MEMORY_SP` | | Not known to be memory the kernel may use; specific-purpose memory is read as reserved |
 
-Because the map is made of 2 MiB blocks, a covered block can also hold
-bytes that are not memory: block 0, for example, holds the legacy hole
-from 640 KiB to 1 MiB, which QEMU's firmware does not list. The map's
+Because the map is made of 2 MiB blocks, a block that holds covered
+memory is mapped whole, writable, so a left-out descriptor that shares it
+is mapped too: that happens on every QEMU boot, where with 256 MiB the
+firmware lists 512 KiB of reserved memory at 0xF6ED000, inside a block of
+usable memory. A covered block can also hold bytes the firmware does not
+list at all: block 0 holds the legacy hole from 640 KiB to 1 MiB. Such
+bytes are reachable through the map but must never be touched through it. The map's
 *reach* is the end of the last covered block: physical addresses below it
 are in range, but a 2 MiB block below it that no covered descriptor
 touches is left out, so reading it faults. With 256 MiB QEMU has none;
@@ -489,8 +500,10 @@ with 5 GiB the 2 GiB below 4 GiB hold no memory and are left out.
    below 512 GiB must be missing unless a covered descriptor shares it;
    every mapped 2 MiB up to the end of the reach's gigabyte must hold
    covered memory and lie below the reach; and the tables taken must be
-   exactly the count from step 1, so there is no last-level table under
-   the map and no directory beyond those gigabytes. Then it reads every
+   exactly the count the second reading of step 2 calls for, so there is
+   no last-level table under the map and no directory beyond those
+   gigabytes. (The count from step 1 only sizes the block of frames and
+   decides the `grew` refusal.) Then it reads every
    page of the kernel's copy through the map; their sum must be the
    copy's.
 5. It prints `BISMUTH PHYSICAL MAP base=<base> reach=<n>MiB blocks=<n>
@@ -645,7 +658,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    has printed its `MEMORY` line, a second boot stage with the boot
    stage's `damage-handoff` feature, which damages the hand-off
    structure's marker after writing it, a third with `damage-physical-map`,
-   which moves the physical map's base in it off 2 MiB, and one more
+   which moves the physical map's base in it off 2 MiB, a fourth with
+   `move-physical-map`, which moves the base by 512 GiB to where nothing
+   is mapped, and one more
    kernel file for each of the kernel's nine `fault-*` features, which
    make one fault each once the kernel's physical map line is printed.
 2. For each scenario below it lays out a separate disk folder, starts QEMU
@@ -675,7 +690,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The twenty-five scenarios: the sixteen in the table below, then the
+The twenty-six scenarios: the seventeen in the table below, then the
 nine fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -701,10 +716,12 @@ line of the same boot (counted by the boot stage from the firmware's
 map, and summed by the kernel from the structure the boot stage built),
 and as the kernel's own exactly the file's segment pages as the test lays
 them out, plus the stack's 16 pages, the 54 table frames and the map's
-tables of the boot stage's line, then `BISMUTH KERNEL PHYSICAL MAP
-blocks=... tables=... reach=...MiB frame=...` with the same blocks,
-tables and reach as the boot stage's line, counted by the kernel from its
-own side, and a page below 256 MiB. So the usable memory the kernel
+tables of the boot stage's line, then `BISMUTH KERNEL CHECKING PHYSICAL
+MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
+blocks=... tables=... reach=...MiB frame=... stack=...` with the same
+blocks, tables and reach as the boot stage's line, counted by the kernel
+from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
+stack used by the proof (10720 measured). So the usable memory the kernel
 reports is tied to what QEMU was given.
 
 | Disk | Expected lines | Exit code |
@@ -724,6 +741,7 @@ reports is tied to what QEMU was given.
 | The kernel file built to panic once it has read the hand-off | Started up to the `MEMORY` line, then `BISMUTH KERNEL PANIC`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to damage the hand-off structure's marker | Started up to the `JUMP` line and the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the marker is wrong`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base off 2 MiB | Started up to the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, then `BISMUTH KERNEL OK` | 65 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
@@ -736,7 +754,7 @@ line; they are described in `docs/kernel.md`. The 5 GiB boots take about
 1.5 s for 256 MiB; they were not timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
-`panic-at-entry` and `fault-*` features are off in normal builds. On a real PC nothing
+`move-physical-map`, `panic-at-entry` and `fault-*` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage

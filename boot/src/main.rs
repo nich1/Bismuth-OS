@@ -191,6 +191,13 @@ pub unsafe extern "efiapi" fn efi_main(
             if let Some(byte) = placed.handoff.get_mut(25) {
                 *byte ^= 0x10;
             }
+            // Byte 28 holds bits 39 to 32 of the base: its top bit is bit
+            // 39, so the base moves by 512 GiB, from top-level entry 256 to
+            // 257, and still keeps the reader's rules.
+            #[cfg(feature = "move-physical-map")]
+            if let Some(byte) = placed.handoff.get_mut(28) {
+                *byte ^= 0x80;
+            }
             if let Err(failure) = &built {
                 serial.write_str(report::handoff_error_line(failure).as_str());
                 serial.write_str("\n");

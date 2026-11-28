@@ -167,8 +167,10 @@ impl Kind {
         }
     }
 
-    /// Whether the kernel's map of physical memory covers this kind: memory
-    /// the kernel may read or write. Not a device's registers, not
+    /// Whether the kernel's map of physical memory covers this kind. Covered
+    /// does not mean the kernel may change it: firmware runtime and ACPI
+    /// preserved memory are covered and must never be touched. Not a
+    /// device's registers, not
     /// persistent memory (a storage-like device that gets a mapping of its
     /// own), and not reserved memory, which is not to be touched: reserved
     /// stands for unusable memory, processor firmware, memory not yet
