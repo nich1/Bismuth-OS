@@ -18,6 +18,54 @@ fn usage_commands(usage: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The usage text's lines that [`usage_commands`] would skip although they
+/// could be a command: every line must be blank, a heading (unindented, and
+/// the first line or ending in `:`), a command (two spaces) or a description
+/// (ten spaces, under its command's name). Any other indentation, or a tab,
+/// is reported.
+fn usage_layout_problems(usage: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (index, line) in usage.lines().enumerate() {
+        let text = line.trim_start();
+        let indent = &line[..line.len() - text.len()];
+        let problem = if indent.contains(|c| c != ' ') {
+            "is not indented with spaces only".to_string()
+        } else if text.is_empty() || matches!(indent.len(), 2 | 10) {
+            continue;
+        } else if indent.is_empty() {
+            if index == 0 || text.ends_with(':') {
+                continue;
+            }
+            "is not a heading ending in `:`".to_string()
+        } else {
+            format!("is indented by {} spaces", indent.len())
+        };
+        problems.push(format!("line {} {problem}: {line:?}", index + 1));
+    }
+    problems
+}
+
+/// The commands `main()` accepts: the first word of each pattern of its
+/// `match args[..]`, in the layout `cargo fmt` gives it, with an arm's
+/// pattern starting `["` or on its own line after `[`, eight spaces in.
+fn dispatched_commands(source: &str) -> Vec<&str> {
+    let (_, arms) = source
+        .split_once("let result = match args[..] {\n")
+        .expect("main() matches on args[..]");
+    let arms = arms.split("\n        _ =>").next().unwrap_or("");
+    let mut lines = arms.lines();
+    let mut commands = Vec::new();
+    while let Some(line) = lines.next() {
+        let pattern = match line.strip_prefix("        [") {
+            Some("") => lines.next().unwrap_or("").trim_start(),
+            Some(pattern) => pattern,
+            None => continue,
+        };
+        commands.extend(pattern.split('"').nth(1));
+    }
+    commands
+}
+
 /// The commands a document's command table names: the table whose header
 /// starts `| Command |`, and in the first cell of each row every code span,
 /// without `cargo xtask ` and without anything after the command's name.
@@ -39,6 +87,16 @@ fn table_commands(document: &str) -> Vec<&str> {
         }
     }
     commands
+}
+
+/// A document's command table as it is written: the line starting
+/// `| Command |` and every line after it that starts with `|`.
+fn command_table(document: &str) -> Vec<&str> {
+    document
+        .lines()
+        .skip_while(|line| !line.starts_with("| Command |"))
+        .take_while(|line| line.starts_with('|'))
+        .collect()
 }
 
 /// What differs between the usage text and a document's command table.
@@ -71,6 +129,40 @@ fn every_command_table_matches_the_usage_text() {
 }
 
 #[test]
+fn every_document_with_a_command_table_is_checked() {
+    let root = crate::root();
+    let files = crate::map_rows::repository_files(&root).expect("the repository lists");
+    let with_table: Vec<&str> = files
+        .iter()
+        .filter(|file| file.ends_with(".md"))
+        .filter(|file| match std::fs::read_to_string(root.join(file)) {
+            Ok(text) => text.lines().any(|line| line.starts_with("| Command |")),
+            // Other tests write and remove files of their own meanwhile.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("{file}: {error}"),
+        })
+        .map(String::as_str)
+        .collect();
+    let checked: Vec<&str> = DOCUMENTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(with_table, checked, "found, then checked");
+}
+
+#[test]
+fn the_command_tables_are_the_same_word_for_word() {
+    let (first, text) = DOCUMENTS[0];
+    let table = command_table(text);
+    assert!(table.len() > 2, "{first} has no command table");
+    for (name, other) in &DOCUMENTS[1..] {
+        assert_eq!(command_table(other), table, "{name}, then {first}");
+    }
+    let document = "x\n| Command | What |\n|---|---|\n| `a` | b |\n\n| Part | Where |\n";
+    assert_eq!(
+        command_table(document),
+        ["| Command | What |", "|---|---|", "| `a` | b |"]
+    );
+}
+
+#[test]
 fn the_usage_text_is_read_as_its_commands() {
     let usage = "usage: cargo xtask <task>\n\ntasks:\n  build   build it\n  \
                  snapshot [--update]\n          build, then print\n\
@@ -80,6 +172,44 @@ fn the_usage_text_is_read_as_its_commands() {
     assert!(
         real.contains(&"build") && real.contains(&"issue-list"),
         "{real:?}"
+    );
+}
+
+#[test]
+fn the_usage_text_has_only_headings_commands_and_descriptions() {
+    assert_eq!(usage_layout_problems(crate::USAGE), Vec::<String>::new());
+    let usage = "usage: cargo xtask <task>\n\ntasks:\n  build   x\n          more of x\n\
+                 \x20  pr-frob\n\tpr-tab\npr-flush\n        short continuation\n";
+    assert_eq!(
+        usage_layout_problems(usage),
+        [
+            "line 6 is indented by 3 spaces: \"   pr-frob\"",
+            "line 7 is not indented with spaces only: \"\\tpr-tab\"",
+            "line 8 is not a heading ending in `:`: \"pr-flush\"",
+            "line 9 is indented by 8 spaces: \"        short continuation\"",
+        ]
+    );
+}
+
+#[test]
+fn the_usage_text_lists_the_commands_main_accepts() {
+    let mut listed = usage_commands(crate::USAGE);
+    let mut accepted = dispatched_commands(include_str!("main.rs"));
+    listed.sort_unstable();
+    accepted.sort_unstable();
+    accepted.dedup();
+    assert_eq!(listed, accepted, "usage text, then main()");
+}
+
+#[test]
+fn the_dispatch_is_read_as_its_commands() {
+    let source = "fn x() {}\nfn main() {\n    let result = match args[..] {\n        \
+                  [\"build\"] => build(false),\n        [\"snapshot\", \"--update\"] => \
+                  snapshot(true),\n        [\n            \"issue-new\",\n            \
+                  \"--title\",\n        ] => x(),\n        _ => {\n        [\"after\"]\n";
+    assert_eq!(
+        dispatched_commands(source),
+        ["build", "snapshot", "issue-new"]
     );
 }
 

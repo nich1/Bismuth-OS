@@ -14,7 +14,7 @@ agent and the pull request checks all run exactly the same thing.
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
-| Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader and the ACPI reader each have a fixed-seed corruption test among their unit tests |
+| Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
 | Proofs | Core rules holding for every possible input | Every pull request that touches the core | Planned, with the memory manager |
 | Benchmarks with thresholds | Slowdowns | Every pull request | Planned, once there is something to measure |
 | A run on real hardware | Whatever QEMU hides | At milestones | Planned |
@@ -43,8 +43,10 @@ Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, or reported
 a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
-waiting for the time limit. All scenarios run even when one fails, and
-each prints its name, time and lines.
+waiting for the time limit. All scenarios run even when one fails. Each
+prints its name and time, and a passing one the lines it matched as the
+boot printed them, so where an expected line has a range or a `?`, the
+value seen is shown.
 
 ## The kernel file
 
@@ -57,6 +59,26 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## What `cargo xtask check` prints
+
+Each step prints one line starting `check: <step>: `, among the tools' own
+output: `ok`, `ok, <note>`, `NOT RUN: <where it looked for QEMU>` or
+`FAILED: <reason>`. Every further line of a reason starts `check: <step>: `
+too. A step that panics has failed, with the reason `panicked: <message>`.
+The last line is the verdict: `check passed` (exit code 0), `check FAILED
+at <step>` (1), or, when only the boot test could not run for lack of QEMU,
+`boot test NOT RUN: QEMU is not installed` (3).
+
+With `BISMUTH_REQUIRE_QEMU` set, a missing QEMU fails the check instead.
+Any value but empty and `0` sets it, `false` among them. The CI workflow
+sets it to `1`.
+
+The unit tests in `xtask/src/check_tests.rs` hold the list of steps to the
+workspace: each package built for the development machine has its unit
+tests and its lints with `--all-targets`, the boot stage and the kernel
+their lints for their own targets with and without `qemu-exit`, and every
+lint step ends with `-D warnings`.
 
 ## Rules
 
@@ -100,8 +122,9 @@ The report is sorted `key: value` lines. Today it holds:
   `unsafe attributes in <file>`, `unsafe extern blocks in <file>` and
   `unsafe impls in <file>`: for each Rust file under `boot/src`,
   `kernel/src`, `acpi/src`, `apic/src`, `descriptors/src`, `elf/src`,
-  `frames/src`, `handoff/src`, `nvme/src`, `paging/src`, `pci/src` and
-  `timers/src`, how many `unsafe { ... }` blocks, `unsafe fn` declarations, `#[unsafe(...)]`
+  `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`, `paging/src`,
+  `pci/src` and `timers/src`,
+  how many `unsafe { ... }` blocks, `unsafe fn` declarations, `#[unsafe(...)]`
   attributes (such as `#[unsafe(no_mangle)]` and `#[unsafe(naked)]`),
   `unsafe extern` blocks and `unsafe impl`s it contains. `unsafe` marks code
   the compiler cannot check for memory safety, so its count is a rough

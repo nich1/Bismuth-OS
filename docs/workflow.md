@@ -37,7 +37,10 @@ definitions are in `.claude/agents/`.
    implementer's reasoning. At most two passes: only wrong behaviour goes
    back; other findings are listed in the pull request.
 6. **Pull request.** Opened as the owner, with the problem, the result, the
-   evidence and what is left.
+   evidence and what is left. A change to a command that opens or changes
+   a pull request is first run for real on its own pull request, opened as
+   a draft before verification; that draft is then updated and marked
+   ready instead.
 7. **Checks.** Tests, authorship and naming all run automatically.
 8. **Owner.** Merging is the approval. A comment sends the work back.
 9. **After merge.** The issue closes with the merge, and the orchestrator

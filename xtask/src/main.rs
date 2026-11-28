@@ -17,9 +17,14 @@ use std::time::{Duration, Instant};
 use bismuth_elf::place;
 
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
 mod command_tables;
 mod footprint;
 mod host;
+mod map_rows;
+#[cfg(test)]
+mod skills;
 
 // The boot stage's report text has no firmware code, so its unit tests run
 // here, on the development machine, where the boot stage itself cannot.
@@ -65,8 +70,9 @@ code host tasks (need gh, GitHub's command-line tool):
   issue-read <number>
   issue-comment <number> --body-file <path>
   issue-new --title <text> --body-file <path> [--label <name>]
-  pr-open --title <text> --body-file <path> [--draft]
-          push the current branch and open a pull request against main
+  pr-open --title <text> --body-file <path> [--base <branch>] [--draft]
+          push the current branch and open a pull request against the
+          base branch, main unless given
   pr-edit --body-file <path>
   pr-ready
   pr-wait [<number>]
@@ -132,10 +138,31 @@ fn main() -> ExitCode {
             "--label",
             label,
         ] => host::issue_new(title, body, Some(label)),
-        ["pr-open", "--title", title, "--body-file", body] => host::pr_open(title, body, false),
-        ["pr-open", "--title", title, "--body-file", body, "--draft"] => {
-            host::pr_open(title, body, true)
+        ["pr-open", "--title", title, "--body-file", body] => {
+            host::pr_open(title, body, "main", false)
         }
+        ["pr-open", "--title", title, "--body-file", body, "--draft"] => {
+            host::pr_open(title, body, "main", true)
+        }
+        [
+            "pr-open",
+            "--title",
+            title,
+            "--body-file",
+            body,
+            "--base",
+            base,
+        ] => host::pr_open(title, body, base, false),
+        [
+            "pr-open",
+            "--title",
+            title,
+            "--body-file",
+            body,
+            "--base",
+            base,
+            "--draft",
+        ] => host::pr_open(title, body, base, true),
         ["pr-edit", "--body-file", body] => host::pr_edit(body),
         ["pr-ready"] => host::pr_ready(),
         ["pr-wait"] => host::pr_wait(None),
@@ -1381,7 +1408,8 @@ fn test() -> Result<()> {
             "boot scenario {} passed in {seconds:.1} s, exit code {}:",
             scenario.name, scenario.exit_code
         );
-        for line in &scenario.lines {
+        // The lines as printed, so a range or a `?` shows the real value.
+        for line in seen_lines(&scenario.lines, &serial).unwrap_or_default() {
             println!("  {line}");
         }
         if scenario.fault.is_some() {
@@ -1449,12 +1477,8 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             scenario.exit_code
         ));
     }
-    let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
-    let mut named = Named::new();
-    for line in &scenario.lines {
-        if !printed.any(|printed| line_matches_named(line, printed, &mut named)) {
-            return Some(format!("serial output did not contain {line:?} in order"));
-        }
+    if let Err(reason) = seen_lines(&scenario.lines, serial) {
+        return Some(reason);
     }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
     if let Some(line) = all.find(|line| scenario.absent.iter().any(|absent| absent == line)) {
@@ -1468,6 +1492,25 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             "serial output did not contain a {FAULT_MARKER:?}line"
         )),
     }
+}
+
+/// The lines of `serial` that are the `expected` lines in order (see
+/// [`line_matches_named`]), each the first match after the one before, or
+/// why there are none.
+fn seen_lines<'s>(
+    expected: &[String],
+    serial: &'s str,
+) -> std::result::Result<Vec<&'s str>, String> {
+    let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
+    let mut named = Named::new();
+    let mut seen = Vec::new();
+    for line in expected {
+        match printed.find(|printed| line_matches_named(line, printed, &mut named)) {
+            Some(found) => seen.push(found),
+            None => return Err(format!("serial output did not contain {line:?} in order")),
+        }
+    }
+    Ok(seen)
 }
 
 /// Boots the folder `disk` in QEMU with no window, imitating processor model
@@ -1542,12 +1585,43 @@ enum Stop {
     QemuMissing(String),
 }
 
-/// One step of `check`: its name, and what runs it. On success it returns a
-/// note for the step's summary line, empty for none.
-type Step<'a> = (
-    &'static str,
-    Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a>,
-);
+/// One step of `check`: its name, and what it runs.
+type Step<'a> = (&'static str, Action<'a>);
+
+/// What a step of `check` runs. On success it gives a note for the step's
+/// summary line, empty for none.
+enum Action<'a> {
+    /// `cargo` with these arguments, from the repository root; no note.
+    Cargo(Vec<&'static str>),
+    /// Code of its own.
+    Run(Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a>),
+}
+
+/// The step `check` is running, for the panic hook it installs.
+static CURRENT_STEP: Mutex<&str> = Mutex::new("");
+
+/// The lines that end a check failed at step `name` for `reason`: every
+/// line of the reason starts `check: <name>: `, the first also `FAILED: `,
+/// and the verdict follows.
+fn failure_lines(name: &str, reason: &str) -> Vec<String> {
+    let mut lines = reason.lines();
+    let mut out = vec![format!(
+        "check: {name}: FAILED: {}",
+        lines.next().unwrap_or("")
+    )];
+    out.extend(lines.map(|line| format!("check: {name}: {line}")));
+    out.push(format!("check FAILED at {name}"));
+    out
+}
+
+/// The text a panic was raised with, if it was text.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("without a message")
+}
 
 /// What `check` exits with when nothing failed but a step could not run
 /// because QEMU is missing. 1 is a failure and 2 a usage error.
@@ -1561,12 +1635,28 @@ const CHECK_NOT_RUN_EXIT: u8 = 3;
 /// the tools' own output. The last line is the verdict.
 ///
 /// The first failing step ends the check; the steps after it do not run. A
-/// step that finds QEMU missing is a failure if `require_qemu`; otherwise the
-/// rest still run, and unless one fails, the last line says what did not run.
-fn run_steps(steps: Vec<Step>, require_qemu: bool, report: &mut dyn FnMut(&str)) -> u8 {
+/// step that panics has failed. A step that finds QEMU missing is a failure
+/// if `require_qemu`; otherwise the rest still run, and unless one fails,
+/// the last line says what did not run.
+fn run_steps<'a>(steps: Vec<Step<'a>>, require_qemu: bool, report: &mut dyn FnMut(&str)) -> u8 {
     let mut not_run = None;
-    for (name, step) in steps {
-        let reason = match step() {
+    for (name, action) in steps {
+        if let Ok(mut current) = CURRENT_STEP.lock() {
+            *current = name;
+        }
+        let step: Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a> = match action {
+            Action::Cargo(args) => {
+                let what = format!("cargo {}", args.join(" "));
+                Box::new(move || passed(run_checked(cargo().args(&args), &what)))
+            }
+            Action::Run(step) => step,
+        };
+        // Caught here where panics unwind, as in the unit tests; the xtask
+        // program aborts on a panic, and `check`'s panic hook reports it.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).unwrap_or_else(
+            |payload| Err(Stop::Failed(format!("panicked: {}", panic_text(&*payload)))),
+        );
+        let reason = match outcome {
             Ok(note) if note.is_empty() => {
                 report(&format!("check: {name}: ok"));
                 continue;
@@ -1585,8 +1675,9 @@ fn run_steps(steps: Vec<Step>, require_qemu: bool, report: &mut dyn FnMut(&str))
             }
             Err(Stop::Failed(reason)) => reason,
         };
-        report(&format!("check: {name}: FAILED: {reason}"));
-        report(&format!("check FAILED at {name}"));
+        for line in failure_lines(name, &reason) {
+            report(&line);
+        }
         return 1;
     }
     match not_run {
@@ -1608,36 +1699,60 @@ fn passed(result: Result<()>) -> std::result::Result<String, Stop> {
 
 /// A step that runs `cargo` with `args`.
 fn cargo_step<'a>(name: &'static str, args: Vec<&'static str>) -> Step<'a> {
-    let what = format!("cargo {}", args.join(" "));
-    (
-        name,
-        Box::new(move || passed(run_checked(cargo().args(&args), &what))),
-    )
+    (name, Action::Cargo(args))
+}
+
+/// Whether `BISMUTH_REQUIRE_QEMU`, with the value `value` or unset, asks
+/// for a missing QEMU to fail the check: any value but empty and `0` does,
+/// `false` among them.
+fn qemu_required(value: Option<&str>) -> bool {
+    value.is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// Runs every check the pull request pipeline runs, printing a line per step
 /// and a last line saying how it ended. Exits with [`CHECK_NOT_RUN_EXIT`] if
 /// only the boot test could not run, for lack of QEMU; with
-/// `BISMUTH_REQUIRE_QEMU` set, that is an ordinary failure.
+/// `BISMUTH_REQUIRE_QEMU` set (see [`qemu_required`]), that is an ordinary
+/// failure. A panic in a step fails it, with the usual lines, and exits
+/// with 1.
 fn check() -> Result<()> {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        let name = CURRENT_STEP.lock().map(|name| *name).unwrap_or("");
+        let reason = format!("panicked: {}", panic_text(info.payload()));
+        for line in failure_lines(name, &reason) {
+            println!("{line}");
+        }
+        std::process::exit(1);
+    }));
+    let require_qemu = qemu_required(env::var("BISMUTH_REQUIRE_QEMU").ok().as_deref());
+    match run_steps(check_steps(), require_qemu, &mut |line| println!("{line}")) {
+        0 => Ok(()),
+        code => std::process::exit(code.into()),
+    }
+}
+
+/// The steps of `check`, in the order they run.
+fn check_steps() -> Vec<Step<'static>> {
     let lints = |package, rest: &[&'static str]| {
         let mut args = vec!["clippy", "--package", package];
         args.extend(rest);
         args.extend(["--", "-D", "warnings"]);
         args
     };
-    let steps: Vec<Step> = vec![
+    vec![
         (
             "map",
-            Box::new(|| {
+            Action::Run(Box::new(|| {
                 check_map()
                     .map(|count| format!("{count} paths"))
                     .map_err(Stop::Failed)
-            }),
+            })),
         ),
         cargo_step("format", vec!["fmt", "--all", "--check"]),
         cargo_step("unit tests (xtask)", vec!["test", "--package", "xtask"]),
-        cargo_step("lints (xtask)", lints("xtask", &[])),
+        cargo_step("lints (xtask)", lints("xtask", &["--all-targets"])),
         cargo_step(
             "unit tests (acpi)",
             vec!["test", "--package", "bismuth-acpi"],
@@ -1666,6 +1781,8 @@ fn check() -> Result<()> {
             "lints (frames)",
             lints("bismuth-frames", &["--all-targets"]),
         ),
+        cargo_step("unit tests (gpt)", vec!["test", "--package", "bismuth-gpt"]),
+        cargo_step("lints (gpt)", lints("bismuth-gpt", &["--all-targets"])),
         cargo_step(
             "unit tests (handoff)",
             vec!["test", "--package", "bismuth-handoff"],
@@ -1719,25 +1836,26 @@ fn check() -> Result<()> {
                 &["--target", UEFI_TARGET, "--features", "qemu-exit"],
             ),
         ),
-        ("footprint", Box::new(|| passed(check_snapshot()))),
-        ("kernel file", Box::new(|| passed(check_kernel()))),
+        (
+            "footprint",
+            Action::Run(Box::new(|| passed(check_snapshot()))),
+        ),
+        (
+            "kernel file",
+            Action::Run(Box::new(|| passed(check_kernel()))),
+        ),
         (
             "reproducible kernel file",
-            Box::new(|| check_reproducible().map_err(Stop::Failed)),
+            Action::Run(Box::new(|| check_reproducible().map_err(Stop::Failed))),
         ),
         (
             "boot test",
-            Box::new(|| match look_for_qemu() {
+            Action::Run(Box::new(|| match look_for_qemu() {
                 Ok(_) => passed(test()),
                 Err(looked) => Err(Stop::QemuMissing(looked)),
-            }),
+            })),
         ),
-    ];
-    let require_qemu = env::var("BISMUTH_REQUIRE_QEMU").is_ok_and(|v| !v.is_empty() && v != "0");
-    match run_steps(steps, require_qemu, &mut |line| println!("{line}")) {
-        0 => Ok(()),
-        code => std::process::exit(code.into()),
-    }
+    ]
 }
 
 /// A QEMU command set up to boot the folder `disk` through UEFI firmware.
@@ -1902,8 +2020,9 @@ fn find_firmware() -> Result<Firmware> {
 /// The feature map: what exists, where it lives and how to exercise it.
 const MAP_FILE: &str = "docs/map.md";
 
-/// Fails if the feature map names a file or folder that does not exist, and
-/// otherwise returns how many paths it names.
+/// Fails if the feature map names a file or folder that does not exist, or
+/// does not name a file that [`map_rows`] says needs a row, and otherwise
+/// returns how many paths it names.
 ///
 /// A map that points at things that have moved misleads whoever reads it, so
 /// this keeps it from going stale without anyone noticing.
@@ -1917,12 +2036,20 @@ fn check_map() -> Result<usize> {
         .copied()
         .filter(|path| !root.join(path).exists())
         .collect();
-    if missing.is_empty() {
+    if !missing.is_empty() {
+        return Err(format!(
+            "{MAP_FILE} names paths that do not exist: {}",
+            missing.join(", ")
+        ));
+    }
+    let unnamed = map_rows::unnamed(&map_rows::repository_files(&root)?, &paths);
+    if unnamed.is_empty() {
         Ok(paths.len())
     } else {
         Err(format!(
-            "{MAP_FILE} names paths that do not exist: {}",
-            missing.join(", ")
+            "{MAP_FILE} does not name {}; add a row for each, or name it in the row of the part \
+             it belongs to",
+            unnamed.join(", ")
         ))
     }
 }
@@ -2877,7 +3004,7 @@ LEFT u=42
                         Fake::NoQemu => Err(Stop::QemuMissing("looked here".to_string())),
                     }
                 };
-                (name, Box::new(step))
+                (name, super::Action::Run(Box::new(step)))
             })
             .collect();
         let mut lines = Vec::new();
