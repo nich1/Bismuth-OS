@@ -1,0 +1,10 @@
+# A tiny crate for the tests of `cargo xtask mutate`, which copy it into
+# `target/` and mutate it there. It is not a member of the workspace: the
+# empty `[workspace]` makes it a workspace of its own wherever it is copied.
+[package]
+name = "mutate-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

@@ -23,6 +23,7 @@ mod command_tables;
 mod footprint;
 mod host;
 mod map_rows;
+mod mutate;
 #[cfg(test)]
 mod skills;
 
@@ -78,6 +79,13 @@ tasks:
   check   what the CI workflow runs on a pull request: feature map check,
           format, lint, unit tests, footprint snapshot, kernel file checks,
           reproducible kernel file, boot scenarios (not the text checks)
+  mutate (--package <name> | --file <path>) [--test \"<cargo test arguments>\"]
+          [--only <kind>,...] [--lines <a>-<b>] [--limit <n> [--seed <n>]]
+          [--timeout <seconds>] [--list]
+          break the code in small ways, one at a time, in a copy of the
+          repository under target/mutate, run the tests on each, and report
+          each change no test noticed; kinds: compare, arith, method, logic,
+          bool, not, int, shift, guard, return
 
 code host tasks (need gh, GitHub's command-line tool):
   issue-list [--label <name>]
@@ -139,6 +147,7 @@ fn main() -> ExitCode {
         ["snapshot"] => snapshot(false),
         ["snapshot", "--update"] => snapshot(true),
         ["check"] => check(),
+        ["mutate", ref rest @ ..] => return mutate::main(rest),
         ["issue-list"] => host::issue_list(None),
         ["issue-list", "--label", label] => host::issue_list(Some(label)),
         ["issue-read", n] if is_number(n) => host::issue_read(n),

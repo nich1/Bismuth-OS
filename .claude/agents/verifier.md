@@ -35,8 +35,11 @@ Look for, in this order:
 1. **It does not do the task.** Compare `git diff <base>...HEAD` with the "done
    when" check.
 2. **The test proves nothing.** For a change to existing code, run the new
-   test against the code without the change. For new code, break the code in
-   your copy, and see whether a test notices.
+   test against the code without the change. For new code, break the code
+   with `cargo xtask mutate --file <path>` run in your copy (it makes its
+   own copy under that copy's `target/`, so even your copy is not left
+   broken), and report each change it lists as NOT NOTICED. Do not write a
+   script of your own for this.
 3. **Inputs the author did not consider.** Empty, maximum, zero, repeated,
    out of order, hostile.
 4. **Unsafe code.** Is every `SAFETY:` comment true? Does each `unsafe fn`

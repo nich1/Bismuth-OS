@@ -15,8 +15,12 @@ How to work:
 1. Write the test first. Run it and confirm it fails for the reason you
    expect. Keep the output.
 2. Make the smallest change that makes it pass. Do not tidy unrelated code.
-   Then break each new branch or check once on purpose, confirm a test
-   fails, and restore it.
+   Then break each new branch or check once on purpose and confirm a test
+   fails: run `cargo xtask mutate --file <path>` on each changed file
+   (`--lines <a>-<b>` for the new lines, `--test "<cargo test arguments>"`
+   when the tests are not the package's own; `docs/testing.md`, "Mutation
+   testing"). It works in a copy, so nothing needs restoring. Do not write
+   a script of your own for this.
 3. If the change adds, moves or removes something, update `docs/map.md` in
    the same change. `cargo xtask check` fails if a row names a path that no
    longer exists, or if a new `.rs` file under a `src` folder, a new file

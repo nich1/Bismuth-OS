@@ -12,7 +12,7 @@ agent and the pull request checks all run exactly the same thing.
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
 | Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-two scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
-| Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
+| Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
 | Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
 | Proofs | Core rules holding for every possible input | Every pull request that touches the core | Planned, with the memory manager |
@@ -76,6 +76,133 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## Mutation testing
+
+A test that passes proves little until it has been seen to fail. `cargo
+xtask mutate` breaks the code in one small way, builds it, runs the tests,
+puts the code back, and does the same for the next change, then reports
+each change no test noticed. The implementer runs it on the code it wrote
+and the verifier on the code it checks, in place of breaking the code by
+hand or with a script of their own.
+
+```sh
+cargo xtask mutate --package bismuth-timers               # a library's own tests
+cargo xtask mutate --file gpt/src/lib.rs --lines 400-460  # only the new lines
+cargo xtask mutate --file kernel/src/physical.rs          # tested through xtask
+cargo xtask mutate --package bismuth-gpt --only compare,guard --limit 30 --seed 4
+cargo xtask mutate --package bismuth-gpt --list           # what it would change
+```
+
+`--package` takes a package's source files: those its crate roots reach
+through `mod` declarations, without `#[cfg(test)]` modules, `tests.rs`
+files and anything in a `tests` folder; `--file` takes one of them. The
+tests are `cargo test --package <its package>`, except for a file of the
+boot stage or the kernel that `xtask` compiles in as a test module (see the
+top of `xtask/src/main.rs`): those run as `--package xtask <module>`, for
+example `--package xtask kernel_physical`. `--test "<arguments>"` gives
+other arguments for `cargo test`. `--only` and `--lines` narrow the
+changes; `--limit` with an optional `--seed` (1 if not given) takes a
+sample, the same one every time for the same arguments. `--timeout` bounds
+one test run in seconds; by default the limit is five times the unchanged
+run's time, and at least 10 seconds. `--list` prints the changes and runs
+nothing.
+
+### The changes
+
+| Kind | What it does | What it leaves alone |
+|---|---|---|
+| `compare` | `<` and `<=`, `>` and `>=`, `==` and `!=`, each for the other | `<` and `>` around generic arguments (`Vec<u8>`, `::<T>`, `fn f<T>`), `->`, `=>` |
+| `arith` | `+` and `-`, `*` and `/`, `+=` and `-=`, `*=` and `/=` | A sign (`-x`), a dereference (`*p`), `*const` |
+| `method` | `checked_`, `wrapping_` and `saturating_`: `add` and `sub`, `mul` and `div` | Other methods, and a function of that name not called as a method or path |
+| `logic` | `&&` and `\|\|` | `&&x` (a reference to a reference), `\|\| x` (a closure) |
+| `bool` | `true` and `false` | |
+| `not` | A `!` that negates (logical or bitwise) removed | `!=`, a macro's `!`, `-> !` |
+| `int` | An integer literal: 0 made 1, any other made one more and one less, in its own base and digits | Array lengths and repeat counts (`[u8; 4]`, `[0; 4]`'s 4), tuple fields (`t.0`), generic arguments, attributes, floats |
+| `shift` | `<<` and `>>`, `<<=` and `>>=` | `>>` closing two generic argument lists |
+| `guard` | `if <condition> { return ...; }` removed, when the block is that one statement, there is no `else` and the condition has no `?` | `else if`, a block of several statements, an `if` used as a value |
+| `return` | `return Err(...);` or `return None;` removed, as a statement | One that is the whole of a guard (that is `guard`), one in a match arm (`=> return Err(...)`) |
+
+Nowhere does it change comments, doc comments, strings and characters in
+any form, attributes, an item or statement under `#[cfg(test)]` or
+`#[test]`, a `const` assertion (`const _: () = ...`, `const X: () = ...`,
+a `const { ... }` block), `macro_rules!` definitions, or the type-only
+parts of the code: function signatures, `impl` and `trait` headers,
+`where` clauses, `struct`, `enum` and `union` items, `type` aliases and
+`use` declarations. It reads the source with a scanner of its own, not a
+parser, so a `<` after a name that looks like a type (a capital and a small
+letter, a single capital, a primitive type) is taken as generic: in
+`Kind::A < x` it is wrongly left alone, and a guess the other way makes a
+change that does not build, which costs only time.
+
+### Where it works, and what that costs
+
+It never writes in the working tree. It keeps a copy of the repository in
+`target/mutate/repo` that holds exactly the files git sees (tracked, and
+untracked but not ignored), so an uncommitted change is tested as it is;
+each run first refreshes it, writing only the files that differ and
+removing those git no longer sees. The copy is a git repository of its
+own, since some of `xtask`'s tests list the files with git. It builds in
+the copy's own `target` folder, so the caller's build is not disturbed. The
+first run builds the packages the tests need from nothing (on the
+development machine about 1 s for `bismuth-timers` and 4 s for `xtask`);
+later runs rebuild only what changed.
+One run at a time per checkout: two would write the same copy.
+
+Each change is written in the copy, built with `cargo test --no-run`,
+which rebuilds only the changed package and what depends on it, and its
+test programs run directly, one after another. A run ends at the first
+test libtest reports as failed, without waiting for the slower tests, so
+a change that is noticed costs little more than its build. On the
+development machine a change took 0.8 s on average on `bismuth-timers`
+(a 0.5 s build; a change no test notices waits for all its tests, 2.7 s),
+all 643 of its changes 8 min 39 s; 0.8 s on `bismuth-gpt`, all 378 in
+5 min 15 s; and 1.1 to 1.4 s on `kernel/src/physical.rs` tested through
+`xtask`. Before any change it runs the tests unchanged, and
+stops if they fail or do not build; it then times one rebuild and says how
+many changes there are and about how long they will take.
+
+A run stopped at any point, by Ctrl-C or by killing it, leaves the working
+tree as it was; the copy may be left holding one change, and the next run's
+refresh puts it back. A test run past its limit is killed with every
+process it started (`taskkill /T` on Windows; on Linux and macOS each
+descendant found with `pgrep -P`).
+
+### Reading the report
+
+Each change gets one line as it finishes, with the file, the line, the
+kind, the line before and after, and one of:
+
+- `noticed by <test>`: a test failed (the first one libtest named);
+- `NOT NOTICED`: every test passed;
+- `did not build`: the change does not compile, so it says nothing about
+  the tests, and is not counted as noticed;
+- `timed out`: the tests ran past the limit, as when a loop no longer ends.
+
+The end has the four counts and the changes no test noticed as a list to
+paste into a pull request. A change not noticed is a gap in the tests or a
+change that makes no difference (an equivalent mutant: `a > b` and
+`a >= b` choosing the larger of two numbers); say which, and test the
+gaps. The exit code is 0 when the run completed, whatever the counts, 2
+for a mistake in the arguments, and 1 when the tests fail or do not build
+unchanged.
+
+### What it cannot do
+
+- It sees only the changes above, one at a time; it does not delete
+  statements in general, drop one condition of a chain of `&&`, remove a
+  call or a `match` arm, narrow a range (`mbr` to `mbr[..510]`), swap
+  arguments, or change a value a test reads from a file. A gap it cannot
+  express is still a gap: on `bismuth-gpt` it did not find three of the
+  four gaps its verifier found by hand for this reason.
+- It runs the unit and integration test programs, not documentation tests.
+- A change in code only some targets build, such as `#[cfg(not(test))]`
+  code, is never compiled by the tests, so it is reported as not noticed.
+- It is not a step of `cargo xtask check` and the CI workflow does not run
+  it: one package takes several minutes (`bismuth-timers` has 643 changes),
+  and more on a slower or busier machine, too long for every pull request.
+- A boot scenario cannot be the test: the tests must be `cargo test`
+  programs.
 
 ## The font's stored rendering
 

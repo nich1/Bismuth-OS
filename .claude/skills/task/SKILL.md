@@ -31,7 +31,9 @@ one holds.
    statement, the "done when" line and the files. If the change adds, moves
    or removes something, the implementer updates `docs/map.md` in it.
    *Check:* its report shows the test failing before and passing after, and
-   what it broke on purpose that a test noticed.
+   what it broke on purpose that a test noticed: the output of
+   `cargo xtask mutate` on the changed files, not of a script written for
+   the task.
 
 6. **Commit, then verify.** Commit the work on the branch as the `open-pr`
    skill's first two steps say. Before the first verifier pass, run every
@@ -43,6 +45,7 @@ one holds.
    as a draft now. Otherwise pushing can wait. Hand the `verifier` agent the
    task statement, the "done when" line and the range `<base>...HEAD` only,
    where `<base>` is the base branch from step 4, never the working tree.
+   The verifier breaks the code with `cargo xtask mutate` in its own copy.
    Only *wrong behaviour* goes back to the implementer; commit its fix and
    verify once more. Never more than two passes.
    *Check:* each such command has run for real once, no wrong behaviour is
