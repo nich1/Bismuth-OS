@@ -21,6 +21,7 @@ const SOURCES: &[&str] = &[
     "descriptors/src",
     "elf/src",
     "frames/src",
+    "gpt/src",
     "handoff/src",
     "kernel/src",
     "nvme/src",
@@ -707,6 +708,7 @@ unsafe fn a() {}",
         tree.write("descriptors/src/lib.rs", "fn j() { unsafe { k() } }");
         tree.write("elf/src/lib.rs", "fn d() {}");
         tree.write("frames/src/lib.rs", "unsafe fn i() {}");
+        tree.write("gpt/src/lib.rs", "fn r() { unsafe { s() } }");
         tree.write("handoff/src/lib.rs", "unsafe fn i() {}");
         tree.write(
             "kernel/src/main.rs",
@@ -800,6 +802,13 @@ unsafe extern {}",
                     }
                 ),
                 (
+                    "gpt/src/lib.rs".to_owned(),
+                    UnsafeCounts {
+                        blocks: 1,
+                        ..UnsafeCounts::default()
+                    }
+                ),
+                (
                     "handoff/src/lib.rs".to_owned(),
                     UnsafeCounts {
                         blocks: 0,
@@ -869,6 +878,7 @@ unsafe extern {}",
         tree.write("descriptors/src/lib.rs", "fn d() {}");
         tree.write("elf/src/lib.rs", "fn b() {}");
         tree.write("frames/src/lib.rs", "fn c() {}");
+        tree.write("gpt/src/lib.rs", "fn c() {}");
         tree.write("handoff/src/lib.rs", "fn c() {}");
         tree.write("image.efi", "1");
         let error = measure(
@@ -890,6 +900,7 @@ unsafe extern {}",
         tree.write("descriptors/src/lib.rs", "fn f() {}");
         tree.write("elf/src/lib.rs", "fn b() {}");
         tree.write("frames/src/lib.rs", "fn e() {}");
+        tree.write("gpt/src/lib.rs", "fn i() {}");
         tree.write("handoff/src/lib.rs", "fn e() {}");
         tree.write("kernel/src/main.rs", "fn c() {}");
         tree.write("nvme/src/lib.rs", "fn h() {}");
@@ -983,6 +994,7 @@ unsafe extern {}",
         tree.write("descriptors/src/lib.rs", "");
         tree.write("elf/src/lib.rs", "");
         tree.write("frames/src/lib.rs", "");
+        tree.write("gpt/src/lib.rs", "");
         tree.write("handoff/src/lib.rs", "");
         tree.write("kernel/src/main.rs", "");
         tree.write("nvme/src/lib.rs", "");

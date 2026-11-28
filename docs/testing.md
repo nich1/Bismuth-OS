@@ -14,7 +14,7 @@ agent and the pull request checks all run exactly the same thing.
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
-| Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader and the ACPI reader each have a fixed-seed corruption test among their unit tests |
+| Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
 | Proofs | Core rules holding for every possible input | Every pull request that touches the core | Planned, with the memory manager |
 | Benchmarks with thresholds | Slowdowns | Every pull request | Planned, once there is something to measure |
 | A run on real hardware | Whatever QEMU hides | At milestones | Planned |
@@ -122,7 +122,8 @@ The report is sorted `key: value` lines. Today it holds:
   `unsafe attributes in <file>`, `unsafe extern blocks in <file>` and
   `unsafe impls in <file>`: for each Rust file under `boot/src`,
   `kernel/src`, `acpi/src`, `apic/src`, `descriptors/src`, `elf/src`,
-  `frames/src`, `handoff/src`, `nvme/src`, `paging/src` and `pci/src`,
+  `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`, `paging/src` and
+  `pci/src`,
   how many `unsafe { ... }` blocks, `unsafe fn` declarations, `#[unsafe(...)]`
   attributes (such as `#[unsafe(no_mangle)]` and `#[unsafe(naked)]`),
   `unsafe extern` blocks and `unsafe impl`s it contains. `unsafe` marks code

@@ -1781,6 +1781,8 @@ fn check_steps() -> Vec<Step<'static>> {
             "lints (frames)",
             lints("bismuth-frames", &["--all-targets"]),
         ),
+        cargo_step("unit tests (gpt)", vec!["test", "--package", "bismuth-gpt"]),
+        cargo_step("lints (gpt)", lints("bismuth-gpt", &["--all-targets"])),
         cargo_step(
             "unit tests (handoff)",
             vec!["test", "--package", "bismuth-handoff"],
