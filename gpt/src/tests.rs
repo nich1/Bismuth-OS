@@ -39,7 +39,7 @@ const DISK_GUID: Guid = Guid::from_fields(
 );
 
 /// The fields of a header, to be written at the offsets of UEFI 2.10,
-/// 5.3.2, table 5.6.
+/// 5.3.2, table 5.5.
 #[derive(Clone, Copy)]
 struct Fields {
     revision: u32,
@@ -77,7 +77,7 @@ fn disk_512() -> Disk {
     Disk::new(BlockSize::B512, 2048).unwrap()
 }
 
-/// A header block, table 5.6: "EFI PART" at 0, revision at 8, header size
+/// A header block, table 5.5: "EFI PART" at 0, revision at 8, header size
 /// at 12, its CRC-32 at 16, 4 reserved bytes at 20, MyLBA at 24,
 /// AlternateLBA at 32, FirstUsableLBA at 40, LastUsableLBA at 48, DiskGUID
 /// at 56, PartitionEntryLBA at 72, NumberOfPartitionEntries at 80,
@@ -115,7 +115,7 @@ fn read(f: &Fields) -> Result<Header, Error> {
     Header::read(&header_block(f, 512), &disk_512(), f.my_lba)
 }
 
-/// A partition entry, table 5.7: type GUID at 0, unique GUID at 16,
+/// A partition entry, table 5.6: type GUID at 0, unique GUID at 16,
 /// StartingLBA at 32, EndingLBA at 40, attributes at 48, the name as 36
 /// UTF-16LE code units at 56; reserved to the entry size.
 fn entry(kind: Guid, unique: u8, first: u64, last: u64, attributes: u64, name: &str) -> [u8; 128] {
@@ -162,7 +162,7 @@ struct Image {
 impl Image {
     fn new(block: usize, blocks: u64, count: u32, entries: &[[u8; 128]]) -> Image {
         let mut bytes = vec![0u8; block * blocks as usize];
-        // Protective MBR, UEFI 2.10, 5.2.3, tables 5.4 and 5.5: one record
+        // Protective MBR, UEFI 2.10, 5.2.3, tables 5.3 and 5.4: one record
         // at 446, type 0xEE at its byte 4, StartingLBA 1 at its byte 8,
         // SizeInLBA (the disk less one) at its byte 12; 0x55 0xAA at 510.
         bytes[446 + 4] = 0xEE;
@@ -242,7 +242,8 @@ fn drive(image: &Image, limit: u64) -> (Outcome, Vec<Blocks>, Vec<u8>) {
     let mut asked = Vec::new();
     let mut buffer = Vec::new();
     let mut step = reader.step();
-    for _ in 0..8 {
+    // Eight runs and then the outcome.
+    for _ in 0..9 {
         match step {
             Step::Done(outcome) => return (outcome, asked, buffer),
             Step::Read(blocks) => {
@@ -302,7 +303,7 @@ fn the_checksum_can_be_taken_in_pieces() {
 fn guids_are_stored_in_mixed_byte_order() {
     // UEFI 2.10, appendix A: the first three fields little-endian, the
     // last eight bytes as written. C12A7328-F81F-11D2-BA4B-00A0C93EC93B,
-    // the EFI system partition's type (5.3.3, table 5.9).
+    // the EFI system partition's type (5.3.3, table 5.7).
     assert_eq!(
         types::EFI_SYSTEM.bytes(),
         [
@@ -363,7 +364,7 @@ fn mbr(records: [(u8, u32, u32); 4]) -> Vec<u8> {
 
 #[test]
 fn reads_a_protective_mbr() {
-    // Table 5.5: boot indicator 0, starting CHS 0x000200 (bytes 00 02 00),
+    // Table 5.4: boot indicator 0, starting CHS 0x000200 (bytes 00 02 00),
     // type 0xEE, ending CHS 0xFFFFFF, StartingLBA 1, SizeInLBA the disk
     // less one; the other three records zero; 0xAA55 at 510.
     let mut b = mbr([(0xEE, 1, 2047), (0, 0, 0), (0, 0, 0), (0, 0, 0)]);
@@ -563,7 +564,7 @@ fn reads_a_header_in_a_4096_byte_block() {
     };
     let h = Header::read(&header_block(&f, 4096), &disk, 1).unwrap();
     assert_eq!(h.entry_blocks(), Blocks { first: 2, count: 4 });
-    // A header may fill its block, and no more (table 5.6).
+    // A header may fill its block, and no more (table 5.5).
     let f = Fields {
         header_size: 4096,
         ..f
@@ -641,7 +642,7 @@ fn refuses_a_revision_other_than_1() {
 
 #[test]
 fn refuses_a_header_size_the_specification_does_not_allow() {
-    // At least 92 and at most the block size (table 5.6).
+    // At least 92 and at most the block size (table 5.5).
     for size in [0, 91, 513, u32::MAX] {
         let f = Fields {
             header_size: size,
@@ -752,7 +753,7 @@ fn refuses_a_usable_range_that_is_wrong() {
 
 #[test]
 fn refuses_an_entry_size_the_specification_does_not_allow() {
-    // 128 times a power of two (table 5.6).
+    // 128 times a power of two (table 5.5).
     for size in [0, 1, 64, 127, 129, 192, 384, 1000, u32::MAX] {
         let f = Fields {
             entry_size: size,
@@ -920,7 +921,7 @@ fn reads_names_of_every_length() {
 
 #[test]
 fn skips_unused_entries() {
-    // A zero type marks an entry unused (table 5.9), whatever else it
+    // A zero type marks an entry unused (table 5.7), whatever else it
     // holds.
     let used = entry(LINUX, 1, 100, 199, 0, "a");
     let junk = entry(Guid::ZERO, 9, 5, 1, u64::MAX, "junk");
@@ -940,7 +941,7 @@ fn skips_unused_entries() {
 #[test]
 fn steps_through_entries_by_their_size() {
     // Entries of 256 bytes: the second starts at 256, and bytes 128 to 255
-    // of each are reserved (table 5.7).
+    // of each are reserved (table 5.6).
     let mut a = vec![0u8; 8 * 256];
     put(&mut a, 0, &entry(LINUX, 1, 100, 199, 0, "a"));
     put(&mut a, 256, &entry(LINUX, 2, 200, 299, 0, "b"));
@@ -1114,6 +1115,7 @@ fn reads_a_sound_disk_from_the_primary() {
     let table = found(outcome);
     assert_eq!(table.copy, TableCopy::Primary);
     assert_eq!((table.primary, table.backup), (Ok(()), Ok(())));
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
     assert!(matches!(table.mbr, Mbr::Protective { index: 0, .. }));
     assert_eq!(table.header.my_lba(), 1);
     assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
@@ -1142,6 +1144,7 @@ fn uses_the_backup_when_the_primary_header_is_damaged() {
     assert_eq!(table.copy, TableCopy::Backup);
     assert_eq!(table.primary, Err(Error::HeaderChecksum));
     assert_eq!(table.backup, Ok(()));
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
     assert_eq!(table.header.my_lba(), 2047);
     assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
     // A blank block 1 says why too.
@@ -1166,6 +1169,7 @@ fn uses_the_backup_when_the_primary_array_is_damaged() {
     let table = found(outcome);
     assert_eq!(table.copy, TableCopy::Backup);
     assert_eq!(table.primary, Err(Error::EntryChecksum));
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
     assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
 }
 
@@ -1182,14 +1186,22 @@ fn uses_the_primary_and_reports_a_damaged_backup() {
         (table.primary, table.backup),
         (Ok(()), Err(Error::Signature))
     );
+    // The primary names the last block, so there is nowhere else to look.
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
     assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
     // The backup's array.
     let mut image = Image::new(512, 2048, 128, &three());
     let at = image.backup_array_at() + 5;
     image.bytes[at] ^= 0x10;
-    let table = found(drive(&image, 16384).0);
+    let (outcome, asked, _) = drive(&image, 16384);
+    assert_eq!(
+        asked,
+        runs(&[(0, 1), (1, 1), (2047, 1), (2015, 32), (2, 32)])
+    );
+    let table = found(outcome);
     assert_eq!(table.copy, TableCopy::Primary);
     assert_eq!(table.backup, Err(Error::EntryChecksum));
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
 }
 
 #[test]
@@ -1203,12 +1215,15 @@ fn reports_both_copies_damaged() {
         mbr,
         primary,
         backup,
+        backup_lba,
+        alternate,
     } = outcome
     else {
         panic!("{outcome:?}");
     };
     assert!(mbr.is_gpt());
     assert_eq!((primary, backup), (Error::Signature, Error::HeaderChecksum));
+    assert_eq!((backup_lba, alternate), (2047, None));
     // Both arrays.
     let mut image = Image::new(512, 2048, 128, &three());
     let (p, b) = (image.primary_array_at(), image.backup_array_at());
@@ -1225,8 +1240,27 @@ fn reports_both_copies_damaged() {
             mbr: read_mbr(&image.bytes[..512]).unwrap(),
             primary: Error::EntryChecksum,
             backup: Error::EntryChecksum,
+            backup_lba: 2047,
+            alternate: None,
         }
     );
+    // The primary's array and the backup header.
+    let mut image = Image::new(512, 2048, 128, &three());
+    let p = image.primary_array_at();
+    image.bytes[p] ^= 1;
+    image.block_mut(2047)[0] = 0;
+    let (outcome, asked, _) = drive(&image, 16384);
+    assert_eq!(asked, runs(&[(0, 1), (1, 1), (2047, 1), (2, 32)]));
+    assert!(matches!(
+        outcome,
+        Outcome::Damaged {
+            primary: Error::EntryChecksum,
+            backup: Error::Signature,
+            backup_lba: 2047,
+            alternate: None,
+            ..
+        }
+    ));
     // The primary header and the backup's array.
     let mut image = Image::new(512, 2048, 128, &three());
     image.block_mut(1)[24] = 9;
@@ -1309,7 +1343,213 @@ fn reads_the_backup_where_the_primary_says() {
     );
     let table = found(outcome);
     assert_eq!((table.primary, table.backup), (Ok(()), Ok(())));
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
     assert_eq!(image.last(), 4095);
+    // With the primary's array damaged the backup where the primary says
+    // is used; the last block is not read.
+    let mut image = grown_with_a_copy_at_the_end();
+    image.bytes[2 * 512 + 40] ^= 1;
+    let (outcome, asked, buffer) = drive(&image, 16384);
+    assert_eq!(
+        asked,
+        runs(&[(0, 1), (1, 1), (2047, 1), (2015, 32), (2, 32), (2015, 32)])
+    );
+    let table = found(outcome);
+    assert_eq!(table.copy, TableCopy::Backup);
+    assert_eq!(table.primary, Err(Error::EntryChecksum));
+    assert_eq!(table.header.my_lba(), 2047);
+    assert_eq!((table.backup_lba, table.alternate), (2047, None));
+    assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
+}
+
+/// The 2048-block disk of [`three`] grown to 4096 blocks, its primary
+/// still naming the backup in 2047, with a second sound backup written
+/// where the specification puts one: header in the last block, 4095, and
+/// array in 4063 to 4094.
+fn grown_with_a_copy_at_the_end() -> Image {
+    let small = Image::new(512, 2048, 128, &three());
+    let mut bytes = small.bytes.clone();
+    bytes.resize(4096 * 512, 0);
+    let mut image = Image {
+        bytes,
+        block: 512,
+        blocks: 4096,
+        array_blocks: 32,
+    };
+    let a = small.bytes[small.primary_array_at()..][..16384].to_vec();
+    put(&mut image.bytes, 4063 * 512, &a);
+    let end = Fields {
+        my_lba: 4095,
+        alternate_lba: 1,
+        entries_lba: 4063,
+        entries_crc: crc32(&a),
+        ..fields_512()
+    };
+    image.write_block(4095, &header_block(&end, 512));
+    image
+}
+
+/// The copy where the primary says (2047) can be damaged in its header or
+/// its array; for each, what is read and reported when the copy in the
+/// last block (4095) is sound or not, and the primary's array is sound or
+/// not.
+#[test]
+fn looks_in_the_last_block_when_the_copy_where_the_primary_says_fails() {
+    let alt_header = |image: &mut Image| image.block_mut(2047)[0] = 0;
+    let alt_array = |image: &mut Image| image.bytes[2015 * 512 + 40] ^= 1;
+    let (header_error, array_error) = (Error::Signature, Error::EntryChecksum);
+    for (damage, error, alt_runs) in [
+        (alt_header as fn(&mut Image), header_error, &[(2047, 1)][..]),
+        (
+            alt_array as fn(&mut Image),
+            array_error,
+            &[(2047, 1), (2015, 32)][..],
+        ),
+    ] {
+        let start = [(0, 1), (1, 1)];
+        let with = |rest: &[(u64, u64)]| {
+            let mut all = start.to_vec();
+            all.extend_from_slice(alt_runs);
+            all.extend_from_slice(rest);
+            runs(&all)
+        };
+        // The last block sound, the primary's array sound: the primary is
+        // used, and the backup in 4095 is sound but is not where the
+        // primary says, so the copies differ.
+        let mut image = grown_with_a_copy_at_the_end();
+        damage(&mut image);
+        let (outcome, asked, buffer) = drive(&image, 16384);
+        assert_eq!(asked, with(&[(4095, 1), (4063, 32), (2, 32)]));
+        let table = found(outcome);
+        assert_eq!(table.copy, TableCopy::Primary);
+        assert_eq!(table.backup, Err(Error::CopiesDiffer));
+        assert_eq!(table.backup_lba, 4095);
+        assert_eq!(table.alternate, Some((2047, error)));
+        assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
+        // The last block sound, the primary's array damaged: the backup in
+        // 4095 is used, its array asked for again.
+        let mut image = grown_with_a_copy_at_the_end();
+        damage(&mut image);
+        image.bytes[2 * 512 + 40] ^= 1;
+        let (outcome, asked, buffer) = drive(&image, 16384);
+        assert_eq!(asked, with(&[(4095, 1), (4063, 32), (2, 32), (4063, 32)]));
+        let table = found(outcome);
+        assert_eq!(table.copy, TableCopy::Backup);
+        assert_eq!(table.primary, Err(Error::EntryChecksum));
+        assert_eq!(table.backup, Ok(()));
+        assert_eq!(table.header.my_lba(), 4095);
+        assert_eq!(table.backup_lba, 4095);
+        assert_eq!(table.alternate, Some((2047, error)));
+        assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
+        // The last block's header damaged, the primary's array sound.
+        let mut image = grown_with_a_copy_at_the_end();
+        damage(&mut image);
+        image.block_mut(4095)[70] ^= 1;
+        let (outcome, asked, buffer) = drive(&image, 16384);
+        assert_eq!(asked, with(&[(4095, 1), (2, 32)]));
+        let table = found(outcome);
+        assert_eq!(table.copy, TableCopy::Primary);
+        assert_eq!(table.backup, Err(Error::HeaderChecksum));
+        assert_eq!(table.backup_lba, 4095);
+        assert_eq!(table.alternate, Some((2047, error)));
+        assert_eq!(names(&table, &buffer), ["boot", "data", "more"]);
+        // The last block's array damaged, the primary's array damaged.
+        let mut image = grown_with_a_copy_at_the_end();
+        damage(&mut image);
+        image.bytes[4063 * 512 + 40] ^= 1;
+        image.bytes[2 * 512 + 40] ^= 1;
+        let (outcome, asked, _) = drive(&image, 16384);
+        assert_eq!(asked, with(&[(4095, 1), (4063, 32), (2, 32)]));
+        assert_eq!(
+            outcome,
+            Outcome::Damaged {
+                mbr: read_mbr(&image.bytes[..512]).unwrap(),
+                primary: Error::EntryChecksum,
+                backup: Error::EntryChecksum,
+                backup_lba: 4095,
+                alternate: Some((2047, error)),
+            }
+        );
+        // Nothing in the last block, as on a grown disk, and the primary's
+        // array damaged.
+        let mut image = grown_with_a_copy_at_the_end();
+        damage(&mut image);
+        image.write_block(4095, &[0; 512]);
+        image.bytes[2 * 512 + 40] ^= 1;
+        let (outcome, asked, _) = drive(&image, 16384);
+        assert_eq!(asked, with(&[(4095, 1), (2, 32)]));
+        assert!(matches!(
+            outcome,
+            Outcome::Damaged {
+                primary: Error::EntryChecksum,
+                backup: Error::Signature,
+                backup_lba: 4095,
+                alternate: Some((2047, e)),
+                ..
+            } if e == error
+        ));
+    }
+}
+
+/// A 300-block disk of 512-byte blocks in the usual layout (usable 34 to
+/// 266, the backup's array in 267 to 298 and its header in 299) whose
+/// primary header names block 270, inside the backup's array, as its other
+/// copy, resealed so that the header passes its checks.
+fn primary_naming_270() -> Image {
+    let entries = [
+        entry(types::EFI_SYSTEM, 1, 34, 100, 1, "boot"),
+        entry(LINUX, 2, 101, 266, 0, "data"),
+    ];
+    let mut image = Image::new(512, 300, 128, &entries);
+    put_u64(image.block_mut(1), 32, 270);
+    seal(image.block_mut(1));
+    image
+}
+
+#[test]
+fn looks_in_the_last_block_when_the_copy_the_primary_names_is_unusable() {
+    // UEFI 2.10, 5.3.2: the backup header "must be located in the last
+    // LBA of the device". With the primary's array damaged and nothing
+    // usable in block 270, the backup in block 299 is read and used.
+    let mut image = primary_naming_270();
+    let at = image.primary_array_at() + 40;
+    image.bytes[at] ^= 1;
+    let (outcome, asked, buffer) = drive(&image, 16384);
+    assert_eq!(
+        asked,
+        runs(&[
+            (0, 1),
+            (1, 1),
+            (270, 1),
+            (299, 1),
+            (267, 32),
+            (2, 32),
+            (267, 32)
+        ])
+    );
+    let table = found(outcome);
+    assert_eq!(table.copy, TableCopy::Backup);
+    assert_eq!(table.primary, Err(Error::EntryChecksum));
+    assert_eq!(table.backup, Ok(()));
+    assert_eq!(table.header.my_lba(), 299);
+    // What is reported says which block each result describes.
+    assert_eq!(table.backup_lba, 299);
+    assert_eq!(table.alternate, Some((270, Error::Signature)));
+    assert_eq!(names(&table, &buffer), ["boot", "data"]);
+    // With the primary's array sound the primary is used, and the copy in
+    // 299 is reported as differing: the primary names 270, not 299.
+    let image = primary_naming_270();
+    let (outcome, asked, buffer) = drive(&image, 16384);
+    assert_eq!(
+        asked,
+        runs(&[(0, 1), (1, 1), (270, 1), (299, 1), (267, 32), (2, 32)])
+    );
+    let table = found(outcome);
+    assert_eq!(table.copy, TableCopy::Primary);
+    assert_eq!(table.backup, Err(Error::CopiesDiffer));
+    assert_eq!(table.backup_lba, 299);
+    assert_eq!(table.alternate, Some((270, Error::Signature)));
+    assert_eq!(names(&table, &buffer), ["boot", "data"]);
 }
 
 #[test]

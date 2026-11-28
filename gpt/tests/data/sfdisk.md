@@ -16,8 +16,26 @@ than 16 bytes stays inside its record.
 
 | File | Records | Image SHA-256 |
 |---|---|---|
-| `sfdisk-512.bin` | 9: the MBR's record and marker, the primary header, three entries, the backup's three entries and header | `6fc85b52b8a01865c82a7754ea45dbf08989768e72f94c6e1f90161e183a2c13` |
-| `sfdisk-4096.bin` | 8: the same, with two entries | `b8f50d161f680fa1c348c7758a56c493c6365cf3f4258eeb40c627d27d901f0f` |
+| `sfdisk-512.bin` | 9, see below | `6fc85b52b8a01865c82a7754ea45dbf08989768e72f94c6e1f90161e183a2c13` |
+| `sfdisk-4096.bin` | 8, see below | `b8f50d161f680fa1c348c7758a56c493c6365cf3f4258eeb40c627d27d901f0f` |
+
+The records of `sfdisk-512.bin`, by byte offset into the image:
+
+- 1: 448, 12 bytes, the non-zero part of the protective record, which
+  starts at 446.
+- 2: 510, 94 bytes, the MBR's marker (510 and 511) and the primary header
+  (512 to 603, block 1's first 92 bytes): one record because they touch.
+- 3 to 5: 1024, 1152 and 1280, the non-zero start of each of the three
+  entries in block 2.
+- 6 to 8: 1031680, 1031808 and 1031936, the same three entries of the
+  backup's array, in block 2015.
+- 9: 1048064, 92 bytes, the backup header, block 2047.
+
+The records of `sfdisk-4096.bin`: 448, 11 bytes, the protective record;
+510, 2 bytes, the marker; 4096, 92 bytes, the primary header (block 1,
+not touching the marker); 8192 and 8320, the two entries in block 2;
+1028096 and 1028224, the backup's two entries in block 251; 1044480, 92
+bytes, the backup header, block 255.
 
 What `sfdisk --dump` printed for each:
 

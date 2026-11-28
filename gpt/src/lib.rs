@@ -6,9 +6,40 @@
 //! the caller reads them and hands them over, and at the end it says which
 //! copy of the table it used and why. The parts it is built from,
 //! [`read_mbr`], [`Header::read`], [`check_entries`] and [`partitions`], can
-//! also be used on their own. Every reader takes any bytes and returns an
-//! [`Error`] for anything the specification does not allow; nothing
-//! allocates, panics or loops longer than the bytes it was handed.
+//! also be used on their own. Every reader takes any bytes and returns
+//! either what it read or an [`Error`]; nothing allocates or panics.
+//!
+//! What is checked: block 0's marker and which of its four records has
+//! type 0xEE; each header's marker, revision, size, checksum, MyLBA and
+//! AlternateLBA, its usable range, its entry size and where its entry
+//! array is (the list is at [`Header::read`]); the entry array's checksum;
+//! and that every used entry ends no earlier than it starts, lies in the
+//! usable range and shares no block with another. What is deliberately
+//! not checked, though the specification says something about it:
+//!
+//! - the header's reserved bytes at 20, and the rest of its block past the
+//!   header, which UEFI 2.10, 5.3.2, says must be zero;
+//! - attribute bits 3 to 47 of an entry, which 5.3.3, table 5.8, says must
+//!   be zero;
+//! - the protective record's boot indicator and CHS fields (5.2.3, table
+//!   5.4), and the other three records beyond telling a protective MBR from
+//!   a hybrid one: 5.2.3, table 5.3, says they must be zero, and only
+//!   whether each is empty, a type or a size of zero, is looked at;
+//! - where the entry array sits relative to the usable range, beyond not
+//!   overlapping it: 5.3.2 puts the primary's array after its header and
+//!   before the range, and the backup's after the range and before its
+//!   header;
+//! - the 16,384 bytes 5.3.2 says must be reserved for the entry array: a
+//!   smaller array is read.
+//!
+//! The cost is linear in the bytes handed over except for the overlap
+//! check in [`check_entries`], which compares every used entry with every
+//! earlier one and re-reads those earlier entries from the array on each
+//! pass: n(n - 1)/2 comparisons for n used entries. Measured in a release
+//! build with every entry used, 128 entries took 28 µs, 1,024 took
+//! 0.55 ms, 8,192 (a 1 MiB array) 26 ms and 16,384 (2 MiB) 117 ms. A
+//! [`Reader`]'s limit on the array's size is what bounds it; see
+//! [`Reader::new`].
 //!
 //! Everything comes from the UEFI Specification, version 2.10, chapter 5
 //! ("GUID Partition Table (GPT) Disk Layout"), in the sections named at
@@ -63,7 +94,9 @@ pub enum Error {
     /// from.
     Misplaced,
     /// A header whose other copy is outside the disk, in its own block or
-    /// in block 0, or a backup header whose other copy is not block 1.
+    /// in block 0, or a backup header whose other copy is not block 1 (an
+    /// inference: UEFI 2.10, 5.3.2, says only that the backup's fields
+    /// "would be reversed").
     Alternate,
     /// A usable range that ends before it starts, reaches outside the disk
     /// or takes in block 0 or either header.
@@ -232,7 +265,7 @@ impl fmt::Debug for Guid {
 }
 
 /// Partition type GUIDs the specification defines (UEFI 2.10, 5.3.3,
-/// table 5.9, "Defined GPT Partition Entry - Partition Type GUIDs").
+/// table 5.7, "Defined GPT Partition Entry - Partition Type GUIDs").
 pub mod types {
     use super::Guid;
 
@@ -366,7 +399,7 @@ const MBR_RECORDS: usize = 446;
 /// Where the disk signature is in a legacy MBR (table 5.1).
 const MBR_DISK_SIGNATURE: usize = 440;
 /// The type of the record that protects a GPT disk (UEFI 2.10, 5.2.3,
-/// table 5.5, "Protective MBR Partition Record protecting the entire
+/// table 5.4, "Protective MBR Partition Record protecting the entire
 /// disk").
 pub const GPT_PROTECTIVE: u8 = 0xEE;
 
@@ -408,7 +441,7 @@ impl MbrRecord {
     }
 
     /// Whether a protective record covers `disk` as UEFI 2.10, 5.2.3, table
-    /// 5.5, says: from block 1 to the end, or 0xFFFFFFFF blocks when the
+    /// 5.4, says: from block 1 to the end, or 0xFFFFFFFF blocks when the
     /// disk is too large to say.
     #[must_use]
     pub fn covers(&self, disk: &Disk) -> bool {
@@ -503,7 +536,7 @@ pub fn read_mbr(block: &[u8]) -> Result<Mbr, Error> {
 
 // --- The header ---
 
-/// The header's fields (UEFI 2.10, 5.3.2, table 5.6, "GPT Header"), by
+/// The header's fields (UEFI 2.10, 5.3.2, table 5.5, "GPT Header"), by
 /// byte offset.
 mod at {
     pub const SIGNATURE: usize = 0; // 8 bytes, "EFI PART"
@@ -522,13 +555,13 @@ mod at {
     pub const ENTRIES_CRC: usize = 88; // 4
 }
 
-/// The header's marker (table 5.6).
+/// The header's marker (table 5.5).
 pub const SIGNATURE: [u8; 8] = *b"EFI PART";
-/// The revision the specification defines, 1.0 (table 5.6).
+/// The revision the specification defines, 1.0 (table 5.5).
 pub const REVISION_1_0: u32 = 0x0001_0000;
-/// The smallest header size (table 5.6): the fields up to byte 92.
+/// The smallest header size (table 5.5): the fields up to byte 92.
 pub const MIN_HEADER_SIZE: u32 = 92;
-/// The smallest entry size (table 5.6); any other is this times a power of
+/// The smallest entry size (table 5.5); any other is this times a power of
 /// two.
 pub const MIN_ENTRY_SIZE: u32 = 128;
 
@@ -564,7 +597,9 @@ impl Header {
     ///   zero, is the checksum;
     /// - MyLBA is `at`;
     /// - AlternateLBA is on the disk and is neither 0 nor `at`, and is 1 for
-    ///   a backup header;
+    ///   a backup header (5.3.2 does not say this outright, only that the
+    ///   backup's fields are the primary's reversed; 1 is inferred from
+    ///   that);
     /// - the usable range starts no later than it ends, is on the disk and
     ///   does not take in block 0 or either header;
     /// - the entry size is 128 times a power of two;
@@ -623,6 +658,8 @@ impl Header {
             return Err(Error::Misplaced);
         }
         let other = self.alternate_lba;
+        // A backup's AlternateLBA must be 1: inferred from 5.3.2 saying the
+        // backup's fields are the primary's reversed, not stated there.
         let backup = at != 1;
         if other >= disk.blocks() || other == 0 || other == at || (backup && other != 1) {
             return Err(Error::Alternate);
@@ -742,7 +779,7 @@ impl Header {
 
 // --- The partition entries ---
 
-/// A partition entry's fields (UEFI 2.10, 5.3.3, table 5.7, "GPT Partition
+/// A partition entry's fields (UEFI 2.10, 5.3.3, table 5.6, "GPT Partition
 /// Entry"), by byte offset.
 mod entry {
     pub const TYPE: usize = 0; // 16 bytes
@@ -916,9 +953,16 @@ pub fn partitions<'a>(header: &Header, array: &'a [u8]) -> Partitions<'a> {
 ///
 /// The overlap check compares every pair of used entries, so its cost is
 /// quadratic in their number: n(n - 1)/2 comparisons for n used entries,
-/// with n at most the array's length over 128. For the usual array of 128
-/// entries that is at most 8,128; the [`Reader`]'s limit on the array's
-/// size bounds it.
+/// with n at most the array's length over 128. Each used entry starts a
+/// pass that reads the array again from its first entry up to that one,
+/// decoding every earlier entry, used or not, so the bytes read grow with
+/// the square of the array's length too. Measured in a release build with
+/// every entry used: 128 entries 28 µs, 1,024 entries 0.55 ms, 8,192
+/// entries (a 1 MiB array) 26 ms, 16,384 entries (2 MiB) 117 ms. Nothing
+/// here limits the array's size, which is what the header says; a caller
+/// should bound it first ([`Header::entry_bytes`]), as a [`Reader`] does
+/// with its limit: 16 KiB holds the usual 128 entries, and about 1 MiB is
+/// a sensible upper bound.
 pub fn check_entries(header: &Header, array: &[u8]) -> Result<(), Error> {
     let bytes = usize::try_from(header.entry_bytes()).map_err(|_| Error::Length)?;
     let array = array.get(..bytes).ok_or(Error::Length)?;
@@ -950,7 +994,8 @@ pub fn check_entries(header: &Header, array: &[u8]) -> Result<(), Error> {
 pub enum TableCopy {
     /// The primary copy, header in block 1.
     Primary,
-    /// The backup copy, header at the end of the disk.
+    /// The backup copy, header where the primary's AlternateLBA says or in
+    /// the last block.
     Backup,
 }
 
@@ -969,6 +1014,14 @@ pub struct Table {
     /// What was wrong with the backup copy, if anything, including
     /// [`Error::CopiesDiffer`] when both are sound but differ.
     pub backup: Result<(), Error>,
+    /// The block whose backup header `backup` describes: where a sound
+    /// primary's AlternateLBA says, or the last block of the disk.
+    pub backup_lba: u64,
+    /// When a sound primary's AlternateLBA names a block other than the
+    /// last and the copy found there could not be used: that block and
+    /// why. The last block was then tried too, and `backup` and
+    /// `backup_lba` describe that.
+    pub alternate: Option<(u64, Error)>,
 }
 
 impl Table {
@@ -995,10 +1048,20 @@ pub enum Outcome {
         primary: Error,
         /// What is wrong with the backup copy.
         backup: Error,
+        /// The block whose backup header `backup` describes, as in
+        /// [`Table::backup_lba`].
+        backup_lba: u64,
+        /// The copy given up on where the primary's AlternateLBA says, as
+        /// in [`Table::alternate`].
+        alternate: Option<(u64, Error)>,
     },
 }
 
 /// What a [`Reader`] wants next.
+// A finished step holds the whole outcome, at least 224 bytes, against 16
+// for a read; a step is made at most nine times a reading, and boxing the
+// outcome would need an allocator, which the library does not use.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     /// Read these blocks and hand all their bytes to [`Reader::give`].
@@ -1007,14 +1070,22 @@ pub enum Step {
     Done(Outcome),
 }
 
+/// Where the backup is being looked for: the block of its header, and the
+/// copy given up on where the primary's AlternateLBA said, if any.
+#[derive(Debug, Clone, Copy)]
+struct Search {
+    lba: u64,
+    alternate: Option<(u64, Error)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Stage {
     Mbr,
     PrimaryHeader(Mbr),
-    BackupHeader(Mbr, Result<Header, Error>),
-    BackupArray(Mbr, Result<Header, Error>, Header),
-    PrimaryArray(Mbr, Header, Result<Header, Error>),
-    BackupArrayAgain(Mbr, Error, Header),
+    BackupHeader(Mbr, Result<Header, Error>, Search),
+    BackupArray(Mbr, Result<Header, Error>, Search, Header),
+    PrimaryArray(Mbr, Header, Search, Result<Header, Error>),
+    BackupArrayAgain(Mbr, Error, Search, Header),
     Done(Outcome),
 }
 
@@ -1023,14 +1094,26 @@ enum Stage {
 /// backup when the primary is damaged).
 ///
 /// The order is: block 0; the primary header in block 1; the backup
-/// header, where the primary says or, if the primary header is damaged,
-/// in the last block; the backup's entry array; the primary's entry array.
-/// The primary is used if it is sound, the backup if not. The backup's
-/// array is checked before the primary's so that, when the primary is
-/// used, the bytes last handed over are its array; when the primary's
-/// array turns out damaged, the backup's array is asked for a second time
-/// for the same reason. So one buffer as large as the largest array is
-/// enough, and after [`Step::Done`] it holds the used copy's entries.
+/// header and its entry array; the primary's entry array. The backup is
+/// looked for first where a sound primary's AlternateLBA says, which finds
+/// it on a disk grown after the table was written. If the primary header
+/// is damaged, or the copy where it says cannot be used (its header or its
+/// array fails) and that is not the last block, the last block is tried,
+/// header and array: 5.3.2 says the backup header must be in the last
+/// block, and that software must look there when the primary is corrupt.
+/// The primary is used if it is sound, the backup if not.
+///
+/// The backup's array is checked before the primary's so that, when the
+/// primary is used, the bytes last handed over are its array; when the
+/// primary's array turns out damaged, the backup's array is asked for a
+/// second time for the same reason. So one buffer as large as the largest
+/// array is enough, and after [`Outcome::Found`] it holds the used copy's
+/// entries.
+///
+/// At most eight runs are asked for before [`Step::Done`]: block 0, block
+/// 1, the header where the primary says and its array, the header in the
+/// last block and its array, the primary's array, and the last block's
+/// array again.
 #[derive(Debug, Clone, Copy)]
 pub struct Reader {
     disk: Disk,
@@ -1042,6 +1125,13 @@ impl Reader {
     /// A reader for `disk` that accepts entry arrays of at most `limit`
     /// bytes, counted in whole blocks: the size of the caller's buffer.
     /// 16384 holds the usual array of 128 entries of 128 bytes.
+    ///
+    /// The limit also bounds the time [`check_entries`] takes, which grows
+    /// with the square of the array's size: measured in a release build
+    /// with every entry used, a 16 KiB array took 28 µs, 128 KiB 0.55 ms,
+    /// 1 MiB 26 ms and 2 MiB 117 ms, and one reading checks at most four
+    /// arrays (see [`Reader`]). Use 16384 unless the disks to be read need more, and
+    /// not much more than 1 MiB (1048576).
     #[must_use]
     pub fn new(disk: Disk, limit: u64) -> Reader {
         Reader {
@@ -1058,10 +1148,10 @@ impl Reader {
         match self.stage {
             Stage::Mbr => one(0),
             Stage::PrimaryHeader(_) => one(1),
-            Stage::BackupHeader(_, primary) => one(self.backup_lba(primary)),
-            Stage::BackupArray(_, _, header)
-            | Stage::PrimaryArray(_, header, _)
-            | Stage::BackupArrayAgain(_, _, header) => Step::Read(header.entry_blocks()),
+            Stage::BackupHeader(_, _, search) => one(search.lba),
+            Stage::BackupArray(_, _, _, header)
+            | Stage::PrimaryArray(_, header, _, _)
+            | Stage::BackupArrayAgain(_, _, _, header) => Step::Read(header.entry_blocks()),
             Stage::Done(outcome) => Step::Done(outcome),
         }
     }
@@ -1088,24 +1178,28 @@ impl Reader {
                     Stage::Done(Outcome::NotGpt(mbr))
                 }
             }
-            Stage::PrimaryHeader(mbr) => Stage::BackupHeader(mbr, self.header(data, 1)),
-            Stage::BackupHeader(mbr, primary) => {
-                match (primary, self.header(data, self.backup_lba(primary))) {
-                    (_, Ok(backup)) => Stage::BackupArray(mbr, primary, backup),
-                    (Ok(primary), Err(backup)) => Stage::PrimaryArray(mbr, primary, Err(backup)),
-                    (Err(primary), Err(backup)) => damaged(mbr, primary, backup),
-                }
+            Stage::PrimaryHeader(mbr) => {
+                let primary = self.header(data, 1);
+                // Where a sound primary says, or the last block.
+                let lba = primary.map_or(self.disk.last(), |p| p.alternate_lba);
+                let search = Search {
+                    lba,
+                    alternate: None,
+                };
+                Stage::BackupHeader(mbr, primary, search)
             }
-            Stage::BackupArray(mbr, primary, backup) => {
+            Stage::BackupHeader(mbr, primary, search) => match self.header(data, search.lba) {
+                Ok(backup) => Stage::BackupArray(mbr, primary, search, backup),
+                Err(error) => self.unusable(mbr, primary, search, error),
+            },
+            Stage::BackupArray(mbr, primary, search, backup) => {
                 match (primary, check_entries(&backup, data)) {
-                    (Ok(primary), array) => {
-                        Stage::PrimaryArray(mbr, primary, array.map(|()| backup))
-                    }
-                    (Err(primary), Ok(())) => found_backup(mbr, backup, Err(primary)),
-                    (Err(primary), Err(backup)) => damaged(mbr, primary, backup),
+                    (Ok(primary), Ok(())) => Stage::PrimaryArray(mbr, primary, search, Ok(backup)),
+                    (Err(primary), Ok(())) => found_backup(mbr, backup, Err(primary), search),
+                    (primary, Err(error)) => self.unusable(mbr, primary, search, error),
                 }
             }
-            Stage::PrimaryArray(mbr, primary, backup) => {
+            Stage::PrimaryArray(mbr, primary, search, backup) => {
                 match (check_entries(&primary, data), backup) {
                     (Ok(()), backup) => Stage::Done(Outcome::Found(Table {
                         mbr,
@@ -1113,24 +1207,50 @@ impl Reader {
                         copy: TableCopy::Primary,
                         primary: Ok(()),
                         backup: backup.and_then(|backup| agree(&primary, &backup)),
+                        backup_lba: search.lba,
+                        alternate: search.alternate,
                     })),
-                    (Err(primary), Ok(backup)) => Stage::BackupArrayAgain(mbr, primary, backup),
-                    (Err(primary), Err(backup)) => damaged(mbr, primary, backup),
+                    (Err(primary), Ok(backup)) => {
+                        Stage::BackupArrayAgain(mbr, primary, search, backup)
+                    }
+                    (Err(primary), Err(backup)) => damaged(mbr, primary, backup, search),
                 }
             }
-            Stage::BackupArrayAgain(mbr, primary, backup) => match check_entries(&backup, data) {
-                Ok(()) => found_backup(mbr, backup, Err(primary)),
-                Err(again) => damaged(mbr, primary, again),
-            },
+            Stage::BackupArrayAgain(mbr, primary, search, backup) => {
+                match check_entries(&backup, data) {
+                    Ok(()) => found_backup(mbr, backup, Err(primary), search),
+                    Err(again) => damaged(mbr, primary, again, search),
+                }
+            }
             Stage::Done(_) => return Err(Error::Finished),
         };
         Ok(self.step())
     }
 
-    /// Where to read the backup header: where a sound primary says, or the
-    /// last block.
-    fn backup_lba(&self, primary: Result<Header, Error>) -> u64 {
-        primary.map_or(self.disk.last(), |p| p.alternate_lba)
+    /// What follows a backup copy that cannot be used, for `error`, with
+    /// its header in `search.lba`: the last block, if that was not it;
+    /// otherwise the primary's array, or the end if the primary header is
+    /// damaged too. The last block is tried at most once, as only the first
+    /// block looked in can be another.
+    fn unusable(
+        &self,
+        mbr: Mbr,
+        primary: Result<Header, Error>,
+        search: Search,
+        error: Error,
+    ) -> Stage {
+        let last = self.disk.last();
+        if search.lba != last {
+            let search = Search {
+                lba: last,
+                alternate: Some((search.lba, error)),
+            };
+            return Stage::BackupHeader(mbr, primary, search);
+        }
+        match primary {
+            Ok(primary) => Stage::PrimaryArray(mbr, primary, search, Err(error)),
+            Err(primary) => damaged(mbr, primary, error, search),
+        }
     }
 
     /// Reads a header and checks its array fits the caller's buffer.
@@ -1143,21 +1263,25 @@ impl Reader {
     }
 }
 
-fn found_backup(mbr: Mbr, header: Header, primary: Result<(), Error>) -> Stage {
+fn found_backup(mbr: Mbr, header: Header, primary: Result<(), Error>, search: Search) -> Stage {
     Stage::Done(Outcome::Found(Table {
         mbr,
         header,
         copy: TableCopy::Backup,
         primary,
         backup: Ok(()),
+        backup_lba: search.lba,
+        alternate: search.alternate,
     }))
 }
 
-fn damaged(mbr: Mbr, primary: Error, backup: Error) -> Stage {
+fn damaged(mbr: Mbr, primary: Error, backup: Error, search: Search) -> Stage {
     Stage::Done(Outcome::Damaged {
         mbr,
         primary,
         backup,
+        backup_lba: search.lba,
+        alternate: search.alternate,
     })
 }
 
