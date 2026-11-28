@@ -478,7 +478,7 @@ start-up code must sit on a page below 1 MiB. QEMU's firmware lists 0 to
 with two processors, where the firmware keeps one low page for starting
 the second itself; the `held=` figure on the line says how many. 640 KiB
 is far more than
-starting the processors needs, but it is 0.06% of the smallest machine
+starting the processors needs, but it is 0.24% of the smallest machine
 the boot test runs, and the rule is the simplest that keeps frame 0 and
 the start-up page out.
 
@@ -492,8 +492,9 @@ stage's builder merges them anyway). Its frames are given to the tracker
 alone first and allocated, so they are in use from the start and no
 allocation can hand them out; then the rest of that range and every other
 range are added. With 256 MiB the block takes 5 pages at 1 MiB, with
-5 GiB 113 (the tracker covers 7 GiB less 1 MiB, the 3 GiB of holes and
-reserved memory below 4 GiB among it). If no range holds it, the kernel
+5 GiB 113 (the tracker covers 7 GiB less 1 MiB, the 2 GiB hole below
+4 GiB and smaller reserved pieces among it, about 2.05 GiB that is not
+usable). If no range holds it, the kernel
 prints `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the
 regions and the bitmap, pages: <n>` and stops.
 

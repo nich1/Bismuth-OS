@@ -470,9 +470,10 @@ mod tests {
             .collect()
     }
 
-    /// The regions of a boot under QEMU with 256 MiB, as the kernel read
-    /// them from the hand-off (43 regions; the boot stage counted 52629
-    /// usable pages).
+    /// The regions of a boot under QEMU with 256 MiB, as an earlier kernel
+    /// read them from the hand-off (43 regions; the boot stage counted
+    /// 52629 usable pages). Today's kernel sees slightly different
+    /// figures, since its own size changes the list.
     fn small() -> Vec<Region> {
         regions(&[
             (0x0, 160, 1),
@@ -521,7 +522,8 @@ mod tests {
         ])
     }
 
-    /// The same with 5 GiB (40 regions; 1297809 usable pages).
+    /// The same with 5 GiB, from the same earlier kernel (40 regions;
+    /// 1297809 usable pages).
     fn large() -> Vec<Region> {
         regions(&[
             (0x0, 160, 1),
