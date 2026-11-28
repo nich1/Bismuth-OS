@@ -376,6 +376,48 @@ fn the_map_rule_is_the_feature_map_check() {
     assert_eq!(run_rule(Rule::Map, &RULES), expected);
 }
 
+#[test]
+fn each_rule_is_bound_to_the_function_it_must_run() {
+    use crate::{boot_scenarios, check_kernel, check_reproducible, check_snapshot, look_for_qemu};
+    use std::ptr::fn_addr_eq;
+    // Compared by address, so the slow ones need not run. A function
+    // with another body, a closure among them, has another address.
+    let problems: Vec<&str> = [
+        ("map", fn_addr_eq(RULES.map, check_map as fn() -> _)),
+        (
+            "footprint",
+            fn_addr_eq(RULES.footprint, check_snapshot as fn() -> _),
+        ),
+        (
+            "kernel file",
+            fn_addr_eq(RULES.kernel_file, check_kernel as fn() -> _),
+        ),
+        (
+            "reproducible kernel file",
+            fn_addr_eq(
+                RULES.reproducible_kernel_file,
+                check_reproducible as fn() -> _,
+            ),
+        ),
+        (
+            "look for QEMU",
+            fn_addr_eq(RULES.look_for_qemu, look_for_qemu as fn() -> _),
+        ),
+        (
+            "boot test",
+            fn_addr_eq(RULES.boot_test, boot_scenarios as fn() -> _),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, bound)| !bound)
+    .map(|(name, _)| name)
+    .collect();
+    assert!(
+        problems.is_empty(),
+        "RULES runs other code for {problems:?}"
+    );
+}
+
 /// Runs the step runner on `steps`, returning the lines and the exit code.
 fn run(steps: Vec<Runnable>, require_qemu: bool) -> (Vec<String>, u8) {
     let mut lines = Vec::new();

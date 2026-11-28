@@ -8,12 +8,13 @@ under the `src` folder of a top-level folder, any file under `tools`,
 files. It looks only at the files the next commit would see: those git
 tracks that are still on disk, and untracked ones that `.gitignore` does not
 exclude. That leaves out the top-level `target` folder, where cargo puts
-its build output, and the `worktrees` folder under `.claude`; a folder named `target` further
-down, such as one under `tools`, is not left out, so its files need rows
-like any other. A nested repository or worktree counts as one folder and
-needs no row. So update this file in the same pull request that moves or
-adds something. The check does not see an addition inside a file, such as a
-command or a feature, nor whether a row describes it rightly.
+its build output, and the `worktrees` folder under `.claude`; a folder
+named `target` further down, such as one under `tools`, is not left out, so
+its files need rows like any other. A nested repository or worktree counts
+as one folder and needs no row. So update this file in the same pull
+request that moves or adds something. The check does not see an addition
+inside a file, such as a command or a feature, nor whether a row describes
+it rightly.
 
 ## The system
 
