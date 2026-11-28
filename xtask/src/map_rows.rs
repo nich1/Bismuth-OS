@@ -60,9 +60,19 @@ pub fn repository_files(root: &Path) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// Runs git in `dir` and returns what it printed, or why it failed.
+/// The variables that point git at a repository other than the one in the
+/// folder it runs in. A hook or a tool that wraps git sets them; left in
+/// place they would make git list, or change, that other repository.
+const GIT_ELSEWHERE: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"];
+
+/// Runs git in `dir`, on the repository in `dir`, and returns what it
+/// printed, or why it failed.
 fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    for name in GIT_ELSEWHERE {
+        command.env_remove(name);
+    }
+    let output = command
         .current_dir(dir)
         .args(args)
         .output()
@@ -110,7 +120,7 @@ pub fn unnamed(files: &[String], named: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{repository_files, unnamed};
+    use super::{GIT_ELSEWHERE, repository_files, unnamed};
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|path| path.to_string()).collect()
@@ -167,9 +177,14 @@ mod tests {
         assert_eq!(unnamed(&files, &[]), Vec::<String>::new());
     }
 
-    /// Runs git in `dir`, failing the test if it fails.
+    /// Runs git in `dir`, on the repository in `dir`, failing the test if it
+    /// fails.
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let output = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        for name in GIT_ELSEWHERE {
+            command.env_remove(name);
+        }
+        let output = command
             .current_dir(dir)
             .args(args)
             .output()
