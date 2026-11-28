@@ -183,9 +183,13 @@ One run at a time per checkout: a run takes the lock `target/mutate/lock`
 and the test program it is running) and removes it at the end. A second
 run stops at once with `mutate: not started: another run, process <id>
 ..., holds .../lock` and exit code 2. A lock left by a run that was killed
-is found to name a process no longer running (by `tasklist` on Windows,
-`/proc` on Linux, `kill -0` elsewhere, checking the program's name too, so
-a reused process id is not mistaken for the run), and the next run says
+is found to name a process no longer running (by `tasklist` on Windows
+and `/proc` on Linux, checking the program's name too, so a reused
+process id is not mistaken for the run; by `kill -0` on any other Unix,
+which gives no name, so there a reused process id is taken for the run
+or the test program: the lock then looks held, or the wrong process
+would be stopped, and the command is not meant to be used there until
+that is closed), and the next run says
 `mutate: taking over ..., left by process <id>, which is no longer running`
 and goes on.
 
