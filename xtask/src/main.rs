@@ -1771,6 +1771,14 @@ fn check_steps() -> Vec<Step<'static>> {
             "lints (descriptors)",
             lints("bismuth-descriptors", &["--all-targets"]),
         ),
+        cargo_step(
+            "unit tests (display)",
+            vec!["test", "--package", "bismuth-display"],
+        ),
+        cargo_step(
+            "lints (display)",
+            lints("bismuth-display", &["--all-targets"]),
+        ),
         cargo_step("unit tests (elf)", vec!["test", "--package", "bismuth-elf"]),
         cargo_step("lints (elf)", lints("bismuth-elf", &["--all-targets"])),
         cargo_step(

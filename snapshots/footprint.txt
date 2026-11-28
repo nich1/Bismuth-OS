@@ -21,6 +21,13 @@ unsafe attributes in boot/src/uefi/boot_services.rs: 0
 unsafe attributes in boot/src/uefi/file.rs: 0
 unsafe attributes in descriptors/src/lib.rs: 0
 unsafe attributes in descriptors/src/tests.rs: 0
+unsafe attributes in display/src/console.rs: 0
+unsafe attributes in display/src/font.rs: 0
+unsafe attributes in display/src/glyphs.rs: 0
+unsafe attributes in display/src/lib.rs: 0
+unsafe attributes in display/src/mode.rs: 0
+unsafe attributes in display/src/surface.rs: 0
+unsafe attributes in display/src/tests.rs: 0
 unsafe attributes in elf/src/lib.rs: 0
 unsafe attributes in elf/src/place.rs: 0
 unsafe attributes in elf/src/place/tests.rs: 0
@@ -73,6 +80,13 @@ unsafe blocks in boot/src/uefi/boot_services.rs: 10
 unsafe blocks in boot/src/uefi/file.rs: 13
 unsafe blocks in descriptors/src/lib.rs: 0
 unsafe blocks in descriptors/src/tests.rs: 0
+unsafe blocks in display/src/console.rs: 0
+unsafe blocks in display/src/font.rs: 0
+unsafe blocks in display/src/glyphs.rs: 0
+unsafe blocks in display/src/lib.rs: 0
+unsafe blocks in display/src/mode.rs: 0
+unsafe blocks in display/src/surface.rs: 0
+unsafe blocks in display/src/tests.rs: 0
 unsafe blocks in elf/src/lib.rs: 0
 unsafe blocks in elf/src/place.rs: 0
 unsafe blocks in elf/src/place/tests.rs: 0
@@ -125,6 +139,13 @@ unsafe extern blocks in boot/src/uefi/boot_services.rs: 0
 unsafe extern blocks in boot/src/uefi/file.rs: 0
 unsafe extern blocks in descriptors/src/lib.rs: 0
 unsafe extern blocks in descriptors/src/tests.rs: 0
+unsafe extern blocks in display/src/console.rs: 0
+unsafe extern blocks in display/src/font.rs: 0
+unsafe extern blocks in display/src/glyphs.rs: 0
+unsafe extern blocks in display/src/lib.rs: 0
+unsafe extern blocks in display/src/mode.rs: 0
+unsafe extern blocks in display/src/surface.rs: 0
+unsafe extern blocks in display/src/tests.rs: 0
 unsafe extern blocks in elf/src/lib.rs: 0
 unsafe extern blocks in elf/src/place.rs: 0
 unsafe extern blocks in elf/src/place/tests.rs: 0
@@ -177,6 +198,13 @@ unsafe fn declarations in boot/src/uefi/boot_services.rs: 2
 unsafe fn declarations in boot/src/uefi/file.rs: 1
 unsafe fn declarations in descriptors/src/lib.rs: 0
 unsafe fn declarations in descriptors/src/tests.rs: 0
+unsafe fn declarations in display/src/console.rs: 0
+unsafe fn declarations in display/src/font.rs: 0
+unsafe fn declarations in display/src/glyphs.rs: 0
+unsafe fn declarations in display/src/lib.rs: 0
+unsafe fn declarations in display/src/mode.rs: 0
+unsafe fn declarations in display/src/surface.rs: 0
+unsafe fn declarations in display/src/tests.rs: 0
 unsafe fn declarations in elf/src/lib.rs: 0
 unsafe fn declarations in elf/src/place.rs: 0
 unsafe fn declarations in elf/src/place/tests.rs: 0
@@ -229,6 +257,13 @@ unsafe impls in boot/src/uefi/boot_services.rs: 0
 unsafe impls in boot/src/uefi/file.rs: 0
 unsafe impls in descriptors/src/lib.rs: 0
 unsafe impls in descriptors/src/tests.rs: 0
+unsafe impls in display/src/console.rs: 0
+unsafe impls in display/src/font.rs: 0
+unsafe impls in display/src/glyphs.rs: 0
+unsafe impls in display/src/lib.rs: 0
+unsafe impls in display/src/mode.rs: 0
+unsafe impls in display/src/surface.rs: 0
+unsafe impls in display/src/tests.rs: 0
 unsafe impls in elf/src/lib.rs: 0
 unsafe impls in elf/src/place.rs: 0
 unsafe impls in elf/src/place/tests.rs: 0
