@@ -28,6 +28,10 @@ name = "bismuth-descriptors"
 version = "0.0.0"
 
 [[package]]
+name = "bismuth-display"
+version = "0.0.0"
+
+[[package]]
 name = "bismuth-elf"
 version = "0.0.0"
 

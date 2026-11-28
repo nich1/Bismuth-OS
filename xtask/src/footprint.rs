@@ -19,6 +19,7 @@ const SOURCES: &[&str] = &[
     "apic/src",
     "boot/src",
     "descriptors/src",
+    "display/src",
     "elf/src",
     "frames/src",
     "gpt/src",
@@ -707,6 +708,7 @@ unsafe fn a() {}",
         tree.write("boot/src/notes.txt", "unsafe { not rust }");
         tree.write("boot/src/inner/deep.rs", "fn b() { unsafe { c() } }");
         tree.write("descriptors/src/lib.rs", "fn j() { unsafe { k() } }");
+        tree.write("display/src/lib.rs", "unsafe extern {}");
         tree.write("elf/src/lib.rs", "fn d() {}");
         tree.write("frames/src/lib.rs", "unsafe fn i() {}");
         tree.write("gpt/src/lib.rs", "fn r() { unsafe { s() } }");
@@ -784,6 +786,13 @@ unsafe extern {}",
                     UnsafeCounts {
                         blocks: 1,
                         fns: 0,
+                        ..UnsafeCounts::default()
+                    }
+                ),
+                (
+                    "display/src/lib.rs".to_owned(),
+                    UnsafeCounts {
+                        extern_blocks: 1,
                         ..UnsafeCounts::default()
                     }
                 ),
@@ -885,6 +894,7 @@ unsafe extern {}",
         tree.write("apic/src/lib.rs", "fn a() {}");
         tree.write("boot/src/main.rs", "fn a() {}");
         tree.write("descriptors/src/lib.rs", "fn d() {}");
+        tree.write("display/src/lib.rs", "fn v() {}");
         tree.write("elf/src/lib.rs", "fn b() {}");
         tree.write("frames/src/lib.rs", "fn c() {}");
         tree.write("gpt/src/lib.rs", "fn c() {}");
@@ -907,6 +917,7 @@ unsafe extern {}",
         tree.write("apic/src/lib.rs", "fn a() {}");
         tree.write("boot/src/main.rs", "fn a() {}");
         tree.write("descriptors/src/lib.rs", "fn f() {}");
+        tree.write("display/src/lib.rs", "fn v() {}");
         tree.write("elf/src/lib.rs", "fn b() {}");
         tree.write("frames/src/lib.rs", "fn e() {}");
         tree.write("gpt/src/lib.rs", "fn i() {}");
@@ -1002,6 +1013,7 @@ unsafe extern {}",
         tree.write("apic/src/lib.rs", "");
         tree.write("boot/src/main.rs", "");
         tree.write("descriptors/src/lib.rs", "");
+        tree.write("display/src/lib.rs", "");
         tree.write("elf/src/lib.rs", "");
         tree.write("frames/src/lib.rs", "");
         tree.write("gpt/src/lib.rs", "");

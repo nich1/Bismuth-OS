@@ -1,0 +1,10 @@
+[package]
+name = "bismuth-display"
+description = "Draws text into a frame buffer whose layout the firmware describes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

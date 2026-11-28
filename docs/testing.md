@@ -77,6 +77,18 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
 
+## The font's stored rendering
+
+The display library's unit tests draw a sample text with the library and
+compare it, pixel for pixel, with `display/tests/data/sample.txt`, which
+holds the pixels as rows of `#` and `.`. A change to a shape or to the
+drawing fails the test, and once it is meant, the difference in that file
+shows which shapes changed and how. To store a new rendering, run
+`cargo test --package bismuth-display` with `BISMUTH_UPDATE_SAMPLE=1` and
+commit the file. How the font looks is the owner's call: a picture for a
+person, `target/display-sample.ppm`, comes from
+`cargo test --package bismuth-display -- --ignored picture`.
+
 ## What `cargo xtask check` prints
 
 Each step prints one line starting `check: <step>: `, among the tools' own
@@ -138,9 +150,9 @@ The report is sorted `key: value` lines. Today it holds:
 - `unsafe blocks in <file>`, `unsafe fn declarations in <file>`,
   `unsafe attributes in <file>`, `unsafe extern blocks in <file>` and
   `unsafe impls in <file>`: for each Rust file under `boot/src`,
-  `kernel/src`, `acpi/src`, `apic/src`, `descriptors/src`, `elf/src`,
-  `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`, `paging/src`,
-  `pci/src` and `timers/src`,
+  `kernel/src`, `acpi/src`, `apic/src`, `descriptors/src`, `display/src`,
+  `elf/src`, `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`,
+  `paging/src`, `pci/src` and `timers/src`,
   how many `unsafe { ... }` blocks, `unsafe fn` declarations, `#[unsafe(...)]`
   attributes (such as `#[unsafe(no_mangle)]` and `#[unsafe(naked)]`),
   `unsafe extern` blocks and `unsafe impl`s it contains. `unsafe` marks code
