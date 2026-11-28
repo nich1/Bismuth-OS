@@ -240,6 +240,64 @@ impl BootServices {
         Ok((physical, memory))
     }
 
+    /// Reads the memory map as it is now, while boot services keep running,
+    /// into a buffer allocated for it (loader data, never freed), and
+    /// returns its bytes and the stride between descriptors.
+    ///
+    /// First the size, then a buffer with room for
+    /// [`leave::SPARE_DESCRIPTORS`] more, since allocating it can change
+    /// the map, then the read. The map stays true only until the next
+    /// allocation. Fails with the status of a failed call, or `None` if a
+    /// service is missing, the map outgrew the buffer or its stride is
+    /// below the specification's descriptor size.
+    pub fn memory_map_now(&self) -> Result<(&'static [u8], usize), Option<Status>> {
+        let get_memory_map = self.table().get_memory_map.ok_or(None)?;
+        let read = |buffer: *mut u8, capacity: usize| {
+            let (mut size, mut key, mut descriptor_size, mut version) = (capacity, 0, 0, 0);
+            // SAFETY: the function comes from the checked table and boot
+            // services are running. The four places are valid for the
+            // firmware to write; the buffer is null with a size of zero,
+            // which only asks for the size (section 7.2), or `capacity`
+            // bytes this program allocated and nothing else uses, 8-byte
+            // aligned as descriptors need.
+            let status = unsafe {
+                get_memory_map(
+                    &mut size,
+                    buffer,
+                    &mut key,
+                    &mut descriptor_size,
+                    &mut version,
+                )
+            };
+            (status, size, descriptor_size)
+        };
+        let (status, size, descriptor_size) = read(ptr::null_mut(), 0);
+        if status != leave::BUFFER_TOO_SMALL {
+            return Err(Some(status));
+        }
+        let stride = descriptor_size.max(leave::DESCRIPTOR_SIZE);
+        let capacity = size
+            .checked_add(leave::SPARE_DESCRIPTORS.saturating_mul(stride))
+            .ok_or(None)?;
+        let buffer = self.allocate(capacity).map_err(|failure| match failure {
+            Failure::Firmware(_, status) => Some(status),
+            _ => None,
+        })?;
+        let (status, size, descriptor_size) = read(buffer.as_ptr(), capacity);
+        if status != SUCCESS {
+            return Err(Some(status));
+        }
+        if size > capacity || descriptor_size < leave::DESCRIPTOR_SIZE {
+            return Err(None);
+        }
+        // SAFETY: `buffer` is the `capacity` bytes `allocate` just got from
+        // the firmware, never freed and used by nothing else, of which
+        // `GetMemoryMap()` has written the first `size`, checked to fit.
+        // Nothing writes them again.
+        let bytes = unsafe { core::slice::from_raw_parts(buffer.as_ptr(), size) };
+        Ok((bytes, descriptor_size))
+    }
+
     /// Reads the memory map and ends boot services, in the order
     /// [`leave::leave`] makes the calls. Takes `self` and the firmware's
     /// console, so no boot service and no console call can be made through

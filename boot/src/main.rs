@@ -4,8 +4,9 @@
 //! [`efi_main`]. It writes one line to the serial port and one to the
 //! firmware console, reads the kernel file from the disk it was loaded from
 //! and checks it with the ELF reader, copies its segments into memory, gives
-//! them their kernel addresses in new address tables along with a stack,
-//! reads the memory map and ends the firmware's boot services, builds the
+//! them their kernel addresses in new address tables along with a stack and
+//! the map of all physical memory, reads the memory map and ends the
+//! firmware's boot services, builds the
 //! hand-off structure from the map, reports each step on the serial port,
 //! then jumps to the kernel with the structure's address. On a failure it
 //! stops instead. See `docs/boot.md`.
@@ -19,6 +20,7 @@ mod leave;
 mod load;
 mod map;
 mod memory;
+mod physical;
 mod port;
 mod report;
 mod serial;
@@ -28,8 +30,8 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use bismuth_elf::Elf;
-use bismuth_elf::place::{HANDOFF_ADDRESS, STACK_PAGES, STACK_TOP, TABLE_FRAMES};
-use bismuth_handoff::Kind;
+use bismuth_elf::place::{HANDOFF_ADDRESS, STACK_PAGES, STACK_TOP};
+use bismuth_handoff::{Kind, PhysicalMap};
 use report::{Failure, Step};
 
 /// The line the automated boot test looks for on the serial port.
@@ -109,6 +111,12 @@ pub unsafe extern "efiapi" fn efi_main(
         };
         serial.write_str(line.as_str());
         serial.write_str("\n");
+        if let Ok(placed) = placed {
+            let map = placed.physical;
+            let line = report::physical_line(map.base, map.reach, map.blocks, map.tables, map.sum);
+            serial.write_str(line.as_str());
+            serial.write_str("\n");
+        }
         // A firmware service, called under the new tables.
         if let (Some(console), Ok(_)) = (&console, placed) {
             console.write_str("Bismuth kernel addresses checked.\n");
@@ -150,23 +158,45 @@ pub unsafe extern "efiapi" fn efi_main(
 
     // The hand-off structure, from the saved map, written after the exit
     // into pages set aside before it. The kernel's own: each segment's
-    // pages, the stack and the whole block of table frames.
+    // pages, the stack and the whole block of table frames, the map of
+    // physical memory's among them.
     let built = match (&mut left, &mut placed) {
         (Some(Ok(left)), Some((kernel, Ok(placed)))) => {
             let segments = kernel
                 .segments()
                 .map(|loaded| (loaded.physical, loaded.pages));
-            let own = [(placed.stack, STACK_PAGES), (placed.tables, TABLE_FRAMES)];
+            let own = [
+                (placed.stack, STACK_PAGES),
+                (placed.tables, placed.table_frames),
+            ];
+            let map = PhysicalMap {
+                base: placed.physical.base,
+                reach: placed.physical.reach,
+            };
             let built = handoff::build(
                 left.bytes,
                 left.map.descriptor_size,
                 segments.chain(own),
+                map,
                 left.space,
                 placed.handoff,
             );
             #[cfg(feature = "damage-handoff")]
             if let Some(byte) = placed.handoff.first_mut() {
                 *byte ^= 0xFF;
+            }
+            // Byte 25 is the second byte of the map's base (offset 24,
+            // `docs/handoff.md`): the base moves by 4 KiB, off 2 MiB.
+            #[cfg(feature = "damage-physical-map")]
+            if let Some(byte) = placed.handoff.get_mut(25) {
+                *byte ^= 0x10;
+            }
+            // Byte 28 holds bits 39 to 32 of the base: its top bit is bit
+            // 39, so the base moves by 512 GiB, from top-level entry 256 to
+            // 257, and still keeps the reader's rules.
+            #[cfg(feature = "move-physical-map")]
+            if let Some(byte) = placed.handoff.get_mut(28) {
+                *byte ^= 0x80;
             }
             if let Err(failure) = &built {
                 serial.write_str(report::handoff_error_line(failure).as_str());

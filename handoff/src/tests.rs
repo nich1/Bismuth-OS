@@ -74,6 +74,31 @@ fn encode(major: u16, minor: u16, header_size: u32, regions: &[Raw], trailing: u
     bytes
 }
 
+/// The base of the physical map the tests use, written out: the start of
+/// the kernel's half.
+const MAP_BASE: u64 = 0xFFFF_8000_0000_0000;
+const TWO_MIB: u64 = 0x20_0000;
+
+/// As [`encode`] for version 1.1 or later with a header of `header_size`
+/// bytes, at least 40: the physical map's base at 24 and its reach at 32.
+fn encode_map(minor: u16, header_size: u32, base: u64, reach: u64, regions: &[Raw]) -> Vec<u8> {
+    let mut bytes = encode(1, minor, header_size, regions, 0);
+    put64(&mut bytes, 24, base);
+    put64(&mut bytes, 32, reach);
+    bytes
+}
+
+/// Three regions of version 1.1, under a map reaching 2 MiB.
+fn three_mapped() -> Vec<u8> {
+    encode_map(
+        1,
+        40,
+        MAP_BASE,
+        TWO_MIB,
+        &[(0, 16, 1), (16 * PAGE, 4, 2), (0x10_0000, 0x100, 1)],
+    )
+}
+
 /// Three regions of version 1.0, as the reader tests start from.
 fn three() -> Vec<u8> {
     encode(
@@ -710,14 +735,230 @@ fn refuses_another_major_version() {
 
 #[test]
 fn accepts_a_newer_minor_version_and_skips_what_it_added() {
-    // Version 1.7 with eight more header bytes and sixteen bytes of later
-    // fields after the regions.
-    let bytes = encode(1, 7, 32, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
+    // Version 1.7: the fields of 1.1, eight more header bytes, and sixteen
+    // bytes of later fields after the regions.
+    let mut bytes = encode(1, 7, 48, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
+    put64(&mut bytes, 24, MAP_BASE);
+    put64(&mut bytes, 32, TWO_MIB);
     assert_eq!(
         read_back(&bytes),
         [at(0, 2, Kind::Usable), at(4, 1, Kind::Kernel)]
     );
-    assert!(Handoff::read(&encode(1, u16::MAX, 24, &[], 0)).is_ok());
+    assert_eq!(
+        Handoff::read(&bytes).unwrap().physical_map(),
+        Some(PhysicalMap {
+            base: MAP_BASE,
+            reach: TWO_MIB
+        })
+    );
+    assert!(Handoff::read(&encode_map(u16::MAX, 40, MAP_BASE, TWO_MIB, &[])).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// The physical map's fields (version 1.1).
+
+#[test]
+fn reads_the_physical_map_of_version_1_1() {
+    let bytes = three_mapped();
+    let handoff = Handoff::read(&bytes).expect("accepted");
+    assert_eq!(
+        handoff.physical_map(),
+        Some(PhysicalMap {
+            base: MAP_BASE,
+            reach: TWO_MIB
+        })
+    );
+    assert_eq!(handoff.regions().count(), 3);
+    // Version 1.0 has none.
+    assert_eq!(Handoff::read(&three()).unwrap().physical_map(), None);
+}
+
+#[test]
+fn version_1_1_needs_a_header_with_the_map() {
+    for size in [24, 32, 39] {
+        let mut bytes = three_mapped();
+        put32(&mut bytes, 16, size);
+        assert_eq!(refused(&bytes), ReadError::BadHeaderSize, "{size}");
+    }
+    // Version 1.0 with a longer header is still version 1.0: no map.
+    let bytes = encode(1, 0, 40, &[(0, 1, 1)], 0);
+    assert_eq!(Handoff::read(&bytes).unwrap().physical_map(), None);
+}
+
+/// Map fields the reader and the builder must refuse, as (base, reach).
+const BAD_MAPS: [(u64, u64); 12] = [
+    // The base in the lower half, or not on 2 MiB.
+    (0x0000_7FFF_FFE0_0000, TWO_MIB),
+    (0, TWO_MIB),
+    (MAP_BASE + PAGE, TWO_MIB),
+    (MAP_BASE + 1, TWO_MIB),
+    // No reach, or a reach not of whole 2 MiB.
+    (MAP_BASE, 0),
+    (MAP_BASE, PAGE),
+    (MAP_BASE, TWO_MIB + PAGE),
+    // Past the top of the range: the whole top half from its start, more
+    // than 2^52 bytes, and 2 MiB more than is left above a base.
+    (MAP_BASE, 0x8000_0000_0000),
+    (MAP_BASE, PHYSICAL_LIMIT),
+    (0xFFFF_FFFF_FFE0_0000, 2 * TWO_MIB),
+    (0xFFFF_FFFF_FFE0_0000, TWO_MIB),
+    (MAP_BASE, u64::MAX - 0x1F_FFFF),
+];
+
+#[test]
+fn refuses_damaged_map_fields() {
+    for (base, reach) in BAD_MAPS {
+        let bytes = encode_map(1, 40, base, reach, &[(0, 1, 1)]);
+        assert_eq!(
+            refused(&bytes),
+            ReadError::BadPhysicalMap,
+            "{base:#x} {reach:#x}"
+        );
+    }
+    // The edges that are fine: all of the top half but its last 2 MiB, and
+    // a map that ends 2 MiB below the top of the range.
+    for (base, reach) in [
+        (MAP_BASE, 0x7FFF_FFE0_0000),
+        (0xFFFF_FFFF_FFC0_0000, TWO_MIB),
+    ] {
+        let bytes = encode_map(1, 40, base, reach, &[(0, 1, 1)]);
+        assert!(Handoff::read(&bytes).is_ok(), "{base:#x} {reach:#x}");
+    }
+}
+
+#[test]
+fn refuses_memory_past_the_maps_reach_but_not_devices() {
+    // Usable memory in the second 2 MiB, under a map of the first.
+    let bytes = encode_map(1, 40, MAP_BASE, TWO_MIB, &[(0, 1, 1), (TWO_MIB, 1, 1)]);
+    assert_eq!(refused(&bytes), ReadError::MemoryPastMap { index: 1 });
+    // Ending exactly at the reach is inside it.
+    let bytes = encode_map(1, 40, MAP_BASE, TWO_MIB, &[(TWO_MIB - PAGE, 1, 1)]);
+    assert!(Handoff::read(&bytes).is_ok());
+    // Kinds 1 to 7 must be inside; a device (8), persistent memory (9),
+    // reserved memory (10) and unknown numbers, read as reserved, need not.
+    // QEMU lists a reserved range at 1012 GiB, far past any reach.
+    for kind in 1..=12u32 {
+        let bytes = encode_map(1, 40, MAP_BASE, TWO_MIB, &[(TWO_MIB - PAGE, 2, kind)]);
+        if kind >= 8 {
+            assert!(Handoff::read(&bytes).is_ok(), "kind {kind}");
+        } else {
+            assert_eq!(
+                refused(&bytes),
+                ReadError::MemoryPastMap { index: 0 },
+                "kind {kind}"
+            );
+        }
+    }
+}
+
+macro_rules! in_physical_map {
+    ($($name:ident: $kind:ident => $covered:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                assert_eq!(Kind::$kind.in_physical_map(), $covered);
+            }
+        )*
+    };
+}
+
+in_physical_map! {
+    usable_memory_is_in_the_map: Usable => true,
+    the_kernels_memory_is_in_the_map: Kernel => true,
+    boot_services_memory_is_in_the_map: BootServices => true,
+    loader_memory_is_in_the_map: Loader => true,
+    firmware_runtime_memory_is_in_the_map: FirmwareRuntime => true,
+    acpi_reclaimable_memory_is_in_the_map: AcpiReclaimable => true,
+    acpi_preserved_memory_is_in_the_map: AcpiPreserved => true,
+    device_registers_are_not_in_the_map: Device => false,
+    persistent_memory_is_not_in_the_map: Persistent => false,
+    reserved_memory_is_not_in_the_map: Reserved => false,
+}
+
+#[test]
+fn exactly_firmware_types_1_to_7_9_and_10_are_in_the_map() {
+    // UEFI 2.10, section 7.2: loader code and data, boot-services code and
+    // data, runtime-services code and data, conventional memory, ACPI
+    // reclaimable memory and ACPI NVS.
+    let mut random = Random(0x0DD_F1AE_0000_0002);
+    let samples = (0..=0x1_0000u32)
+        .chain((0..100_000).map(|_| random.next() as u32))
+        .chain([0x7000_0000, 0x8000_0000, u32::MAX]);
+    for number in samples {
+        let covered = matches!(number, 1..=7 | 9 | 10);
+        assert_eq!(
+            Kind::from_firmware_type(number).in_physical_map(),
+            covered,
+            "type {number:#x}"
+        );
+    }
+}
+
+#[test]
+fn the_builder_writes_the_map_as_documented() {
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder.add_firmware(LOADER_DATA, 16 * PAGE, 4).unwrap();
+    // A device and reserved memory beyond the map's reach are allowed: the
+    // reserved range is the one QEMU lists at 1012 GiB.
+    builder.add_firmware(11, 0xFEC0_0000, 1).unwrap();
+    builder
+        .add_firmware(RESERVED_TYPE, 0xFD_0000_0000, 0x30_0000)
+        .unwrap();
+    builder
+        .set_physical_map(PhysicalMap {
+            base: MAP_BASE,
+            reach: 2 * TWO_MIB,
+        })
+        .unwrap();
+    let expected = encode_map(
+        1,
+        40,
+        MAP_BASE,
+        2 * TWO_MIB,
+        &[
+            (0, 16, 1),
+            (16 * PAGE, 4, 4),
+            (0xFEC0_0000, 1, 8),
+            (0xFD_0000_0000, 0x30_0000, 10),
+        ],
+    );
+    assert_eq!(written(&mut builder), expected);
+}
+
+#[test]
+fn the_builder_refuses_bad_map_fields_and_memory_past_them() {
+    for (base, reach) in BAD_MAPS {
+        let mut space = [Region::default(); 4];
+        let mut builder = Builder::new(&mut space);
+        assert_eq!(
+            builder.set_physical_map(PhysicalMap { base, reach }),
+            Err(BuildError::BadPhysicalMap),
+            "{base:#x} {reach:#x}"
+        );
+        // Refused, so it writes version 1.0.
+        assert_eq!(written(&mut builder), encode(1, 0, 24, &[], 0));
+    }
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder.add_firmware(BOOT_DATA, TWO_MIB - PAGE, 2).unwrap();
+    builder
+        .set_physical_map(PhysicalMap {
+            base: MAP_BASE,
+            reach: TWO_MIB,
+        })
+        .unwrap();
+    let mut out = [0xA5u8; 256];
+    assert_eq!(
+        builder.write(&mut out),
+        Err(BuildError::MemoryPastMap {
+            start: TWO_MIB - PAGE
+        })
+    );
+    // Nothing was written.
+    assert!(out.iter().all(|&byte| byte == 0xA5));
 }
 
 #[test]
@@ -1009,17 +1250,46 @@ fn damaged_structures_are_refused_or_stay_inside_the_bytes() {
         (0x20_0000, 8, 8),
         (PHYSICAL_LIMIT - PAGE, 1, 10),
     ];
-    let mut valid = encode(1, 0, 24, &regions, 8);
-    let length = valid.len();
-    // Bytes past the stated length, so that a larger length can still fit.
-    valid.extend([0; 64]);
-    let total = valid.len();
-
+    let valid = encode(1, 0, 24, &regions, 8);
     // Each field a mutation is aimed at, with its width in bytes.
     let mut fields: Vec<(usize, usize)> = vec![(8, 2), (10, 2), (12, 4), (16, 4), (20, 4)];
     for i in 0..regions.len() {
         fields.extend([(0, 8), (8, 8), (16, 4)].map(|(f, w)| (24 + 24 * i + f, w)));
     }
+    damage_many(valid, &fields, 0x5EED_B15B_4A4D_0001);
+}
+
+/// The same for version 1.1, with the physical map's fields among the
+/// targets: an accepted structure's map must keep the rules and reach past
+/// every region but a device's.
+#[test]
+fn damaged_structures_with_a_map_are_refused_or_keep_its_rules() {
+    let regions: [Raw; 5] = [
+        (0, 16, 1),
+        (16 * PAGE, 4, 2),
+        (0x10_0000, 0x100, 3),
+        (0x40_0000, 8, 10),
+        (0xFEC0_0000, 1, 8),
+    ];
+    let mut valid = encode(1, 1, 40, &regions, 8);
+    put64(&mut valid, 24, MAP_BASE);
+    put64(&mut valid, 32, 0x60_0000);
+    let mut fields: Vec<(usize, usize)> =
+        vec![(8, 2), (10, 2), (12, 4), (16, 4), (20, 4), (24, 8), (32, 8)];
+    for i in 0..regions.len() {
+        fields.extend([(0, 8), (8, 8), (16, 4)].map(|(f, w)| (40 + 24 * i + f, w)));
+    }
+    damage_many(valid, &fields, 0x5EED_B15B_4A4D_0002);
+}
+
+/// Damages `valid` 50,000 times, each time in one to four of `fields`
+/// (offset, width) or bytes, and sometimes cut short, and checks what the
+/// reader accepts.
+fn damage_many(mut valid: Vec<u8>, fields: &[(usize, usize)], seed: u64) {
+    let length = valid.len();
+    // Bytes past the stated length, so that a larger length can still fit.
+    valid.extend([0; 64]);
+    let total = valid.len();
     let interesting = [
         0,
         1,
@@ -1033,12 +1303,16 @@ fn damaged_structures_are_refused_or_stay_inside_the_bytes() {
         PHYSICAL_LIMIT,
         u64::from(u32::MAX),
         u64::MAX,
+        40,
+        TWO_MIB,
+        MAP_BASE,
+        0xFFFF_FFFF_FFE0_0000,
     ];
     let put_field = |bytes: &mut Vec<u8>, (at, width): (usize, usize), value: u64| {
         put(bytes, at, &value.to_le_bytes()[..width]);
     };
 
-    let mut random = Random(0x5EED_B15B_4A4D_0001);
+    let mut random = Random(seed);
     let (mut accepted, mut rejected) = (0, 0);
     for case in 0..50_000 {
         let mut bytes = valid.clone();
@@ -1077,6 +1351,17 @@ fn damaged_structures_are_refused_or_stay_inside_the_bytes() {
                     inside.start <= table.start.cast() && table.end.cast() <= inside.end,
                     "case {case}: the regions are outside the bytes"
                 );
+                let map = handoff.physical_map();
+                if let Some(map) = map {
+                    assert!(map.base >= MAP_BASE, "case {case}: {map:x?}");
+                    assert_eq!(map.base % TWO_MIB, 0, "case {case}: {map:x?}");
+                    assert_eq!(map.reach % TWO_MIB, 0, "case {case}: {map:x?}");
+                    assert!(
+                        map.reach > 0 && map.reach <= PHYSICAL_LIMIT,
+                        "case {case}: {map:x?}"
+                    );
+                    assert!(map.base.checked_add(map.reach).is_some(), "case {case}");
+                }
                 let mut end = 0;
                 let mut sum = 0;
                 for region in handoff.regions() {
@@ -1085,6 +1370,11 @@ fn damaged_structures_are_refused_or_stay_inside_the_bytes() {
                     assert!(region.pages > 0, "case {case}: {region:?}");
                     end = region.start + region.pages * PAGE;
                     assert!(end <= PHYSICAL_LIMIT, "case {case}: {region:?}");
+                    if let Some(map) = map
+                        && region.kind.in_physical_map()
+                    {
+                        assert!(end <= map.reach, "case {case}: {region:?} {map:x?}");
+                    }
                     if region.kind == Kind::Usable {
                         sum += region.pages;
                     }
