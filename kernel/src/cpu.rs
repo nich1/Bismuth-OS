@@ -3,8 +3,10 @@
 //! `vectors` and `deliberate`, which take the processor's tables over from
 //! the firmware, in `physical`, which reads and writes through the map of
 //! physical memory and lends the kernel's own address tables, in `device`,
-//! which reads a device's registers, and in `main`'s calls to them for the
-//! proof of the map and the switch to the kernel's own tables.
+//! which reads and writes a device's registers, in `controllers`, which
+//! drives the interrupt controllers and clocks through `device` and
+//! `port`, and in `main`'s calls to them for the proof of the map and the
+//! switch to the kernel's own tables.
 
 use core::arch::{asm, naked_asm};
 
@@ -204,6 +206,56 @@ pub fn pat() -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
+/// Reads `IA32_APIC_BASE`, MSR 1Bh (SDM vol. 3A, "Local APIC Status and
+/// Location"; the number is in vol. 4), with `RDMSR` as for [`pat`].
+pub fn apic_base() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: the MSR exists on every processor with a local interrupt
+    // controller, which the caller has found `CPUID` reporting
+    // ([`has_local_apic`]); were it missing, the read raises #GP, which
+    // the kernel reports. Reading it changes nothing.
+    unsafe {
+        asm!("rdmsr", in("ecx") crate::timing::APIC_BASE_MSR, out("eax") low, out("edx") high,
+            options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
+
+/// Whether `CPUID` leaf 1 reports a local interrupt controller: EDX bit 9
+/// (SDM vol. 2A, "CPUID—CPU Identification", the table "Feature
+/// Information Returned in the EDX Register"). Every 64-bit processor has
+/// leaf 1.
+pub fn has_local_apic() -> bool {
+    core::arch::x86_64::__cpuid(1).edx & 1 << 9 != 0
+}
+
+/// Turns maskable interrupts on (`STI`, SDM vol. 2B). The processor takes
+/// none until after the next instruction.
+///
+/// # Safety
+///
+/// Every vector a maskable interrupt can arrive at must have a gate whose
+/// handler is safe to run at any instruction from here on, and the state
+/// the handlers touch must be safe to touch from them.
+pub unsafe fn enable_interrupts() {
+    // SAFETY: by the contract. Not `nomem`: from here a handler can run
+    // and change memory (its counters) between any two instructions.
+    unsafe { asm!("sti", options(nostack)) }
+}
+
+/// Turns maskable interrupts off (`CLI`, SDM vol. 2A). Not `nomem`, so the
+/// compiler keeps memory accesses on their side of it.
+pub fn disable_interrupts() {
+    // SAFETY: in ring 0 `cli` only clears `RFLAGS.IF`; no handler runs
+    // after it for a maskable interrupt.
+    unsafe { asm!("cli", options(nostack)) }
+}
+
+/// A hint, in a loop that waits, that it waits (`PAUSE`, SDM vol. 2B).
+pub fn spin_hint() {
+    core::hint::spin_loop();
+}
+
 /// The selectors in CS, DS, ES, SS, FS, GS and the task register, in that
 /// order. `MOV` from a segment register and `STR` change no flags (SDM vol.
 /// 2B, "MOV—Move" and "STR—Store Task Register").
@@ -242,8 +294,10 @@ pub fn mark_stack() {
     // down to `STACK_BOTTOM`. Nothing live is below the stack pointer: the
     // kernel's target has no red zone (`disable-redzone` in the
     // `x86_64-unknown-none` target specification), so compiled code keeps
-    // nothing there, and interrupts are off (the entry check refuses
-    // `RFLAGS.IF` set and nothing in the kernel turns it on). The
+    // nothing there, and interrupts are off whenever this is called (the
+    // entry check refuses `RFLAGS.IF` set, and the kernel turns it on only
+    // for the timer's ticks, after the calls in `kernel_main` and
+    // `start_timer`, and off again before it returns). The
     // non-maskable interrupt and the machine check, which could still
     // arrive, run on interrupt stacks of their own; any other exception is
     // reported and the kernel stops. The block pushes nothing, and

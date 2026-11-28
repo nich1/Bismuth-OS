@@ -715,16 +715,19 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    `unlisted-acpi-root` and `damage-madt` (kept in target/boot-no-acpi,
    target/boot-moved-acpi, target/boot-unlisted-acpi and
    target/boot-damaged-madt), one more
-   kernel file for each of the kernel's eleven `fault-*` features, which
-   make one fault each once the kernel's leak test line is printed, on
+   kernel file for each of the kernel's twelve `fault-*` features, which
+   make one fault each once the kernel's timer line is printed, on
    the kernel's own address table,
-   and one with `frames-no-room`, which cuts every usable region to 4
-   pages before the kernel plans its frame tracker.
+   one with `frames-no-room`, which cuts every usable region to 4
+   pages before the kernel plans its frame tracker, and one with
+   `timer-masked`, which leaves the timer's entry masked for its ticks.
 2. For each scenario below it lays out a separate disk folder, starts QEMU
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
    of memory, or 5 GiB for the three scenarios that say so, and one
    processor, or two with room for four (`-smp 2,maxcpus=4`) for the one
-   that says so. No window is
+   that says so, and on the q35 machine as QEMU makes it, or without its
+   HPET (`-machine hpet=off`), or without its HPET and interval timer
+   (`-machine hpet=off,pit=off`) for the two that say so. No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
 4. The boot stage prints its lines. If anything failed, it then writes to
@@ -734,8 +737,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    if it panicked, refused its entry state or the hand-off structure,
    found the map wrong, could not read the ACPI tables, could not track
    its free memory, could not switch to its own address table, could not
-   map the local interrupt controller, failed its leak test, or reported
-   a fault. (33 was the boot stage's success before it started the
+   map the local interrupt controller, failed its leak test, could not set
+   up the interrupt controllers, measure its timer or get its ticks, or
+   reported a fault. (33 was the boot stage's success before it started the
    kernel; nothing uses it now.)
 5. A scenario passes if the serial output contains `BISMUTH BOOT OK` and then
    its expected lines in order, and QEMU exits with the expected code within
@@ -758,8 +762,8 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The thirty-five scenarios: the twenty-four in the table below, then the
-eleven fault scenarios described after it. "Started" stands for the lines
+The thirty-nine scenarios: the twenty-seven in the table below, then the
+twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
 `BISMUTH KERNEL COPIED segments=... pages=... sum=...`, matching the pages
@@ -789,7 +793,7 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (11520 measured). So the usable memory the kernel
+stack used by the proof (11696 measured). So the usable memory the kernel
 reports is tied to what QEMU was given. A boot that gets as far as the
 kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
 processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
@@ -815,7 +819,22 @@ table frames, then `BISMUTH KERNEL LEAK TEST frames=2048 before=...
 during=... after=... in-use=... recount=...` with exactly the free pages
 of the `FRAMES` line less those four before, after and recounted, 2048
 fewer during, and in use the same as the `DEVICE` line (`docs/kernel.md`,
-"Free memory", "The kernel's own address tables" and "Device memory").
+"Free memory", "The kernel's own address tables" and "Device memory"),
+then the interrupt controllers' and the timer's lines (`docs/kernel.md`,
+"The interrupt controllers" and "Calibrating the timer"): `BISMUTH KERNEL
+PIC base=0x20 masks=0xff,0xff`; `BISMUTH KERNEL LAPIC id=0
+msr=0xfee00900 spurious=0x1ff timer=0x10030 lint0=0x10700 lint1=0x400
+error=0x10031 esr=0x0 returned=1`, exactly, as QEMU's controller reads
+back; `BISMUTH KERNEL IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20
+inputs=... masked=...` with from 1 to 120 inputs (24 seen) and every one
+masked, the same number; `BISMUTH KERNEL CLOCK hpet at=0xfed00000
+period=10000000 bits=64 started=1`; and `BISMUTH KERNEL TIMER clock=hpet
+lapic=... divide=16 asked=100 count=... ticks=10 elapsed=...us
+stack=...` with the rate within 5% of 62,500,000 Hz (59,375,000 to
+65,625,000; 62,526,798 to 63,172,539 measured), the periodic count the
+same range over 100, exactly 10 ticks, from 90,000 to 110,000 µs for
+them (the kernel's own 10% tolerance; 99,185 to 101,456 measured), and
+from 1 to 16,384 bytes of stack (6,720 measured).
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -842,28 +861,33 @@ fewer during, and in use the same as the `DEVICE` line (`docs/kernel.md`,
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2` and `clock=pit` on the timer line, the same ranges, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads`, and never `BISMUTH KERNEL OK` | 67 |
+| The kernel file built to leave its timer's entry masked for the ticks | Started, up to the `CLOCK` line, then `BISMUTH KERNEL TIMER ERROR: no tick within 50000 us`, and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
 OK`, which the kernel prints once it has loaded its own tables, right after
-the `JUMP` line and before it reads the hand-off structure. Eleven more
+the `JUMP` line and before it reads the hand-off structure. Twelve more
 scenarios, one per deliberate fault, follow these: each is started up to
-the kernel's leak test line, after its switch to its own address table,
+the kernel's timer line, after its switch to its own address table,
 then expects the kernel's own `FAULT` line; they are described in
 `docs/kernel.md`. Two of them are about that table: `fault-read-lower`
 reads a lower-half address the firmware had mapped and must get a page
 fault for it, and `fault-run-device` calls the device mapping and must
-get a page fault for fetching from it. Without hardware
+get a page fault for fetching from it; `fault-interrupts-on` faults with
+interrupts on and the timer ticking. Without hardware
 acceleration on the development machine, a 5 GiB boot that reaches the
-kernel's end takes about 4 s, against 2 s for 256 MiB, most of the
+kernel's end takes about 6 s, against 3 s for 256 MiB (each about 0.2 s
+of it the calibration and the ticks), most of the
 difference the kernel's frame tracker setting up over more memory
 (`docs/kernel.md`, "Free memory"); one that stops before it takes about
 2.3 s. They were not timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
-`unlisted-acpi-root`, `damage-madt`, `panic-at-entry`, `fault-*` and
-`frames-no-room` features are off in normal builds. On a real PC nothing
+`unlisted-acpi-root`, `damage-madt`, `panic-at-entry`, `fault-*`,
+`frames-no-room` and `timer-masked` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage

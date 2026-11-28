@@ -250,8 +250,38 @@ pub fn summarize(madt: &Madt) -> Summary {
 /// how many bytes the whole table takes, then exactly that many, which go
 /// to the reader; the root pointer in up to three, as
 /// [`Rsdp::length`] asks. The first table the table of tables lists with
-/// the MADT's signature is the MADT.
+/// the MADT's signature is the MADT. The kernel calls [`read_tables`],
+/// which this is the summary of; the tests call this.
+#[cfg(test)]
 pub fn read<M: Memory>(handoff: &Handoff, memory: &M) -> Result<Summary, AcpiError> {
+    read_tables(handoff, memory).map(|tables| tables.summary)
+}
+
+/// The HPET table's signature (IA-PC HPET Specification 1.0a, section
+/// 3.2.4).
+const HPET_SIGNATURE: [u8; 4] = *b"HPET";
+
+/// What the kernel keeps of the ACPI tables: the MADT's summary, the MADT
+/// itself, and the HPET table's address and bytes if one is listed.
+#[derive(Debug, Clone, Copy)]
+pub struct Tables<'a> {
+    /// What [`summarize`] counts.
+    pub summary: Summary,
+    /// The MADT, checked.
+    pub madt: Madt<'a>,
+    /// The first HPET table listed, its physical address and its bytes,
+    /// exactly its stated length; the `bismuth-timers` library reads it.
+    pub hpet: Option<(u64, &'a [u8])>,
+}
+
+/// As [`read`], but every listed table's header is read, past the MADT
+/// too, so that the first HPET table is found wherever it is listed; the
+/// MADT and the HPET table are read whole. A listed table that may not be
+/// read stops the reading, wherever it is listed.
+pub fn read_tables<'m, M: Memory>(
+    handoff: &Handoff,
+    memory: &'m M,
+) -> Result<Tables<'m>, AcpiError> {
     let at = handoff.acpi_root().ok_or(AcpiError::NoRoot)?;
     let rsdp = root_pointer(memory, at)?;
     let (name, list_at) = match rsdp.root() {
@@ -264,14 +294,24 @@ pub fn read<M: Memory>(handoff: &Handoff, memory: &M) -> Result<Summary, AcpiErr
     if list.is_extended() != (name == Name::Xsdt) {
         return Err(table_error(name, list_at, TableError::BadSignature));
     }
+    let mut madt = None;
+    let mut hpet = None;
     for address in list.addresses() {
-        if header(memory, Name::Listed, address)?.signature == MADT_SIGNATURE {
-            let madt = Madt::read(table(memory, Name::Madt, address)?)
+        let signature = header(memory, Name::Listed, address)?.signature;
+        if signature == MADT_SIGNATURE && madt.is_none() {
+            let read = Madt::read(table(memory, Name::Madt, address)?)
                 .map_err(|error| table_error(Name::Madt, address, error))?;
-            return Ok(summarize(&madt));
+            madt = Some(read);
+        } else if signature == HPET_SIGNATURE && hpet.is_none() {
+            hpet = Some((address, table(memory, Name::Listed, address)?));
         }
     }
-    Err(AcpiError::NoMadt { name, at: list_at })
+    let madt = madt.ok_or(AcpiError::NoMadt { name, at: list_at })?;
+    Ok(Tables {
+        summary: summarize(&madt),
+        madt,
+        hpet,
+    })
 }
 
 /// The root pointer at `at`: 20 bytes, then as many as [`Rsdp::length`]
@@ -665,6 +705,35 @@ mod tests {
             "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
              ioapic=0xfec00000 overrides=5 pic=1"
         );
+    }
+
+    #[test]
+    fn the_hpet_table_is_kept_with_the_madt() {
+        let bytes = handoff_bytes(Some(ROOT));
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured {
+            handoff,
+            image: tables(),
+        };
+        let tables = read_tables(&memory.handoff, &memory).expect("read");
+        assert_eq!(tables.summary, QEMU);
+        assert_eq!(tables.madt.table().signature(), *b"APIC");
+        // Listed after the MADT, so the reading goes on past it.
+        let (at, hpet) = tables.hpet.expect("QEMU lists an HPET");
+        assert_eq!(at, 0x0F77_7000);
+        let read = bismuth_timers::hpet::Description::read(hpet).expect("an HPET table");
+        assert_eq!(read.base(), 0xFED0_0000);
+        // Without it, none is kept and the MADT still is.
+        let mut image = super::tests::tables();
+        let start = (0x0F77_7000 - IMAGE) as usize;
+        image[start..start + 4].copy_from_slice(b"XXXX");
+        let memory = Captured {
+            handoff: Handoff::read(&bytes).expect("readable"),
+            image,
+        };
+        let tables = read_tables(&memory.handoff, &memory).expect("read");
+        assert!(tables.hpet.is_none());
+        assert_eq!(tables.summary, QEMU);
     }
 
     /// Sets the byte at `at` of the table at `table` in `image` so that the

@@ -9,13 +9,15 @@
 //! its own side and prints what it found, reads the ACPI tables through the
 //! map and prints what interrupt hardware they describe, sets up its free
 //! memory, switches to an address table of its own and maps the local
-//! interrupt controller into its device area, runs its leak test, then one
-//! more line on the serial port, and stops.
+//! interrupt controller into its device area, runs its leak test, sets up
+//! the interrupt controllers, calibrates its timer and takes ten timer
+//! interrupts, then one more line on the serial port, and stops.
 
 #![no_std]
 #![no_main]
 
 mod acpi;
+mod controllers;
 mod cpu;
 mod deliberate;
 mod device;
@@ -30,6 +32,7 @@ mod proof;
 mod serial;
 mod space;
 mod takeover;
+mod timing;
 mod vectors;
 
 use core::panic::PanicInfo;
@@ -156,10 +159,10 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         read: &read,
         physical: &physical,
     };
-    let summary = match acpi::read(&read, &memory) {
-        Ok(summary) => {
-            serial.write_str(acpi::summary_line(&summary).as_str());
-            summary
+    let tables = match acpi::read_tables(&read, &memory) {
+        Ok(tables) => {
+            serial.write_str(acpi::summary_line(&tables.summary).as_str());
+            tables
         }
         Err(error) => {
             serial.write_str(acpi::error_line(&error).as_str());
@@ -183,12 +186,25 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         root,
         &mut devices,
         &physical,
-        summary.local,
+        tables.summary.local,
         &serial,
     );
     // The leak test, once the tables have taken their frames, so its
     // counts include them.
     leak_test(&mut memory, &physical, &serial);
+    // The interrupt controllers, the reference clock and the timer, after
+    // the leak test, so its line keeps its counts, and before the
+    // deliberate faults, so every fault is taken with the controllers set
+    // up (`docs/kernel.md`, "The interrupt controllers").
+    start_timer(
+        &mut memory,
+        root,
+        &mut devices,
+        &physical,
+        &lapic,
+        &tables,
+        &serial,
+    );
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,
@@ -573,6 +589,35 @@ fn lapic_device(
 ) -> Result<(device::Registers, space::DeviceReport), space::DeviceError> {
     let pat = cpu::pat();
     space::check_pat(pat)?;
+    let (registers, frames) = map_checked(memory, root, area, physical, lapic, LAPIC_BYTES)?;
+    // SAFETY: offset 0x30 of the local interrupt controller is its version
+    // register, 32 bits, read-only, and reading it changes nothing (SDM
+    // vol. 3A, "Local APIC Version Register"); nothing else in the kernel
+    // drives the controller yet.
+    let register = unsafe { registers.read_u32(bismuth_apic::local::VERSION as u64) }?;
+    let report = space::DeviceReport {
+        physical: lapic,
+        address: registers.address(),
+        register,
+        pat,
+        frames,
+        in_use: memory.tracker.counts().in_use,
+    };
+    Ok((registers, report))
+}
+
+/// Maps the `length` bytes of device memory at `start` into the device
+/// area of the kernel's table `root`, then looks each page up again from
+/// `root`: uncached, writable and not executable where it was mapped to.
+/// Returns the registers and the table frames the mapping took.
+fn map_checked(
+    memory: &mut Memory,
+    root: u64,
+    area: &mut space::DeviceArea,
+    physical: &physical::Physical,
+    start: u64,
+    length: u64,
+) -> Result<(device::Registers, u64), space::DeviceError> {
     let block = block(memory);
     // SAFETY: the regions are the kernel's copy and the map was proved;
     // `block` is the tracker's. Used only by `device::map` to map into
@@ -592,8 +637,8 @@ fn lapic_device(
         area,
         memory.regions.regions(),
         physical.reach(),
-        lapic,
-        LAPIC_BYTES,
+        start,
+        length,
     )?;
     let frames = tables.taken;
     let planned = *registers.planned();
@@ -611,20 +656,99 @@ fn lapic_device(
         }
         space::check_mapped(&planned, offset, found)?;
     }
-    // SAFETY: offset 0x30 of the local interrupt controller is its version
-    // register, 32 bits, read-only, and reading it changes nothing (SDM
-    // vol. 3A, "Local APIC Version Register"); nothing else in the kernel
-    // drives the controller yet.
-    let register = unsafe { registers.read_u32(bismuth_apic::local::VERSION as u64) }?;
-    let report = space::DeviceReport {
-        physical: lapic,
-        address: registers.address(),
-        register,
-        pat,
-        frames,
-        in_use: memory.tracker.counts().in_use,
+    Ok((registers, frames))
+}
+
+/// Prints the line for a device mapping or register access that failed,
+/// and stops.
+fn device_failed(serial: &serial::Com1, error: space::DeviceError) -> ! {
+    print_line(serial, &space::device_error_line(error));
+    stop_failed()
+}
+
+/// Sets up the interrupt controllers and the timer and prints their lines
+/// (`docs/kernel.md`, "The interrupt controllers", "Calibrating the timer"):
+/// the legacy controllers moved and masked if the MADT has them; the local
+/// controller at `lapic`; every I/O controller mapped and masked; the
+/// reference clock; the calibration and the ticks, with how deep the stack
+/// went meanwhile. On a failure prints its error line and stops.
+fn start_timer(
+    memory: &mut Memory,
+    root: u64,
+    area: &mut space::DeviceArea,
+    physical: &physical::Physical,
+    lapic: &device::Registers,
+    tables: &acpi::Tables,
+    serial: &serial::Com1,
+) {
+    let fail = |failure: controllers::Failure| -> ! {
+        match failure {
+            controllers::Failure::Interrupts(error) => {
+                print_line(serial, &timing::interrupt_error_line(error));
+            }
+            controllers::Failure::Timer(error) => {
+                print_line(serial, &timing::timer_error_line(error));
+            }
+            controllers::Failure::Device(error) => device_failed(serial, error),
+        }
+        stop_failed()
     };
-    Ok((registers, report))
+    let masks = if tables.summary.legacy {
+        match controllers::mask_legacy() {
+            Ok(masks) => Some(masks),
+            Err(error) => fail(error.into()),
+        }
+    } else {
+        None
+    };
+    print_line(serial, &timing::pic_line(masks));
+    match controllers::local(lapic, &tables.madt, tables.summary.local) {
+        Ok(report) => print_line(serial, &timing::local_line(&report)),
+        Err(failure) => fail(failure),
+    }
+    let mut map = |start: u64, length: u64| {
+        map_checked(memory, root, area, physical, start, length).map(|(registers, _)| registers)
+    };
+    for controller in timing::io_controllers(&tables.madt) {
+        match controllers::io_controller(controller, &mut map) {
+            Ok(io) => print_line(
+                serial,
+                &timing::io_line(&io.controller, io.version, io.inputs, io.masked),
+            ),
+            Err(failure) => fail(failure),
+        }
+    }
+    let reference = match controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) {
+        Ok(reference) => reference,
+        Err(failure) => fail(failure),
+    };
+    let bits = match reference.counter {
+        timing::Counter::Up64 => 64,
+        timing::Counter::Up32 => 32,
+        timing::Counter::Down16 => 16,
+    };
+    print_line(
+        serial,
+        &timing::clock_line(reference.clock, reference.period, bits, reference.started),
+    );
+    // How deep the calibration and the ticks take the stack, interrupt
+    // frames included: interrupts are off here, so nothing is below the
+    // stack pointer when it is marked.
+    cpu::mark_stack();
+    let ticked = controllers::calibrate_and_tick(lapic, &reference, cfg!(feature = "timer-masked"));
+    let stack = cpu::stack_used();
+    match ticked {
+        Ok(mut report) => {
+            report.stack = stack;
+            print_line(serial, &timing::timer_line(&report));
+            if cfg!(feature = "fault-interrupts-on")
+                && let Err(error) = controllers::leave_running(lapic, report.count)
+            {
+                device_failed(serial, error);
+            }
+        }
+        Err(failure) => fail(failure),
+    }
 }
 
 /// Plans the frame tracker from the hand-off's regions, lends the block
