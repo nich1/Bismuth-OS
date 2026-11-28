@@ -2,15 +2,18 @@
 
 What exists, where it lives, and how to exercise it. Read this before
 exploring the code. `cargo xtask check` fails if a path named here does not
-exist, or if one of these is not named here: a `.rs` file under the `src`
-folder of a top-level folder, any file under `tools`, `.github` or
-`.githooks`, or a folder directly under `.claude` that holds files. It looks
-only at the files the next commit would see: those git tracks that are
-still on disk, and untracked ones that `.gitignore` does not exclude. Build
-output and nested worktrees are left out. So update this file in the same
-pull request that moves or adds something. The check does not see an
-addition inside a file, such as a command or a feature, nor whether a row
-describes it rightly.
+exist, or if one of these is not named in a table row here: a `.rs` file
+under the `src` folder of a top-level folder, any file under `tools`,
+`.github` or `.githooks`, or a folder directly under `.claude` that holds
+files. It looks only at the files the next commit would see: those git
+tracks that are still on disk, and untracked ones that `.gitignore` does not
+exclude. That leaves out the top-level `target` folder, where cargo puts
+its build output, and the `worktrees` folder under `.claude`; a folder named `target` further
+down, such as one under `tools`, is not left out, so its files need rows
+like any other. A nested repository or worktree counts as one folder and
+needs no row. So update this file in the same pull request that moves or
+adds something. The check does not see an addition inside a file, such as a
+command or a feature, nor whether a row describes it rightly.
 
 ## The system
 
@@ -91,11 +94,11 @@ firmware's MADT (target/boot-damaged-madt).
 
 | Part | Where | What it does |
 |---|---|---|
-| Build runner | `xtask/src/main.rs` | `build`, `run`, `test`, `snapshot` and `check`, and dispatches the code host commands, `issue-list` among them. Its usage text is the list of commands. `test` runs the boot scenarios. Builds the kernel so that the folder leaves no trace in it, and writes its full and lean files. `check` also runs the ELF reader and the placement rules on the kernel file, checks the full and lean files load the same pages, and builds the kernel in a copy of the repository to check it gets the same bytes |
+| Build runner | `xtask/src/main.rs` | `build`, `run`, `test`, `snapshot` and `check`, and dispatches the code host commands, `issue-list` among them. Its usage text is the list of commands. `test` runs the boot scenarios. Builds the kernel so that the folder leaves no trace in it, and writes its full and lean files. `check` also runs the ELF reader and the placement rules on the kernel file, checks the full and lean files load the same pages, and builds the kernel in a copy of the repository to check it gets the same bytes. A panic in `test` or `check` stops the QEMU process running first |
 | Command table check | `xtask/src/command_tables.rs` | Unit tests that fail when the command tables in `AGENTS.md` and `README.md` differ from the commands in the usage text or from each other in any word, when another document has a command table these tests do not read, when the usage text differs from the commands `main()` accepts, or when a usage line is indented so that it would not be read as a command or a description |
-| Check step tests | `xtask/src/check_tests.rs` | Unit tests that fail when `check` loses a step: a workspace package's unit tests or lints, `--all-targets` on a host package's lints, `-D warnings` on any, or one of its own steps. Also test that a step that panics or fails with several lines ends with a verdict, how `BISMUTH_REQUIRE_QEMU` is read, and that a passing boot scenario prints the lines the boot printed |
-| Map rule | `xtask/src/map_rows.rs` | Which files the feature map must name, for the `map` step of `check` |
-| Skill shape check | `xtask/src/skills.rs` | Unit tests that fail when a skill in `.claude/skills/` loses its front matter, a numbered step its check, or its table of what to do when a step fails |
+| Check step tests | `xtask/src/check_tests.rs` | Unit tests that fail when `check` loses a step: a workspace package's unit tests or lints, `--all-targets` on a host package's lints, `-D warnings` on any, or one of its own steps; when a `cargo` step has arguments other than its kind's (a test step with `--no-run`, a lint for the wrong target); or when an own step runs another rule, or a rule other code. Also test that a step that panics or fails with several lines ends with a verdict, that the panic hook's work stops the running children and names the step, how `BISMUTH_REQUIRE_QEMU` is read, and that a passing boot scenario prints the lines the boot printed |
+| Map rule | `xtask/src/map_rows.rs` | Which files the feature map must name, for the `map` step of `check`, and the git command that lists them |
+| Skill shape check | `xtask/src/skills.rs` | Unit tests that fail when a skill in `.claude/skills/` loses its front matter, a numbered step its check (a line that starts with `*Check:*`), a step its bold, or its table of what to do when a step fails; fenced code blocks are skipped |
 | Code host commands | `xtask/src/host.rs` | `pr-open`, `pr-edit`, `pr-ready`, `pr-wait`, `issue-list`, `issue-read`, `issue-comment` and `issue-new`, through `gh`. Checks every title and body with the rule in `tools/check-attribution.sh` before sending it |
 | Footprint snapshot | `xtask/src/footprint.rs` | Measures boot image size, the lean kernel file's size and loaded pages, `unsafe` counts per file and per kind (blocks, `unsafe fn` declarations, `#[unsafe(...)]` attributes, `unsafe extern` blocks, `unsafe impl`s) of the boot stage, the kernel and the libraries, and third-party packages, and compares the report with the stored one |
 | Stored footprint | `snapshots/footprint.txt` | The expected footprint report. `cargo xtask snapshot --update` rewrites it |

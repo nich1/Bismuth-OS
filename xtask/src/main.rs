@@ -9,8 +9,8 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1760,7 +1760,16 @@ const NO_EXECUTE_CPU: &str = "qemu64,-nx";
 /// scenarios of the real kernel file come one with a kernel file built to
 /// panic, one with a boot image built to damage the hand-off structure,
 /// and one per deliberate fault, each with a kernel file of its own.
+///
+/// A panic stops the QEMU process running, if any (see [`CHILDREN`]).
 fn test() -> Result<()> {
+    stop_children_on_panic();
+    boot_scenarios()
+}
+
+/// Builds and boots the boot scenarios, as [`test`] says, without a panic
+/// hook of its own: `check` runs it with its own.
+fn boot_scenarios() -> Result<()> {
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
@@ -1965,10 +1974,13 @@ fn boot(
         .stdin(Stdio::null())
         .stdout(Stdio::piped());
 
-    let mut child = qemu
-        .spawn()
+    let (id, stdout) = CHILDREN
+        .spawn(&mut qemu)
         .map_err(|error| format!("could not start QEMU: {error}"))?;
-    let mut stdout = child.stdout.take().expect("stdout was piped");
+    let Some(mut stdout) = stdout else {
+        CHILDREN.stop(id);
+        return Err("QEMU was started without its output piped".into());
+    };
     let captured = Arc::new(Mutex::new(Vec::new()));
     let reader = {
         let captured = Arc::clone(&captured);
@@ -1993,18 +2005,19 @@ fn boot(
 
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let status = loop {
-        match child.try_wait() {
+        match CHILDREN.try_wait(id) {
             Ok(Some(status)) => break status.code(),
             // The firmware's handler stops the processor for good after
             // its report, so waiting longer would only reach the limit.
             Ok(None) if Instant::now() >= deadline || faulted() => {
-                // Killing can only fail if QEMU has just exited by itself.
-                let _ = child.kill();
-                let _ = child.wait();
+                CHILDREN.stop(id);
                 break None;
             }
             Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("could not wait for QEMU: {error}")),
+            Err(error) => {
+                CHILDREN.stop(id);
+                return Err(format!("could not wait for QEMU: {error}"));
+            }
         }
     };
     let _ = reader.join();
@@ -2016,7 +2029,7 @@ fn boot(
 }
 
 /// How a step of `check` that did not pass ended.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Stop {
     /// The step ran and failed, for this reason.
     Failed(String),
@@ -2024,20 +2037,193 @@ enum Stop {
     QemuMissing(String),
 }
 
-/// One step of `check`: its name, and what it runs.
-type Step<'a> = (&'static str, Action<'a>);
+/// What a step of `check` returns: a note for its summary line, empty for
+/// none, or how it stopped.
+type Outcome = std::result::Result<String, Stop>;
 
-/// What a step of `check` runs. On success it gives a note for the step's
-/// summary line, empty for none.
-enum Action<'a> {
+/// One step of `check`: its name, and what it runs.
+type Step = (&'static str, Action);
+
+/// What a step of `check` runs, as data a test can compare.
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
     /// `cargo` with these arguments, from the repository root; no note.
     Cargo(Vec<&'static str>),
-    /// Code of its own.
-    Run(Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a>),
+    /// One of `check`'s own rules, run as [`run_rule`] says.
+    Own(Rule),
+}
+
+/// The rules `check` runs with code of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rule {
+    /// The feature map names what exists ([`check_map`]).
+    Map,
+    /// The footprint report matches the stored one ([`check_snapshot`]).
+    Footprint,
+    /// The kernel file passes the ELF reader and the placement rules, and
+    /// its full and lean files load the same pages ([`check_kernel`]).
+    KernelFile,
+    /// The kernel built in a copy of the repository has the same bytes
+    /// ([`check_reproducible`]).
+    ReproducibleKernelFile,
+    /// The boot scenarios pass in QEMU ([`boot_scenarios`]), if QEMU is
+    /// installed ([`look_for_qemu`]).
+    BootTest,
+}
+
+/// The functions [`run_rule`] calls, one per part of a [`Rule`], so that a
+/// test can put others in their place.
+#[derive(Clone, Copy)]
+struct Rules {
+    map: fn() -> Result<usize>,
+    footprint: fn() -> Result<()>,
+    kernel_file: fn() -> Result<()>,
+    reproducible_kernel_file: fn() -> Result<String>,
+    look_for_qemu: fn() -> Result<PathBuf>,
+    boot_test: fn() -> Result<()>,
+}
+
+/// The functions `check` runs its own rules with.
+const RULES: Rules = Rules {
+    map: check_map,
+    footprint: check_snapshot,
+    kernel_file: check_kernel,
+    reproducible_kernel_file: check_reproducible,
+    look_for_qemu,
+    boot_test: boot_scenarios,
+};
+
+/// Runs `rule` with the functions in `rules`.
+fn run_rule(rule: Rule, rules: &Rules) -> Outcome {
+    match rule {
+        Rule::Map => (rules.map)()
+            .map(|count| format!("{count} paths"))
+            .map_err(Stop::Failed),
+        Rule::Footprint => passed((rules.footprint)()),
+        Rule::KernelFile => passed((rules.kernel_file)()),
+        Rule::ReproducibleKernelFile => (rules.reproducible_kernel_file)().map_err(Stop::Failed),
+        Rule::BootTest => match (rules.look_for_qemu)() {
+            Ok(_) => passed((rules.boot_test)()),
+            Err(looked) => Err(Stop::QemuMissing(looked)),
+        },
+    }
+}
+
+/// A step ready to run: its name, and the code that runs it.
+type Runnable<'a> = (&'static str, Box<dyn FnOnce() -> Outcome + 'a>);
+
+/// The step `name`, which runs `action`, ready to run with `rules`.
+fn runnable(name: &'static str, action: Action, rules: Rules) -> Runnable<'static> {
+    let run: Box<dyn FnOnce() -> Outcome> = match action {
+        Action::Cargo(args) => Box::new(move || {
+            let what = format!("cargo {}", args.join(" "));
+            passed(run_checked(cargo().args(&args), &what))
+        }),
+        Action::Own(rule) => Box::new(move || run_rule(rule, &rules)),
+    };
+    (name, run)
 }
 
 /// The step `check` is running, for the panic hook it installs.
 static CURRENT_STEP: Mutex<&str> = Mutex::new("");
+
+/// The child processes [`boot`] has started and not yet seen end. With
+/// `panic = "abort"`, nothing is dropped on a panic, so without this a QEMU
+/// process would outlive xtask, still running a boot nobody waits for; the
+/// panic hooks of `test` and `check` stop these.
+static CHILDREN: Children = Children::new();
+
+/// Child processes kept where a panic hook can stop them.
+struct Children(Mutex<Vec<Child>>);
+
+impl Children {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// The list, even if a thread panicked while holding it.
+    fn list(&self) -> MutexGuard<'_, Vec<Child>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts `command` and keeps the child until it is seen to end or is
+    /// stopped. Returns its process id and its output, if piped.
+    fn spawn(&self, command: &mut Command) -> std::io::Result<(u32, Option<ChildStdout>)> {
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take();
+        let id = child.id();
+        self.list().push(child);
+        Ok((id, stdout))
+    }
+
+    /// How the child `id` ended, or `None` while it runs. A child that has
+    /// ended is no longer kept.
+    fn try_wait(&self, id: u32) -> std::io::Result<Option<ExitStatus>> {
+        let mut list = self.list();
+        let at = list
+            .iter()
+            .position(|child| child.id() == id)
+            .ok_or_else(|| std::io::Error::other(format!("process {id} is not kept")))?;
+        let status = list[at].try_wait()?;
+        if status.is_some() {
+            // Already waited for, by `try_wait`.
+            list.retain(|child| child.id() != id);
+        }
+        Ok(status)
+    }
+
+    /// Stops the child `id`, if it is kept, and waits for it to end.
+    fn stop(&self, id: u32) {
+        let mut list = self.list();
+        if let Some(at) = list.iter().position(|child| child.id() == id) {
+            let _ = stop_child(list.remove(at));
+        }
+    }
+
+    /// Stops every child kept and waits for each to end, returning their
+    /// ids and how each ended. For a panic hook: if the panicking thread
+    /// holds the list, it stops none rather than wait for itself forever.
+    fn stop_all(&self) -> Vec<(u32, std::io::Result<ExitStatus>)> {
+        let mut list = match self.0.try_lock() {
+            Ok(list) => list,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+        };
+        list.drain(..)
+            .map(|child| (child.id(), stop_child(child)))
+            .collect()
+    }
+}
+
+/// Stops `child` and waits for it to end. Killing can only fail if it has
+/// just ended by itself, which the wait then reports.
+fn stop_child(mut child: Child) -> std::io::Result<ExitStatus> {
+    let _ = child.kill();
+    child.wait()
+}
+
+/// Installs a panic hook that, after the usual report, stops the children
+/// in [`CHILDREN`], for a command that boots QEMU.
+fn stop_children_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        CHILDREN.stop_all();
+    }));
+}
+
+/// What `check`'s panic hook does but print and exit, for a panic with
+/// `payload` while `current` names the step running: stops the `children`,
+/// then returns the lines that end the check.
+fn check_panic(
+    current: &Mutex<&str>,
+    children: &Children,
+    payload: &(dyn std::any::Any + Send),
+) -> Vec<String> {
+    children.stop_all();
+    let name = current.lock().map(|name| *name).unwrap_or("");
+    failure_lines(name, &format!("panicked: {}", panic_text(payload)))
+}
 
 /// The lines that end a check failed at step `name` for `reason`: every
 /// line of the reason starts `check: <name>: `, the first also `FAILED: `,
@@ -2077,19 +2263,17 @@ const CHECK_NOT_RUN_EXIT: u8 = 3;
 /// step that panics has failed. A step that finds QEMU missing is a failure
 /// if `require_qemu`; otherwise the rest still run, and unless one fails,
 /// the last line says what did not run.
-fn run_steps<'a>(steps: Vec<Step<'a>>, require_qemu: bool, report: &mut dyn FnMut(&str)) -> u8 {
+fn run_steps<'a>(
+    steps: Vec<Runnable<'a>>,
+    require_qemu: bool,
+    current: &Mutex<&'static str>,
+    report: &mut dyn FnMut(&str),
+) -> u8 {
     let mut not_run = None;
-    for (name, action) in steps {
-        if let Ok(mut current) = CURRENT_STEP.lock() {
+    for (name, step) in steps {
+        if let Ok(mut current) = current.lock() {
             *current = name;
         }
-        let step: Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a> = match action {
-            Action::Cargo(args) => {
-                let what = format!("cargo {}", args.join(" "));
-                Box::new(move || passed(run_checked(cargo().args(&args), &what)))
-            }
-            Action::Run(step) => step,
-        };
         // Caught here where panics unwind, as in the unit tests; the xtask
         // program aborts on a panic, and `check`'s panic hook reports it.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).unwrap_or_else(
@@ -2131,21 +2315,22 @@ fn run_steps<'a>(steps: Vec<Step<'a>>, require_qemu: bool, report: &mut dyn FnMu
     }
 }
 
-/// Turns a step's plain result into a [`Step`] result with no note.
-fn passed(result: Result<()>) -> std::result::Result<String, Stop> {
+/// Turns a step's plain result into an [`Outcome`] with no note.
+fn passed(result: Result<()>) -> Outcome {
     result.map(|()| String::new()).map_err(Stop::Failed)
 }
 
 /// A step that runs `cargo` with `args`.
-fn cargo_step<'a>(name: &'static str, args: Vec<&'static str>) -> Step<'a> {
+fn cargo_step(name: &'static str, args: Vec<&'static str>) -> Step {
     (name, Action::Cargo(args))
 }
 
-/// Whether `BISMUTH_REQUIRE_QEMU`, with the value `value` or unset, asks
-/// for a missing QEMU to fail the check: any value but empty and `0` does,
+/// Whether `BISMUTH_REQUIRE_QEMU`, read with `variable` (which gives an
+/// environment variable's value, or `None` if it is unset), asks for a
+/// missing QEMU to fail the check: any value but empty and `0` does,
 /// `false` among them.
-fn qemu_required(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && value != "0")
+fn qemu_required(variable: impl FnOnce(&str) -> Option<String>) -> bool {
+    variable("BISMUTH_REQUIRE_QEMU").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// Runs every check the pull request pipeline runs, printing a line per step
@@ -2158,22 +2343,26 @@ fn check() -> Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        let name = CURRENT_STEP.lock().map(|name| *name).unwrap_or("");
-        let reason = format!("panicked: {}", panic_text(info.payload()));
-        for line in failure_lines(name, &reason) {
+        for line in check_panic(&CURRENT_STEP, &CHILDREN, info.payload()) {
             println!("{line}");
         }
         std::process::exit(1);
     }));
-    let require_qemu = qemu_required(env::var("BISMUTH_REQUIRE_QEMU").ok().as_deref());
-    match run_steps(check_steps(), require_qemu, &mut |line| println!("{line}")) {
+    let require_qemu = qemu_required(|name| env::var(name).ok());
+    let steps = check_steps()
+        .into_iter()
+        .map(|(name, action)| runnable(name, action, RULES))
+        .collect();
+    match run_steps(steps, require_qemu, &CURRENT_STEP, &mut |line| {
+        println!("{line}")
+    }) {
         0 => Ok(()),
         code => std::process::exit(code.into()),
     }
 }
 
 /// The steps of `check`, in the order they run.
-fn check_steps() -> Vec<Step<'static>> {
+fn check_steps() -> Vec<Step> {
     let lints = |package, rest: &[&'static str]| {
         let mut args = vec!["clippy", "--package", package];
         args.extend(rest);
@@ -2181,14 +2370,7 @@ fn check_steps() -> Vec<Step<'static>> {
         args
     };
     vec![
-        (
-            "map",
-            Action::Run(Box::new(|| {
-                check_map()
-                    .map(|count| format!("{count} paths"))
-                    .map_err(Stop::Failed)
-            })),
-        ),
+        ("map", Action::Own(Rule::Map)),
         cargo_step("format", vec!["fmt", "--all", "--check"]),
         cargo_step("unit tests (xtask)", vec!["test", "--package", "xtask"]),
         cargo_step("lints (xtask)", lints("xtask", &["--all-targets"])),
@@ -2283,25 +2465,13 @@ fn check_steps() -> Vec<Step<'static>> {
                 &["--target", UEFI_TARGET, "--features", "qemu-exit"],
             ),
         ),
-        (
-            "footprint",
-            Action::Run(Box::new(|| passed(check_snapshot()))),
-        ),
-        (
-            "kernel file",
-            Action::Run(Box::new(|| passed(check_kernel()))),
-        ),
+        ("footprint", Action::Own(Rule::Footprint)),
+        ("kernel file", Action::Own(Rule::KernelFile)),
         (
             "reproducible kernel file",
-            Action::Run(Box::new(|| check_reproducible().map_err(Stop::Failed))),
+            Action::Own(Rule::ReproducibleKernelFile),
         ),
-        (
-            "boot test",
-            Action::Run(Box::new(|| match look_for_qemu() {
-                Ok(_) => passed(test()),
-                Err(looked) => Err(Stop::QemuMissing(looked)),
-            })),
-        ),
+        ("boot test", Action::Own(Rule::BootTest)),
     ]
 }
 
@@ -2479,19 +2649,24 @@ fn check_map() -> Result<usize> {
     let root = root();
     let text = fs::read_to_string(root.join(MAP_FILE))
         .map_err(|error| format!("could not read {MAP_FILE}: {error}"))?;
-    let paths = paths_in_markdown(&text);
-    let missing: Vec<&str> = paths
-        .iter()
-        .copied()
-        .filter(|path| !root.join(path).exists())
-        .collect();
+    let files = map_rows::repository_files(&root)?;
+    map_problems(&text, |path| root.join(path).exists(), &files)
+}
+
+/// [`check_map`] on the map `text`, where `exists` says whether a path
+/// exists and `files` are the repository's files. Any code span naming a
+/// path that does not exist fails; only one in a table row counts as a row
+/// for a file.
+fn map_problems(text: &str, exists: impl Fn(&str) -> bool, files: &[String]) -> Result<usize> {
+    let paths = paths_in_markdown(text);
+    let missing: Vec<&str> = paths.iter().copied().filter(|path| !exists(path)).collect();
     if !missing.is_empty() {
         return Err(format!(
             "{MAP_FILE} names paths that do not exist: {}",
             missing.join(", ")
         ));
     }
-    let unnamed = map_rows::unnamed(&map_rows::repository_files(&root)?, &paths);
+    let unnamed = map_rows::unnamed(files, &paths_in_table_rows(text));
     if unnamed.is_empty() {
         Ok(paths.len())
     } else {
@@ -2509,6 +2684,18 @@ fn check_map() -> Result<usize> {
 /// Commands such as `cargo xtask test` and plain names such as `efi_main` are
 /// therefore ignored. Fenced code blocks are skipped.
 fn paths_in_markdown(text: &str) -> Vec<&str> {
+    code_span_paths(text, |_| true)
+}
+
+/// The paths [`paths_in_markdown`] finds in the table rows of `text`: the
+/// lines that start with `|`.
+fn paths_in_table_rows(text: &str) -> Vec<&str> {
+    code_span_paths(text, |line| line.trim_start().starts_with('|'))
+}
+
+/// The paths [`paths_in_markdown`] finds in the lines of `text` that `keep`
+/// accepts.
+fn code_span_paths(text: &str, keep: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut paths = Vec::new();
     let mut in_fence = false;
     for line in text.lines() {
@@ -2516,7 +2703,7 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence {
+        if in_fence || !keep(line) {
             continue;
         }
         // Splitting on backticks puts the code spans at the odd positions.
@@ -2533,11 +2720,11 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
 mod tests {
     use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
-        Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
+        Result, Runnable, Scenario, Stop, acpi_error_scenarios, boot_failure, copied_line,
         damaged_handoff_scenario, damaged_map_scenario, describe_kernel, fault_scenario, get_u64,
-        locate_qemu, moved_map_scenario, page_images, panic_scenario, paths_in_markdown,
-        placed_line, processors_scenario, remap_config, run_steps, scenarios, set_u64,
-        split_kernel, started_on, with_acpi,
+        locate_qemu, map_problems, moved_map_scenario, page_images, panic_scenario,
+        paths_in_markdown, placed_line, processors_scenario, remap_config, run_steps, scenarios,
+        set_u64, split_kernel, started_on, with_acpi,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -3670,10 +3857,10 @@ LEFT u=42
     fn run_fakes(fakes: &[Fake], require_qemu: bool) -> (Vec<String>, Vec<&'static str>, u8) {
         const NAMES: [&str; 4] = ["a", "b", "c", "d"];
         let ran = RefCell::new(Vec::new());
-        let steps: Vec<Step> = fakes
+        let steps: Vec<Runnable> = fakes
             .iter()
             .zip(NAMES)
-            .map(|(&fake, name)| -> Step {
+            .map(|(&fake, name)| -> Runnable {
                 let ran = &ran;
                 let step = move || {
                     ran.borrow_mut().push(name);
@@ -3684,11 +3871,12 @@ LEFT u=42
                         Fake::NoQemu => Err(Stop::QemuMissing("looked here".to_string())),
                     }
                 };
-                (name, super::Action::Run(Box::new(step)))
+                (name, Box::new(step))
             })
             .collect();
         let mut lines = Vec::new();
-        let code = run_steps(steps, require_qemu, &mut |line| {
+        let current = std::sync::Mutex::new("");
+        let code = run_steps(steps, require_qemu, &current, &mut |line| {
             lines.push(line.to_string())
         });
         (lines, ran.into_inner(), code)
@@ -3864,6 +4052,28 @@ LEFT u=42
     #[test]
     fn drops_a_trailing_slash_from_folders() {
         assert_eq!(paths_in_markdown("See `boot/src/`."), ["boot/src"]);
+    }
+
+    #[test]
+    fn only_a_code_span_in_a_table_row_counts_as_a_row_for_a_file() {
+        let files = ["tools/a.sh".to_string(), "tools/b.sh".to_string()];
+        let map = "The tools are `tools/a.sh` and more.\n\n\
+                   | Part | Where |\n|---|---|\n| B | `tools/b.sh` |\n";
+        assert_eq!(
+            map_problems(map, |_| true, &files),
+            Err(
+                "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                 of the part it belongs to"
+                    .to_string()
+            )
+        );
+        let map = map.replace("| B | `tools/b.sh` |", "| B | `tools/b.sh`, `tools/a.sh` |");
+        assert_eq!(map_problems(&map, |_| true, &files), Ok(3));
+        // A path in prose that does not exist still fails.
+        assert_eq!(
+            map_problems(&map, |path| path != "tools/a.sh", &files),
+            Err("docs/map.md names paths that do not exist: tools/a.sh, tools/a.sh".to_string())
+        );
     }
 
     #[test]

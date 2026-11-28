@@ -68,13 +68,26 @@ const GIT_ELSEWHERE: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"];
 /// Runs git in `dir`, on the repository in `dir`, and returns what it
 /// printed, or why it failed.
 fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
+    output_of(git_command("git", dir, args), args)
+}
+
+/// The command that runs `program`, git, with `args` in `dir`, on the
+/// repository in `dir`: without the [`GIT_ELSEWHERE`] variables.
+fn git_command(program: &str, dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
     for name in GIT_ELSEWHERE {
         command.env_remove(name);
     }
+    command.current_dir(dir).args(args);
+    command
+}
+
+/// What the git `command`, given `args`, printed, or why it failed.
+fn output_of(mut command: Command, args: &[&str]) -> Result<String> {
+    let dir = command
+        .get_current_dir()
+        .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
     let output = command
-        .current_dir(dir)
-        .args(args)
         .output()
         .map_err(|error| format!("could not start git to list the files: {error}"))?;
     if !output.status.success() {
@@ -120,7 +133,9 @@ pub fn unnamed(files: &[String], named: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GIT_ELSEWHERE, repository_files, unnamed};
+    use super::{git_command, output_of, repository_files, unnamed};
+    use std::ffi::OsStr;
+    use std::path::Path;
 
     fn strings(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|path| path.to_string()).collect()
@@ -177,18 +192,44 @@ mod tests {
         assert_eq!(unnamed(&files, &[]), Vec::<String>::new());
     }
 
+    #[test]
+    fn git_runs_on_the_repository_in_its_folder_whatever_the_variables_say() {
+        let dir = Path::new("some/folder");
+        let command = git_command("git", dir, &["ls-files", "-z"]);
+        assert_eq!(command.get_program(), "git");
+        assert_eq!(command.get_current_dir(), Some(dir));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new("ls-files"), OsStr::new("-z")]
+        );
+        // Removed, whatever this process has: none is passed on to git.
+        let mut envs: Vec<_> = command.get_envs().collect();
+        envs.sort();
+        assert_eq!(
+            envs,
+            [
+                (OsStr::new("GIT_DIR"), None),
+                (OsStr::new("GIT_INDEX_FILE"), None),
+                (OsStr::new("GIT_WORK_TREE"), None)
+            ]
+        );
+    }
+
+    #[test]
+    fn git_missing_from_the_path_is_an_error_that_says_so() {
+        let dir = std::env::temp_dir();
+        let missing = git_command("bismuth-no-such-git", &dir, &["ls-files"]);
+        let error = output_of(missing, &["ls-files"]).expect_err("cannot start");
+        assert!(
+            error.starts_with("could not start git to list the files: "),
+            "{error}"
+        );
+    }
+
     /// Runs git in `dir`, on the repository in `dir`, failing the test if it
     /// fails.
     fn git(dir: &std::path::Path, args: &[&str]) {
-        let mut command = std::process::Command::new("git");
-        for name in GIT_ELSEWHERE {
-            command.env_remove(name);
-        }
-        let output = command
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("git starts");
+        let output = git_command("git", dir, args).output().expect("git starts");
         assert!(output.status.success(), "git {args:?}: {output:?}");
     }
 
@@ -215,7 +256,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         std::fs::create_dir_all(dir).expect("folder made");
         git(dir, &["init", "-q", "."]);
-        std::fs::write(dir.join(".gitignore"), "/target\n/.claude/worktrees/\n").expect("written");
+        // The repository's own rules for what git leaves out.
+        std::fs::copy(crate::root().join(".gitignore"), dir.join(".gitignore")).expect("copied");
         write(dir, "a/src/kept.rs");
         write(dir, "a/src/gone.rs");
         git(dir, &["add", "."]);
@@ -224,9 +266,13 @@ mod tests {
         std::fs::remove_file(dir.join("a/src/gone.rs")).expect("removed");
         // Untracked and not ignored: the next commit would pick it up.
         write(dir, "tools/new.sh");
-        // Ignored: build output and the coding tool's worktrees.
+        // Ignored: the top-level build output and the coding tool's
+        // worktrees.
         write(dir, "target/debug/build/x/src/y.rs");
         write(dir, ".claude/worktrees/agent-x/README.md");
+        // Not ignored: a folder named `target` further down is not the
+        // build output `.gitignore` leaves out, so its files need rows.
+        write(dir, "tools/x/target/out.sh");
         // A nested repository: a single folder entry.
         write(dir, "wt/src/x.rs");
         git(&dir.join("wt"), &["init", "-q", "."]);
@@ -234,9 +280,18 @@ mod tests {
         let files = repository_files(dir).expect("lists");
         assert_eq!(
             files,
-            [".gitignore", "a/src/kept.rs", "tools/new.sh", "wt/"]
+            [
+                ".gitignore",
+                "a/src/kept.rs",
+                "tools/new.sh",
+                "tools/x/target/out.sh",
+                "wt/"
+            ]
         );
-        assert_eq!(unnamed(&files, &["a/src/kept.rs"]), ["tools/new.sh"]);
+        assert_eq!(
+            unnamed(&files, &["a/src/kept.rs"]),
+            ["tools/new.sh", "tools/x/target/out.sh"]
+        );
 
         // Not the top of a repository: refused, not an empty list.
         let error = repository_files(&dir.join("a")).expect_err("a subfolder is refused");

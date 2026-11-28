@@ -14,8 +14,13 @@ const SKILLS: &str = ".claude/skills";
 /// - it starts with a front matter of `name: <folder>` and a
 ///   `description:`, between `---` lines;
 /// - it has at least one numbered step, written `<n>. **<what>.**` at the
-///   start of a line, numbered from 1 without a gap under each heading;
-/// - every step has a line with `*Check:*` before the next step or heading;
+///   start of a line, numbered from 1 without a gap under each heading; a
+///   line that starts `<n>. ` is a step, and one not written that way is
+///   reported;
+/// - every step has a line that starts with `*Check:*`, after its
+///   indentation, before the next step or heading;
+/// - a line inside a fenced code block is none of these: a `#` there is a
+///   comment, not a heading;
 /// - it has a `## When a step fails` section that is a table headed
 ///   `| Situation | Do this |`, with at least one row of two cells.
 fn shape_problems(folder: &str, text: &str) -> Vec<String> {
@@ -41,23 +46,36 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
             problems.push(format!("step {number} has no `*Check:*` line"));
         }
     };
+    let mut in_fence = false;
     for line in &lines {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
         if line.starts_with('#') {
             close(&mut open, &mut problems);
             expected = 1;
             continue;
         }
         let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if digits > 0 && line[digits..].starts_with(". **") {
+        if digits > 0 && line[digits..].starts_with(". ") {
             close(&mut open, &mut problems);
             let number: usize = line[..digits].parse().unwrap_or(0);
+            if !line[digits..].starts_with(". **") {
+                problems.push(format!(
+                    "step {number} is not written `{number}. **<what>.**`"
+                ));
+            }
             if number != expected {
                 problems.push(format!("step {number} comes where step {expected} should"));
             }
             expected = number + 1;
             steps += 1;
             open = Some(number);
-        } else if line.contains("*Check:*") {
+        } else if line.trim_start().starts_with("*Check:*") {
             open = None;
         }
     }
@@ -136,6 +154,35 @@ fn a_skill_out_of_shape_is_reported() {
     assert_eq!(broken("| It fails | Stop |\n", ""), [table]);
     assert_eq!(broken("| It fails | Stop |", "| It fails |"), [table]);
     assert_eq!(broken("## When a step fails", "## Failures"), [table]);
+    // `*Check:*` in the middle of a line is prose, not the step's check.
+    assert_eq!(
+        broken(
+            "   *Check:* done.\n\n2.",
+            "   It has no *Check:* line.\n\n2."
+        ),
+        ["step 1 has no `*Check:*` line"]
+    );
+    // A step written without bold is still a step, and is reported.
+    assert_eq!(
+        broken("2. **Two.**", "2. Two."),
+        ["step 2 is not written `2. **<what>.**`"]
+    );
+    assert_eq!(
+        broken("2. **Two.**\n   *Check:* done.\n", "2. Two.\n"),
+        [
+            "step 2 is not written `2. **<what>.**`",
+            "step 2 has no `*Check:*` line"
+        ]
+    );
+    // A `#` comment in a fenced code block is not a heading, and nothing
+    // in the block counts as a step or a check.
+    let fenced =
+        "1. **One.** Do it.\n\n```sh\n# a comment\n2. not a step\n*Check:* not a check\n```\n";
+    assert_eq!(broken("1. **One.** Do it.\n", fenced), Vec::<String>::new());
+    assert_eq!(
+        broken("1. **One.** Do it.\n   *Check:* done.\n", fenced),
+        ["step 1 has no `*Check:*` line"]
+    );
     let none = "---\nname: x\ndescription: Do x.\n---\n\n## When a step fails\n\n\
                 | Situation | Do this |\n|---|---|\n| a | b |\n";
     assert_eq!(shape_problems("x", none), ["has no numbered steps"]);

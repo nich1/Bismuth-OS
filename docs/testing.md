@@ -107,7 +107,16 @@ The unit tests in `xtask/src/check_tests.rs` hold the list of steps to the
 workspace: each package built for the development machine has its unit
 tests and its lints with `--all-targets`, the boot stage and the kernel
 their lints for their own targets with and without `qemu-exit`, and every
-lint step ends with `-D warnings`.
+lint step ends with `-D warnings`. Each `cargo` step must have exactly one
+of those argument lists, with the targets written in the test itself, so a
+test step given `--no-run` or a lint for the wrong target fails. Each of
+the check's own steps names the rule it runs (map, footprint, kernel file,
+reproducible kernel file, boot test), and one test holds each rule to the
+code it runs.
+
+A panic in `check` or `test` stops the QEMU process that is running before
+the program ends: with `panic = "abort"` nothing is dropped on a panic, and
+QEMU would otherwise keep running with no one waiting for it.
 
 ## Rules
 
