@@ -19,11 +19,13 @@ mod acpi;
 mod cpu;
 mod deliberate;
 mod device;
+mod ecam;
 mod entry;
 mod fault;
 mod frames;
 mod handoff;
 mod load;
+mod pci;
 mod physical;
 mod port;
 mod proof;
@@ -189,6 +191,9 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // The leak test, once the tables have taken their frames, so its
     // counts include them.
     leak_test(&mut memory, &physical, &serial);
+    // The PCI buses, once the leak test has its counts: the buses walked
+    // are mapped into the device area, and their table frames counted.
+    ecam::walk_buses(&mut memory, root, &mut devices, &read, &physical, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,

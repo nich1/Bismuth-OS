@@ -24,6 +24,9 @@ bismuth-frames = { path = "../frames" }
 # The local interrupt controller's version register, read through the
 # kernel's first device mapping.
 bismuth-apic = { path = "../apic" }
+# The MCFG and the configuration header, for the kernel's walk of the PCI
+# buses.
+bismuth-pci = { path = "../pci" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only
