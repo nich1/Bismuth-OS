@@ -290,15 +290,22 @@ and reach as the only way to turn a physical address into one it can use
 tables from the root pointer's address; with none it prints `BISMUTH
 KERNEL ACPI ERROR: the hand-off gives no root pointer` and stops.
 
-The kernel may use the usable regions at once, keeps its own, and must
-still not reuse boot-services memory: the lower levels of the tables it
-runs on are the firmware's, in boot-services data, and so are the
-firmware's interrupt table and, in boot-services code, the handlers it
-points to. That memory is free only once the kernel runs on address
-tables and descriptor tables of its own. The reader borrows the window's
-bytes, which are loader memory, so the kernel must copy the regions out
-before it reuses loader memory. The kernel does not reclaim or allocate
-anything yet.
+The kernel may use the usable regions at once and keeps its own. Until it
+runs on tables of its own it must not reuse boot-services memory: the
+lower-half tables of the address tables it starts on are the firmware's,
+in boot-services data, and so are the firmware's interrupt table and, in
+boot-services code, the handlers it points to. The kernel loads descriptor
+tables of its own first thing (`docs/kernel.md`, "How the tables are
+loaded"), and once its frame tracker is set up it switches to a top-level
+address table of its own, which keeps only the boot stage's entries 256
+and 511 (`docs/kernel.md`, "The kernel's own address tables"). From then
+on nothing references the firmware's lower-half tables or its interrupt
+table any more, but that memory is not reclaimed yet. The reader borrows the window's bytes, which are loader
+memory, so the kernel copies the regions out (into its frame tracker's
+block) before it could reuse loader memory. The kernel does allocate,
+from usable memory only: the tracker's block, the frames of its own
+tables (its top-level table and those of the device area), and the
+frames its leak test takes and frees.
 
 ## How it is tested
 

@@ -325,7 +325,8 @@ impl Line {
     /// The most bytes a line holds, more than the longest the kernel makes.
     pub const CAPACITY: usize = 160;
 
-    fn new(start: &str) -> Line {
+    /// A line that starts with `start`.
+    pub fn new(start: &str) -> Line {
         let mut line = Line {
             bytes: [0; Line::CAPACITY],
             length: 0,
@@ -334,7 +335,8 @@ impl Line {
         line
     }
 
-    fn push(&mut self, text: &str) -> &mut Line {
+    /// Adds `text`, as much of it as fits.
+    pub fn push(&mut self, text: &str) -> &mut Line {
         for &byte in text.as_bytes() {
             if let Some(slot) = self.bytes.get_mut(self.length) {
                 *slot = byte;
@@ -344,7 +346,8 @@ impl Line {
         self
     }
 
-    fn push_decimal(&mut self, value: u64) -> &mut Line {
+    /// Adds `value` in decimal.
+    pub fn push_decimal(&mut self, value: u64) -> &mut Line {
         let mut digits = [0u8; 20];
         let mut at = digits.len();
         let mut rest = value;
@@ -361,7 +364,7 @@ impl Line {
 
     /// `0x` and the hexadecimal digits of `value`, lowercase, without
     /// leading zeros.
-    fn push_hex(&mut self, value: u64) -> &mut Line {
+    pub fn push_hex(&mut self, value: u64) -> &mut Line {
         self.push("0x");
         let digits = (64 - value.leading_zeros()).div_ceil(4).max(1);
         for shift in (0..digits).rev() {

@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-two scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-five scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -36,7 +36,7 @@ QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
 interrupt hardware its ACPI tables describe.
 
-There are thirty-two scenarios: a good boot, kernel files that are
+There are thirty-five scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
@@ -45,20 +45,28 @@ faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
 processors and room for four, five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
-a MADT with one bit flipped), and nine deliberate faults, two of them
-through the map of physical memory. Three run with 5 GiB,
+a MADT with one bit flipped), a kernel that finds no usable range
+large enough for its frame tracker's bitmap, and eleven deliberate
+faults, all made on the kernel's own address table, two of them through
+the map of physical memory, one at a lower-half address the firmware had
+mapped and one into the kernel's first device mapping. Three run with 5 GiB,
 `large-memory`, `acpi-root-in-hole` and the fault `fault-read-hole`; the
 rest, among them `fault-run-map`, run with 256 MiB. Every scenario whose
-kernel ends normally expects its ACPI line. `docs/boot.md`, "How it is
+kernel ends normally, and every fault scenario, expects its ACPI line, its
+frame tracker's line, the line for its switch to its own address table,
+the line for its first device mapping and its leak test's line, with the
+frames the tables took held to the tracker's counts. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
-fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot takes about 1.5 s
-on the development machine and a 5 GiB one about 2 s; the code host's
+fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
+on the development machine and a 5 GiB one about 4 s; the code host's
 machines have not been timed.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
-map of physical memory wrong, could not read the ACPI tables, or reported
-a fault; 35 means the boot stage reported a failure. All come from the
+map of physical memory wrong, could not read the ACPI tables, could not
+track its free memory, could not switch to its own address table or map
+the local interrupt controller, failed its leak test, or reported a
+fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
@@ -410,7 +418,7 @@ Limits to know about:
 | Snapshot | What it shows |
 |---|---|
 | Kernel memory | Pages in use per component, and a count of every live kernel object by type |
-| Exact leak test | An operation repeated a thousand times must return every counter to where it started |
+| Exact leak test | An operation repeated a thousand times must return every counter to where it started. The first is in place: the kernel's frame tracker, on every boot (`docs/kernel.md`, "Free memory") |
 | Crossing counts | Messages and process switches each operation takes, such as opening a file |
 | Instruction counts | Processor instructions an operation executes, which is repeatable where timing is not |
 

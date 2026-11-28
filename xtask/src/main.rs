@@ -64,6 +64,18 @@ mod kernel_proof;
 #[cfg(test)]
 #[path = "../../kernel/src/acpi.rs"]
 mod kernel_acpi;
+// And for what it gives the frame tracker, and its leak test.
+#[cfg(test)]
+#[path = "../../kernel/src/frames.rs"]
+mod kernel_frames;
+// And for the layout of its half of the address range, the switch to its
+// own table and the device area. Its lines are built with the ACPI
+// reading's line type, which it finds as `crate::acpi`, as in the kernel.
+#[cfg(test)]
+#[path = "../../kernel/src/space.rs"]
+mod kernel_space;
+#[cfg(test)]
+use kernel_acpi as acpi;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -655,6 +667,11 @@ struct Machine {
     tables: u64,
     /// The range the page the kernel writes to must fall in.
     frame: (u64, u64),
+    /// The range the pages of the kernel's block (its copy of the regions
+    /// and the frame tracker's bitmap) must fall in: from what the fewest
+    /// usable pages and 16 regions need to what every frame below the reach
+    /// and 256 regions need, 16 bytes per 64 frames and 24 per region.
+    block: (u64, u64),
 }
 
 /// The machine most scenarios boot: 256 MiB, all of it below 4 GiB, which
@@ -670,6 +687,7 @@ const SMALL: Machine = Machine {
     blocks: 128,
     tables: 2,
     frame: (1, 65535),
+    block: (3, 6),
 };
 
 /// A machine with memory above 4 GiB: 5 GiB, which QEMU's q35 machine
@@ -685,6 +703,7 @@ const LARGE: Machine = Machine {
     blocks: 2560,
     tables: 6,
     frame: (1 << 20, (7 << 18) - 1),
+    block: (74, 114),
 };
 
 /// The line the boot stage prints once it has checked the map of physical
@@ -726,6 +745,107 @@ fn kernel_physical_line(machine: &Machine) -> String {
     )
 }
 
+/// The most usable pages the kernel can hold back below 1 MiB: all of it.
+/// QEMU's firmware lists 160 (0 to 0xA0000) with one processor and 159
+/// with two, keeping a page for starting the second.
+const HELD_PAGES: u64 = 256;
+
+/// The frames the kernel's leak test allocates and frees
+/// (`kernel/src/frames.rs`).
+const LEAK_FRAMES: u64 = 2048;
+
+/// The kernel's line once it has set up the frame tracker on `machine`: it
+/// covers from the first usable frame above 1 MiB to the end of the last,
+/// between the fewest usable pages and every page below the reach; it is
+/// given exactly the boot stage's usable pages less the ones it held back
+/// below 1 MiB, named on the same line; the block it put in usable memory
+/// is in use, and the rest free. The free and in-use pages are named for
+/// the leak test's line.
+fn frames_line(machine: &Machine) -> String {
+    let (least, _) = machine.usable;
+    let most = machine.reach * 256;
+    let (fewest, block) = machine.block;
+    format!(
+        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held=[held:0..={HELD_PAGES}] \
+         usable=[=usable-held] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
+         bitmap=[hex]",
+        least - HELD_PAGES - block
+    )
+}
+
+/// The frames the kernel takes from its tracker for its own top-level
+/// table: one, since it reuses the boot stage's lower tables for the map
+/// and its own image (`kernel/src/space.rs`).
+const ROOT_FRAMES: u64 = 1;
+/// The frames its first device mapping takes: a directory-pointer table, a
+/// directory and a last-level table under the empty top-level entry 257,
+/// for the one page of the local interrupt controller.
+const DEVICE_FRAMES: u64 = 3;
+/// The frames the tracker has in use after both, beyond its block.
+const TABLE_FRAMES_TAKEN: u64 = ROOT_FRAMES + DEVICE_FRAMES;
+/// How many addresses the kernel looks up on both sides of the switch
+/// (`space::POINTS`).
+const SWITCH_POINTS: u64 = 35;
+
+/// The kernel's line once it runs on its own top-level table: the table
+/// anywhere, from one to all 256 of the lower half's entries dropped
+/// (QEMU's firmware maps the lower half; how many entries depends on its
+/// build), every point looked up, and one frame taken. No entry of the
+/// kernel's half is dropped: one besides 256 and 511 is refused with an
+/// error line instead, so this line holds that figure to zero.
+fn space_line() -> String {
+    format!(
+        "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=256] checked={SWITCH_POINTS} \
+         frames={ROOT_FRAMES}"
+    )
+}
+
+/// The kernel's line once it has mapped the local interrupt controller at
+/// the address the ACPI line gives, at the start of the device area, and
+/// read its version register: what QEMU's controller holds, version 0x14
+/// with six local vector table entries, as a read of it showed; the page
+/// attribute table as the processor starts with it; three table frames;
+/// and the frames in use: the block of the frames line and every table
+/// frame taken.
+fn device_line() -> String {
+    format!(
+        "BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 register=0x50014 \
+         version=0x14 entries=6 pat=0x7040600070406 frames={DEVICE_FRAMES} \
+         in-use=[=inuse+{TABLE_FRAMES_TAKEN}]"
+    )
+}
+
+/// The leak test's line, run once the tables have taken their frames: the
+/// free pages before and after are the ones the frames line reported less
+/// those frames, less the test's frames while they are allocated, a
+/// recount of the bitmap afterwards agrees, and the pages in use are the
+/// block and the table frames.
+fn leak_line() -> String {
+    let taken = TABLE_FRAMES_TAKEN;
+    format!(
+        "BISMUTH KERNEL LEAK TEST frames={LEAK_FRAMES} before=[=free-{taken}] \
+         during=[=free-{}] after=[=free-{taken}] in-use=[=inuse+{taken}] \
+         recount=[=free-{taken}]",
+        LEAK_FRAMES + taken
+    )
+}
+
+/// `scenario` with the kernel's frames, address space, device and leak
+/// test lines on `machine` just before its last line.
+fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
+    let last = scenario.lines.len().saturating_sub(1);
+    scenario.lines.splice(
+        last..last,
+        [
+            frames_line(machine),
+            space_line(),
+            device_line(),
+            leak_line(),
+        ],
+    );
+    scenario
+}
+
 /// Numbers an expected line has named, for later lines of the same boot.
 type Named = Vec<(String, u64)>;
 
@@ -740,8 +860,10 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// ending in [`BIT`] matches only `0` or `1` there; a `[<min>..=<max>]` in
 /// one matches a decimal number in that range, and `[<name>:<min>..=<max>]`
 /// also records the number in `named` under `name` if the whole line
-/// matches; `[=<name>]` matches only the number recorded under `name`, and
-/// `[=<name>+<n>]` only that number plus `n`; `[hex]` matches `0x` and
+/// matches; `[=<name>]` matches only the number recorded under `name`,
+/// `[=<name>+<n>]` only that number plus `n` and `[=<name>-<n>]` only that
+/// number less `n`, where `n` is a decimal number or the name of a number
+/// recorded on an earlier line or earlier on this one; `[hex]` matches `0x` and
 /// every lowercase hexadecimal digit that follows, so it cannot be
 /// followed directly by text that starts with such a digit.
 /// Everything else must be the same.
@@ -782,17 +904,28 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
             return false;
         };
         let good = if let Some(name) = bounds.strip_prefix('=') {
-            // `[=<name>+<n>]`: the recorded number plus `n`.
-            let (name, plus) = match name.split_once('+') {
-                Some((name, plus)) => match plus.parse::<u64>() {
-                    Ok(plus) => (name, plus),
-                    Err(_) => return false,
-                },
-                None => (name, 0),
+            // `[=<name>+<n>]`: the recorded number plus `n`; `[=<name>-<n>]`
+            // less `n`. `n` may also be a name recorded before, on an
+            // earlier line or earlier on this one.
+            let (name, plus, minus) = match name.split_once(['+', '-']) {
+                Some((short, n)) => {
+                    // This line's first, then the latest of earlier lines'.
+                    let known = found
+                        .iter()
+                        .chain(named.iter().rev())
+                        .find(|(known, _)| known == n);
+                    match (n.parse::<u64>().ok(), known) {
+                        (Some(n), _) | (None, Some(&(_, n))) if name.contains('+') => (short, n, 0),
+                        (Some(n), _) | (None, Some(&(_, n))) => (short, 0, n),
+                        (None, None) => return false,
+                    }
+                }
+                None => (name, 0, 0),
             };
-            named
-                .iter()
-                .any(|(known, number)| known == name && number.checked_add(plus) == Some(value))
+            named.iter().any(|(known, number)| {
+                known == name
+                    && number.checked_add(plus).and_then(|n| n.checked_sub(minus)) == Some(value)
+            })
         } else {
             let (name, bounds) = bounds.split_once(':').unwrap_or(("", bounds));
             let Some((Ok(min), Ok(max))) = bounds
@@ -1181,9 +1314,12 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     let truncated = kernel
         .get(..cut)
         .ok_or("the kernel is too short to truncate")?;
-    let normal = with_acpi(
-        started("normal", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
-        1,
+    let normal = with_frames(
+        with_acpi(
+            started("normal", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
     );
 
     // gABI ch. 4, "ELF Header": `e_entry` is the eight bytes at 24; ch. 5,
@@ -1228,9 +1364,12 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         last + 40,
         get_u64(kernel, last + 40) + 2 * place::PAGE_SIZE,
     );
-    let long_segment = with_acpi(
-        started("long-segment", &long, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
-        1,
+    let long_segment = with_frames(
+        with_acpi(
+            started("long-segment", &long, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
     );
     // The last segment moved onto the last page of the address range, at
     // the same place in the page.
@@ -1401,6 +1540,12 @@ enum Place {
     Guard,
     /// The map of physical memory: its top-level entry's 512 GiB.
     Map,
+    /// The pages the page the kernel's proof writes to may be on the
+    /// fault's machine, read as lower-half addresses.
+    Lower,
+    /// The first page of the device area, where the kernel maps the local
+    /// interrupt controller.
+    Device,
     /// Anywhere: the manual leaves it undefined.
     Undefined,
 }
@@ -1415,7 +1560,7 @@ const OVERFLOWED_STACK: Range<u64> = place::STACK_GUARD..place::STACK_BOTTOM + p
 /// scenarios run. Page-fault error codes are SDM vol. 3A, "Interrupt
 /// 14—Page-Fault Exception (#PF)": bit 0 the page was present, bit 1 a
 /// write, bit 4 an instruction fetch.
-const DELIBERATE_FAULTS: [DeliberateFault; 9] = [
+const DELIBERATE_FAULTS: [DeliberateFault; 11] = [
     DeliberateFault {
         feature: "fault-divide",
         vector: 0,
@@ -1518,16 +1663,44 @@ const DELIBERATE_FAULTS: [DeliberateFault; 9] = [
         cr2: Some(Place::Map),
         machine: &LARGE,
     },
+    // A read of the free page's physical address as a lower-half address,
+    // which the firmware mapped to itself: after the switch the kernel's
+    // table maps nothing there, so a missing page, read.
+    DeliberateFault {
+        feature: "fault-read-lower",
+        vector: 14,
+        name: "#PF",
+        error: 0,
+        rip: Place::Code,
+        rsp: KERNEL_STACK,
+        cr2: Some(Place::Lower),
+        machine: &SMALL,
+    },
+    // A call into the local interrupt controller's mapping: a present page,
+    // fetched from, so device mappings are not executable.
+    DeliberateFault {
+        feature: "fault-run-device",
+        vector: 14,
+        name: "#PF",
+        error: 0x11,
+        rip: Place::Device,
+        rsp: KERNEL_STACK,
+        cr2: Some(Place::Device),
+        machine: &SMALL,
+    },
 ];
+
+/// The first page of the device area (`kernel/src/space.rs`).
+const DEVICE_PAGE: Range<u64> = 0xFFFF_8080_0000_0000..0xFFFF_8080_0000_1000;
 
 /// The map of physical memory's addresses: top-level entry 256's 512 GiB
 /// from the start of the kernel's half (`boot/src/physical.rs`).
 const PHYSICAL_MAP: Range<u64> = 0xFFFF_8000_0000_0000..0xFFFF_8080_0000_0000;
 
 /// The scenario for the kernel file `kernel`, built with `fault`'s feature:
-/// started like the normal kernel, it loads its tables and reads the
-/// hand-off, then makes the fault and reports it with its own line, and QEMU exits with the kernel's
-/// failure code. The firmware's handler must not run, nor the kernel's
+/// started like the normal kernel, it goes as far as its leak test, on its
+/// own address table, then makes the fault and reports it with its own
+/// line, and QEMU exits with the kernel's failure code. The firmware's handler must not run, nor the kernel's
 /// normal end.
 fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
     let elf = bismuth_elf::Elf::parse(kernel).map_err(|error| {
@@ -1541,11 +1714,16 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             Place::Code => flags.execute,
             Place::ReadOnly => !flags.write && !flags.execute,
             Place::Writable => flags.write,
-            Place::Guard | Place::Map | Place::Undefined => false,
+            Place::Guard | Place::Map | Place::Lower | Place::Device | Place::Undefined => false,
         };
         match place {
             Place::Guard => return Ok(place::STACK_GUARD..place::STACK_BOTTOM),
             Place::Map => return Ok(PHYSICAL_MAP),
+            Place::Lower => {
+                let (least, most) = fault.machine.frame;
+                return Ok(least * place::PAGE_SIZE..(most + 1) * place::PAGE_SIZE);
+            }
+            Place::Device => return Ok(DEVICE_PAGE),
             Place::Undefined => return Ok(0..u64::MAX),
             _ => {}
         }
@@ -1560,15 +1738,21 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             )),
         }
     };
-    // The lines up to the kernel's physical map line; `started` adds one
-    // more.
-    let mut scenario = started_on(
-        fault.feature,
-        kernel,
-        "",
-        KERNEL_FAILURE_EXIT,
+    // The lines of a normal boot up to the leak test's, on the kernel's own
+    // table; `started` adds one more.
+    let mut scenario = with_frames(
+        with_acpi(
+            started_on(
+                fault.feature,
+                kernel,
+                "",
+                KERNEL_FAILURE_EXIT,
+                fault.machine,
+            )?,
+            1,
+        ),
         fault.machine,
-    )?;
+    );
     scenario.lines.pop();
     scenario.fault = Some(FaultLine {
         start: format!(
@@ -1723,11 +1907,33 @@ fn acpi_error_scenarios(
 /// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
 /// too, not enabled, so the kernel must count two.
 fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
-    let mut scenario = with_acpi(
-        started("processors", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
-        2,
+    let mut scenario = with_frames(
+        with_acpi(
+            started("processors", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            2,
+        ),
+        &SMALL,
     );
     scenario.processors = Some("2,maxcpus=4");
+    Ok(scenario)
+}
+
+/// The kernel file built with its `frames-no-room` feature, `cut`, which
+/// cuts every usable region to 4 pages before planning the frame tracker:
+/// started like the normal kernel up to its ACPI line, then the error line
+/// saying no range holds the block, whose pages fall in the machine's
+/// range, and QEMU exits with the kernel's failure code.
+fn no_room_scenario(cut: &[u8]) -> Result<Scenario> {
+    let (fewest, most) = SMALL.block;
+    let last = format!(
+        "BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the \
+         bitmap, pages: [{fewest}..={most}]"
+    );
+    let mut scenario = with_acpi(
+        started("frames-no-room", cut, &last, KERNEL_FAILURE_EXIT)?,
+        1,
+    );
+    scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
 }
 
@@ -1806,17 +2012,24 @@ fn test() -> Result<()> {
     all.push(damaged_handoff_scenario(&kernel, damaged)?);
     all.push(damaged_map_scenario(&kernel, damaged_map)?);
     all.push(moved_map_scenario(&kernel, moved_map)?);
-    all.push(with_acpi(
-        started_on(
-            "large-memory",
-            &kernel,
-            KERNEL_MARKER,
-            KERNEL_SUCCESS_EXIT,
-            &LARGE,
-        )?,
-        1,
+    all.push(with_frames(
+        with_acpi(
+            started_on(
+                "large-memory",
+                &kernel,
+                KERNEL_MARKER,
+                KERNEL_SUCCESS_EXIT,
+                &LARGE,
+            )?,
+            1,
+        ),
+        &LARGE,
     ));
     all.push(processors_scenario(&kernel)?);
+    let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
+    let cut = fs::read(&cut)
+        .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
+    all.push(no_room_scenario(&cut)?);
     let [none, moved, unlisted, damaged] = <[PathBuf; 4]>::try_from(acpi_boots)
         .map_err(|_| "four ACPI boot images were built".to_string())?;
     all.extend(acpi_error_scenarios(
@@ -2546,9 +2759,9 @@ mod tests {
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
         Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
         damaged_handoff_scenario, damaged_map_scenario, describe_kernel, fault_scenario, get_u64,
-        locate_qemu, moved_map_scenario, page_images, panic_scenario, paths_in_markdown,
-        placed_line, processors_scenario, remap_config, run_steps, scenarios, set_u64,
-        split_kernel, started_on, with_acpi,
+        locate_qemu, moved_map_scenario, no_room_scenario, page_images, panic_scenario,
+        paths_in_markdown, placed_line, processors_scenario, remap_config, run_steps, scenarios,
+        set_u64, split_kernel, started_on, with_acpi, with_frames,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -3096,7 +3309,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 14, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 18, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -3127,16 +3340,43 @@ mod tests {
                 "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
                  ioapic=0xfec00000 overrides=5 pic=1"
             );
-            assert_eq!(scenario.lines[13], "BISMUTH KERNEL OK");
+            // The boot stage's usable pages less the 160 held back below
+            // 1 MiB, and the free and in-use pages held to the leak test's.
+            assert_eq!(
+                scenario.lines[13],
+                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:0..=256] \
+                 usable=[=usable-held] free=[free:39738..=65536] in-use=[inuse:3..=6] \
+                 bitmap=[hex]"
+            );
+            // Then the switch, one frame, and the device mapping, three,
+            // which the leak test, run after them, counts in use.
+            assert_eq!(
+                scenario.lines[14],
+                "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=256] checked=35 frames=1"
+            );
+            assert_eq!(
+                scenario.lines[15],
+                "BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 register=0x50014 \
+                 version=0x14 entries=6 pat=0x7040600070406 frames=3 in-use=[=inuse+4]"
+            );
+            assert_eq!(
+                scenario.lines[16],
+                "BISMUTH KERNEL LEAK TEST frames=2048 before=[=free-4] during=[=free-2052] \
+                 after=[=free-4] in-use=[=inuse+4] recount=[=free-4]"
+            );
+            assert_eq!(scenario.lines[17], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
-        let large = with_acpi(
-            started_on("large-memory", &kernel, KERNEL_MARKER, 65, &LARGE).expect("scenario"),
-            1,
+        let large = with_frames(
+            with_acpi(
+                started_on("large-memory", &kernel, KERNEL_MARKER, 65, &LARGE).expect("scenario"),
+                1,
+            ),
+            &LARGE,
         );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 14);
+        assert_eq!(large.lines.len(), 18);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
@@ -3146,18 +3386,25 @@ mod tests {
             "{}",
             large.lines[11]
         );
-        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12, 13] {
+        assert_eq!(
+            large.lines[13],
+            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:0..=256] \
+             usable=[=usable-held] free=[free:1199630..=1835008] in-use=[inuse:74..=114] \
+             bitmap=[hex]"
+        );
+        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // Two processors: the same lines but the count, and QEMU told so.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
-        assert_eq!(processors.lines.len(), 14);
+        assert_eq!(processors.lines.len(), 18);
         assert_eq!(
             processors.lines[12],
             all[0].lines[12].replacen("processors=1", "processors=2", 1)
         );
         assert_eq!(processors.lines[..12], all[0].lines[..12]);
+        assert_eq!(processors.lines[13..], all[0].lines[13..]);
         assert!(all.iter().all(|s| s.processors.is_none()));
         // The kernel exits now, so nothing expects the boot stage's success.
         assert!(all.iter().all(|s| s.exit_code != QEMU_SUCCESS_EXIT));
@@ -3290,6 +3537,119 @@ mod tests {
     }
 
     #[test]
+    fn the_frames_lines_hold_the_kernels_counts_to_the_boot_stages() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let expected = [6, 13, 14, 15, 16].map(|at| normal.lines[at].clone());
+        // What a 256 MiB boot printed.
+        let left = "BISMUTH FIRMWARE LEFT descriptors=103 usable=52607 bs=0";
+        let frames = "BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 \
+                      in-use=5 bitmap=0x0000000000100000";
+        let space = "BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=2 checked=35 frames=1";
+        let device = "BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 \
+                      register=0x50014 version=0x14 entries=6 pat=0x7040600070406 frames=3 \
+                      in-use=9";
+        let leak = "BISMUTH KERNEL LEAK TEST frames=2048 before=52438 during=50390 after=52438 \
+                    in-use=9 recount=52438";
+        let seen = |frames: &str, space: &str, device: &str, leak: &str| {
+            let printed = format!("{left}\n{frames}\n{space}\n{device}\n{leak}\n");
+            super::seen_lines(&expected, &printed).is_ok()
+        };
+        let passes = |frames: &str, leak: &str| seen(frames, space, device, leak);
+        assert!(passes(frames, leak));
+        // The switch's and the device mapping's frames not counted, or one
+        // too many, and the lines in the wrong order.
+        for (space, device) in [
+            (space.replace("frames=1", "frames=2"), device.to_string()),
+            (
+                space.replace("checked=35", "checked=34"),
+                device.to_string(),
+            ),
+            (space.replace("dropped=2", "dropped=0"), device.to_string()),
+            (
+                space.replace("dropped=2", "dropped=257"),
+                device.to_string(),
+            ),
+            (space.to_string(), device.replace("frames=3", "frames=4")),
+            (space.to_string(), device.replace("in-use=9", "in-use=5")),
+            (space.to_string(), device.replace("in-use=9", "in-use=10")),
+            (
+                space.to_string(),
+                device.replace("lapic=0xfee00000", "lapic=0xfec00000"),
+            ),
+            (
+                space.to_string(),
+                device.replace("at=0xffff808000000000", "at=0xffff808000001000"),
+            ),
+            (
+                space.to_string(),
+                device.replace("pat=0x7040600070406", "pat=0x7040601070406"),
+            ),
+            (
+                space.to_string(),
+                device.replace("register=0x50014", "register=0x50015"),
+            ),
+        ] {
+            assert!(!seen(frames, &space, &device, leak), "{space} {device}");
+        }
+        assert!(!seen(frames, device, space, leak));
+        // The leak test's counts without the table frames.
+        let untied = "BISMUTH KERNEL LEAK TEST frames=2048 before=52442 during=50394 after=52442 \
+                      in-use=5 recount=52442";
+        assert!(!passes(frames, untied));
+        let wrong_frames = [
+            // The held-back pages not taken off, or taken off twice.
+            frames.replace("usable=52447", "usable=52607"),
+            frames.replace("usable=52447", "usable=52287"),
+            frames.replace("held=160", "held=0"),
+            frames.replace("held=160", "held=159"),
+            frames.replace("held=160", "held=257"),
+            frames.replace("in-use=5", "in-use=0"),
+            frames.replace("in-use=5", "in-use=7"),
+            frames.replace("covered=64838", "covered=65537"),
+            frames.replace(" bitmap=0x0000000000100000", ""),
+        ];
+        for frames in &wrong_frames {
+            assert!(!passes(frames, leak), "{frames}");
+        }
+        let wrong_leak = [
+            leak.replace("after=52438", "after=52437"),
+            leak.replace("during=50390", "during=50391"),
+            leak.replace("before=52438", "before=52439"),
+            leak.replace("recount=52438", "recount=52437"),
+            leak.replace("in-use=9", "in-use=10"),
+            leak.replace("frames=2048", "frames=1"),
+        ];
+        for leak in &wrong_leak {
+            assert!(!passes(frames, leak), "{leak}");
+        }
+    }
+
+    #[test]
+    fn the_no_room_scenario_expects_the_frames_error_after_the_acpi_line() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let scenario = no_room_scenario(&kernel).expect("scenario");
+        assert_eq!(scenario.name, "frames-no-room");
+        assert_eq!(scenario.memory, "256M");
+        assert_eq!(scenario.exit_code, 67);
+        assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"]);
+        assert_eq!(scenario.lines.len(), 14);
+        assert_eq!(scenario.lines[..13], normal.lines[..13]);
+        let line = &scenario.lines[13];
+        assert!(super::line_matches(
+            line,
+            "BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and \
+             the bitmap, pages: 5"
+        ));
+        assert!(!super::line_matches(
+            line,
+            "BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and \
+             the bitmap, pages: 7"
+        ));
+    }
+
+    #[test]
     fn hex_in_an_expected_line_matches_only_a_hexadecimal_number() {
         let expected = "AT [hex] END";
         for (printed, passes) in [
@@ -3409,6 +3769,82 @@ LEFT u=42
         ));
     }
 
+    #[test]
+    fn a_named_number_less_a_constant_must_be_exactly_that() {
+        let mut named = vec![("u".to_string(), 52629)];
+        for (printed, passes) in [
+            ("F u=52469", true),
+            ("F u=52470", false),
+            ("F u=52468", false),
+            ("F u=52629", false),
+            ("F u=52789", false),
+        ] {
+            assert_eq!(
+                super::line_matches_named("F u=[=u-160]", printed, &mut named),
+                passes,
+                "{printed}"
+            );
+        }
+        // `-0` is the number itself; a constant that is not a number, or a
+        // difference below zero, matches nothing.
+        assert!(super::line_matches_named(
+            "F u=[=u-0]",
+            "F u=52629",
+            &mut named
+        ));
+        assert!(!super::line_matches_named(
+            "F u=[=u-x]",
+            "F u=52629",
+            &mut named
+        ));
+        named.push(("small".to_string(), 3));
+        assert!(!super::line_matches_named(
+            "F u=[=small-4]",
+            "F u=0",
+            &mut named
+        ));
+        // `+` still adds.
+        assert!(super::line_matches_named(
+            "F u=[=small+4]",
+            "F u=7",
+            &mut named
+        ));
+        // The constant may be a name, recorded earlier on the same line,
+        // which goes before one of an earlier line.
+        let expected = "F h=[h:0..=256] u=[=u-h]";
+        assert!(super::line_matches_named(
+            expected,
+            "F h=160 u=52469",
+            &mut named
+        ));
+        assert!(super::line_matches_named(
+            expected,
+            "F h=159 u=52470",
+            &mut named
+        ));
+        assert!(!super::line_matches_named(
+            expected,
+            "F h=159 u=52469",
+            &mut named
+        ));
+        assert!(!super::line_matches_named(
+            expected,
+            "F h=300 u=52329",
+            &mut named
+        ));
+        // Or of an earlier line; an unknown name matches nothing.
+        assert!(super::line_matches_named(
+            "G u=[=u+h]",
+            "G u=52788",
+            &mut named
+        ));
+        assert!(!super::line_matches_named(
+            "G u=[=u-x1]",
+            "G u=52629",
+            &mut named
+        ));
+    }
+
     /// [`two_segment_kernel`] with a third, writable segment of three
     /// pages at `KERNEL_BASE + 0x2000`, 16 bytes of them from the file.
     fn three_segment_kernel() -> Vec<u8> {
@@ -3438,6 +3874,10 @@ LEFT u=42
         let writable = KERNEL_BASE + 0x2000..KERNEL_BASE + 0x5000;
         let guard = STACK_GUARD..STACK_BOTTOM;
         let map = 0xFFFF_8000_0000_0000..0xFFFF_8080_0000_0000;
+        // The pages the proof's free page may be on with 256 MiB, as
+        // lower-half addresses, and the device area's first page.
+        let lower = 0x1000..0x1000_0000;
+        let device = 0xFFFF_8080_0000_0000..0xFFFF_8080_0000_1000;
         let expected = [
             ("fault-divide", "vector=0 #DE error=0x0", Some(&code), None),
             (
@@ -3483,20 +3923,40 @@ LEFT u=42
                 Some(&code),
                 Some(&map),
             ),
+            (
+                "fault-read-lower",
+                "vector=14 #PF error=0x0",
+                Some(&code),
+                Some(&lower),
+            ),
+            (
+                "fault-run-device",
+                "vector=14 #PF error=0x11",
+                Some(&device),
+                Some(&device),
+            ),
         ];
         assert_eq!(all.len(), expected.len());
-        let large = started_on("large", &kernel, "", 67, &LARGE).expect("scenario");
+        let large = with_frames(
+            with_acpi(
+                started_on("large", &kernel, "", 67, &LARGE).expect("scenario"),
+                1,
+            ),
+            &LARGE,
+        );
         for (scenario, (name, start, rip, cr2)) in all.iter().zip(expected) {
             assert_eq!(scenario.name, name);
             assert_eq!(scenario.exit_code, 67, "{name}");
-            // The lines of a normal boot up to the kernel's physical map
-            // line, on the fault's machine.
+            // The lines of a normal boot up to the leak test's line, after
+            // the switch to the kernel's own table and the device mapping,
+            // on the fault's machine.
             let (boot, memory) = if name == "fault-read-hole" {
                 (&large, "5G")
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..12], "{name}");
+            assert_eq!(scenario.lines[..], boot.lines[..17], "{name}");
+            assert!(scenario.lines[16].starts_with("BISMUTH KERNEL LEAK TEST "));
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
             let fault = scenario.fault.as_ref().expect("a fault");
