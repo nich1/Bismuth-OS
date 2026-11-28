@@ -1690,6 +1690,14 @@ fn check() -> Result<()> {
         cargo_step("unit tests (pci)", vec!["test", "--package", "bismuth-pci"]),
         cargo_step("lints (pci)", lints("bismuth-pci", &["--all-targets"])),
         cargo_step(
+            "unit tests (timers)",
+            vec!["test", "--package", "bismuth-timers"],
+        ),
+        cargo_step(
+            "lints (timers)",
+            lints("bismuth-timers", &["--all-targets"]),
+        ),
+        cargo_step(
             "lints (kernel)",
             lints(KERNEL_PACKAGE, &["--target", KERNEL_TARGET]),
         ),
