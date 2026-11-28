@@ -319,6 +319,74 @@ fn rejects_a_revision_2_root_pointer_with_a_bad_length() {
 }
 
 #[test]
+fn a_revision_1_root_pointer_is_read_as_the_acpi_1_0_form() {
+    // Revision 1 is not defined; the reader takes any revision below 2 as
+    // the 20-byte form, so the bytes after it are neither its length nor
+    // summed, and the RSDT is the table of tables.
+    let mut bytes = rsdp_v0(RSDT_AT);
+    bytes[15] = 1;
+    fix_rsdp(&mut bytes);
+    bytes.extend_from_slice(&[0xFF; 16]);
+    let rsdp = Rsdp::read(&bytes).expect("accepted");
+    assert_eq!(rsdp.revision, 1);
+    assert_eq!(rsdp.xsdt_address, 0);
+    assert_eq!(rsdp.root(), Root::Rsdt(RSDT_AT));
+    assert_eq!(Rsdp::length(&bytes), Ok(20));
+}
+
+#[test]
+fn the_root_pointers_length_comes_from_as_few_bytes_as_tell_it() {
+    // Fewer than 20 bytes: 20 are needed to tell.
+    assert_eq!(Rsdp::length(&[]), Ok(20));
+    assert_eq!(Rsdp::length(&rsdp_v0(RSDT_AT)[..19]), Ok(20));
+    // Revision 0 is 20 bytes.
+    assert_eq!(Rsdp::length(&rsdp_v0(RSDT_AT)), Ok(20));
+    // Revision 2: its first 20 bytes say 36 are needed to tell, and 36
+    // give its stated length.
+    let v2 = rsdp_v2(RSDT_AT, XSDT_AT);
+    assert_eq!(Rsdp::length(&v2[..20]), Ok(36));
+    assert_eq!(Rsdp::length(&v2[..35]), Ok(36));
+    assert_eq!(Rsdp::length(&v2), Ok(36));
+    let mut long = v2.clone();
+    put32(&mut long, 20, 40);
+    assert_eq!(Rsdp::length(&long), Ok(40));
+    // A stated length below 36 is refused.
+    let mut short = v2.clone();
+    put32(&mut short, 20, 35);
+    assert_eq!(Rsdp::length(&short), Err(Error::LengthTooShort));
+    // Not a root pointer at all: stop reading before more bytes are asked
+    // for. Neither checksum is looked at here; `Rsdp::read` checks them.
+    let mut other = v2.clone();
+    other[0] = b'X';
+    assert_eq!(Rsdp::length(&other[..20]), Err(Error::BadSignature));
+    let mut unsummed = v2;
+    unsummed[8] ^= 1;
+    assert_eq!(Rsdp::length(&unsummed), Ok(36));
+}
+
+#[test]
+fn a_tables_header_gives_its_signature_and_length_unchecked() {
+    let mut bytes = table(b"APIC", &[0; 84]);
+    // Only the header is given, as a caller does before reading the rest.
+    let header = Header::read(&bytes[..36]).expect("a header");
+    assert_eq!(header.signature, *b"APIC");
+    assert_eq!(header.length, 120);
+    // The checksum covers the whole table, so it is not looked at.
+    bytes[9] ^= 1;
+    assert_eq!(Header::read(&bytes[..36]).map(|h| h.length), Ok(120));
+    assert_eq!(Header::read(&bytes[..35]), Err(Error::Truncated));
+    for length in [0, 35] {
+        put32(&mut bytes, 4, length);
+        assert_eq!(Header::read(&bytes), Err(Error::LengthTooShort));
+    }
+    put32(&mut bytes, 4, u32::MAX);
+    assert_eq!(
+        Header::read(&bytes).map(|h| h.length),
+        Ok(u32::MAX as usize)
+    );
+}
+
+#[test]
 fn reads_a_table_header_and_exactly_its_bytes() {
     let mut bytes = table(b"TEST", &[1, 2, 3]);
     bytes.extend_from_slice(&[0xEE; 5]); // past the stated length

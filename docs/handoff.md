@@ -36,19 +36,30 @@ rely on any type's layout. It writes and reads each field at its offset
 with safe code, the way the ELF reader reads a file, and checks every
 offset against the length of the bytes first.
 
-**The header,** 40 bytes in version 1.1, which the boot stage writes;
-version 1.0 had the first 24:
+**The header,** 48 bytes in version 1.2, which the boot stage writes;
+version 1.1 had the first 40 and version 1.0 the first 24:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Marker: the ASCII bytes `BISMHAND` |
 | 8 | 2 | Major version: 1 |
-| 10 | 2 | Minor version: 1 (0 for version 1.0) |
+| 10 | 2 | Minor version: 2 (1 for version 1.1, 0 for 1.0) |
 | 12 | 4 | Total length of the structure in bytes, header included |
-| 16 | 4 | Header size in bytes: where the region list starts (40; 24 in version 1.0) |
+| 16 | 4 | Header size in bytes: where the region list starts (48; 40 in version 1.1, 24 in 1.0) |
 | 20 | 4 | Number of regions |
 | 24 | 8 | Since 1.1: the physical map's base, the virtual address at which physical address 0 appears |
 | 32 | 8 | Since 1.1: the physical map's reach, how many bytes of physical addresses from 0 it covers |
+| 40 | 8 | Since 1.2: the physical address of the firmware's ACPI root pointer, or 0 if it gave none |
+
+**The ACPI root pointer's field.** The ACPI root pointer (the RSDP) is
+the firmware's way in to the ACPI tables, which describe the machine: its
+processors and interrupt controllers among much else. The boot stage
+takes its address from the firmware's configuration table (`docs/boot.md`)
+and writes it as it is: it need not be aligned (QEMU's ends in `014`),
+and nothing at it is checked. Zero means the firmware gave none; the boot
+stage does not stop for that, and the reader reports it as none, as it
+does for a structure older than 1.2. What the kernel may read there is
+the kernel's to decide (`docs/kernel.md`, "The ACPI tables").
 
 **The physical map's fields.** The kernel reaches physical address `p`
 below the reach at base + `p` (`docs/boot.md`, "The map of physical
@@ -86,6 +97,16 @@ so a 1.0 reader skips them. A 1.1 reader reads a 1.0 structure as one with
 no physical map, and the kernel refuses that, since it needs the map. A
 structure of minor version 1 or more must have a header of at least 40
 bytes, since every later minor version keeps 1.1's fields.
+
+Version 1.2 added the ACPI root pointer's field the same way, after
+1.1's, so a 1.1 reader, which reads the map at 24 and 32 and the regions
+from the stated header size, skips it: a 1.2 structure keeps every rule a
+1.1 reader checks. A 1.2 reader reads a 1.1 or 1.0 structure as one with
+no root pointer. The kernel still needs only 1.1 to start; without a root
+pointer, from an older structure or a zero field alike, it stops with its
+ACPI error line (`docs/kernel.md`). A structure of minor version 2 or
+more must have a header of at least 48 bytes, since every later minor
+version keeps 1.2's field.
 
 ## The kinds of memory
 
@@ -177,9 +198,13 @@ allocates and never panics; every refusal leaves the map as it was.
 - Running out of the lent space, and bytes too few for the structure, are
   refused.
 - The physical map is given with `set_physical_map`, which refuses fields
-  that break the rules above. With a map the builder writes version 1.1,
+  that break the rules above. With a map the builder writes version 1.2,
   and refuses to write a region of a covered kind that ends past the
   reach; without one it writes version 1.0.
+- The ACPI root pointer's address is given with `set_acpi_root`, after
+  the map: it is refused without one, since version 1.0 has no place for
+  it. It is written as given; without it, or with zero, the field is
+  zero.
 
 When writing, the builder sorts the regions by address and merges
 neighbours of the same kind, so the list is as short as it can be.
@@ -194,9 +219,11 @@ regions fit the length, and that each region starts on a page, has at least
 one page, ends at or below 2^52 and starts at or after the end of the one
 before. From minor version 1 on it also checks that the header is at least
 40 bytes, that the physical map's fields keep their rules, and that every
-region of a covered kind ends at or below the reach. Then it offers the
-regions in order, the total number of usable pages and the physical map,
-if there is one.
+region of a covered kind ends at or below the reach; from minor version 2
+on, that the header is at least 48 bytes. Then it offers the regions in
+order, the total number of usable pages, the physical map, if there is
+one, and the ACPI root pointer's address, if there is one and it is not
+zero.
 
 ## How the boot stage fills it in
 
@@ -223,8 +250,9 @@ Definitions"), memory set aside for a specific purpose, goes in as
 `EfiReservedMemoryType` whatever its type, since the builder sees only
 the type and such memory is not for general use. Then each range that is
 now the kernel's goes to `set_aside_for_kernel`, the physical map's base
-and reach go to `set_physical_map`, and the structure is written into the
-window. The reach comes from the memory map as it was read before boot
+and reach go to `set_physical_map`, the ACPI root pointer's address, read
+from the configuration table before boot services ended, goes to
+`set_acpi_root`, and the structure is written into the window. The reach comes from the memory map as it was read before boot
 services ended; the final map's covered memory must lie inside it, which
 the builder checks. Every refusal stops the boot with a line starting
 `BISMUTH HANDOFF ERROR:`.
@@ -258,7 +286,9 @@ physical map`). Damaged map fields read `the physical map's fields are
 bad`, and a covered region past the reach `a region reaches past the
 physical map`. The kernel's `physical` module then takes the map's base
 and reach as the only way to turn a physical address into one it can use
-(`docs/kernel.md`).
+(`docs/kernel.md`). Once it has proved the map, the kernel reads the ACPI
+tables from the root pointer's address; with none it prints `BISMUTH
+KERNEL ACPI ERROR: the hand-off gives no root pointer` and stops.
 
 The kernel may use the usable regions at once, keeps its own, and must
 still not reuse boot-services memory: the lower levels of the tables it
@@ -292,22 +322,37 @@ tables above, not by the builder, so the two cannot share a mistake.
    damages a valid structure 50,000 times (random bytes, fields set to
    values at the edges, truncation) and checks that the reader never
    panics and never reports a region outside the bytes or out of order;
-   it runs on a version 1.0 structure and on a version 1.1 one, whose map
+   it runs on a version 1.0 structure, on a version 1.1 one, whose map
    fields are among the targets, and an accepted map must keep its rules
-   with every covered region inside its reach.
+   with every covered region inside its reach, and on a version 1.2 one,
+   whose root pointer field is among them too, and an accepted root
+   pointer must come from minor version 2 or later and not be zero.
 5. **The physical map's fields:** written byte by byte for each rule the
    reader and the builder enforce, the edges that pass, the 1.1 header
    that must hold them, covered kinds past the reach refused and the
    others accepted, and one test per kind for `Kind::in_physical_map`,
    with one over every firmware type number that only 1 to 7, 9 and 10
    are covered.
+6. **The ACPI root pointer's field:** read from version 1.2 and later,
+   unaligned and any value passed on as it is, zero read as none; none
+   from 1.1 or 1.0, even with a longer header that has bytes at 40; the
+   1.2 header that must hold it, and 1.1's map rules still in force; the
+   builder's 1.2 layout with and without a root pointer, and its refusal
+   of one without a map. A 1.2 structure the builder wrote, with its minor
+   version set to 1, stands for a 1.1 reader: it is accepted with the
+   same map and regions and no root pointer. The kernel's need for a root
+   pointer is tested with its ACPI reading (`kernel/src/acpi.rs`): a 1.1
+   structure and a zero field both give the error for none.
 
 The boot stage's use of it is tested on the development machine through
 `xtask` (`boot/src/handoff.rs`: setting the kernel's ranges aside,
 specific-purpose memory, the working space exactly enough and one short,
 each refusal, the stated stride, the physical map written and held to the
-memory), and in QEMU by `cargo xtask test`, which requires the kernel's
-usable pages to equal the boot stage's own count and the kernel's pages
-to equal what the kernel file, the constants and the map's tables give,
-and boots a structure with a damaged marker and one with damaged map
-fields (`docs/boot.md`, "How it is tested").
+memory, the root pointer written as given, the two ACPI GUIDs in their
+memory byte order and the 2.0 entry chosen before the 1.0 one), and in
+QEMU by `cargo xtask test`, which requires the kernel's usable pages to
+equal the boot stage's own count and the kernel's pages to equal what the
+kernel file, the constants and the map's tables give, boots a structure
+with a damaged marker and one with damaged map fields, and boots
+structures with no root pointer, one at 2 GiB and one at 640 KiB
+(`docs/boot.md`, "How it is tested").

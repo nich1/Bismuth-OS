@@ -2,7 +2,9 @@
 
 The ACPI tables QEMU generates for the machine `cargo xtask test` boots,
 read out of its memory once the firmware had installed them. The test
-`reads_the_tables_qemu_generates` in `acpi/src/tests.rs` reads them.
+`reads_the_tables_qemu_generates` in `acpi/src/tests.rs` reads them, and
+the kernel's tests in `kernel/src/acpi.rs` lay them out at their
+addresses and read them as the kernel does.
 
 ## What the file holds
 

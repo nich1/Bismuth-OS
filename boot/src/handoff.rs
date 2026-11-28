@@ -46,10 +46,45 @@ pub enum HandoffFailure {
     PhysicalMap(BuildError),
 }
 
+/// `EFI_ACPI_TABLE_GUID`, `{0x8868e871, 0xe4f1, 0x11d3, {0xbc, 0x22, 0x00,
+/// 0x80, 0xc7, 0x3c, 0x88, 0x81}}`: the configuration table entry of the
+/// ACPI 2.0 and later root pointer (UEFI 2.10, section 4.6.1.1, "Industry
+/// Standard Configuration Tables"), in the byte order an `EFI_GUID` has in
+/// memory (appendix A): the first three fields little-endian, the last
+/// eight bytes as written.
+pub const ACPI_20_GUID: [u8; 16] = [
+    0x71, 0xE8, 0x68, 0x88, 0xF1, 0xE4, 0xD3, 0x11, 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81,
+];
+
+/// `ACPI_TABLE_GUID`, `{0xeb9d2d30, 0x2d88, 0x11d3, {0x9a, 0x16, 0x00,
+/// 0x90, 0x27, 0x3f, 0xc1, 0x4d}}`: the entry of the ACPI 1.0 root pointer
+/// (the same section), in the same byte order.
+pub const ACPI_10_GUID: [u8; 16] = [
+    0x30, 0x2D, 0x9D, 0xEB, 0x88, 0x2D, 0xD3, 0x11, 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D,
+];
+
+/// The physical address of the ACPI root pointer among the firmware's
+/// configuration table entries (each a GUID's bytes and an address): the
+/// ACPI 2.0 entry's if there is one, else the ACPI 1.0 entry's, else zero,
+/// which the hand-off structure reads as none. The first entry of each
+/// GUID counts; nothing at the address is read or checked here.
+pub fn acpi_root(entries: impl IntoIterator<Item = ([u8; 16], u64)>) -> u64 {
+    let (mut newer, mut older) = (None, None);
+    for (guid, address) in entries {
+        if guid == ACPI_20_GUID {
+            newer.get_or_insert(address);
+        } else if guid == ACPI_10_GUID {
+            older.get_or_insert(address);
+        }
+    }
+    newer.or(older).unwrap_or(0)
+}
+
 /// Builds the structure into `out` from the firmware's `map`, stepping by
 /// `descriptor_size`, with each range of `kernel` (a physical start and a
-/// number of pages) set aside as the kernel's and `physical` as the map of
-/// physical memory, using `space` as the builder's working space. Returns
+/// number of pages) set aside as the kernel's, `physical` as the map of
+/// physical memory and `acpi_root` as the ACPI root pointer's address
+/// (zero for none), using `space` as the builder's working space. Returns
 /// the structure's length.
 ///
 /// The map's descriptors go in as [`leave::descriptors`] reads them, so
@@ -59,12 +94,16 @@ pub fn build(
     descriptor_size: usize,
     kernel: impl IntoIterator<Item = (u64, u64)>,
     physical: PhysicalMap,
+    acpi_root: u64,
     space: &mut [Region],
     out: &mut [u8],
 ) -> Result<usize, HandoffFailure> {
     let mut builder = Builder::new(space);
     builder
         .set_physical_map(physical)
+        .map_err(HandoffFailure::PhysicalMap)?;
+    builder
+        .set_acpi_root(acpi_root)
         .map_err(HandoffFailure::PhysicalMap)?;
     for descriptor in leave::descriptors(map, descriptor_size) {
         builder
@@ -99,13 +138,13 @@ mod tests {
         let map = map(&[(7, 0, 16), (11, 0xFEC0_0000, 1)]);
         let mut space = [Region::default(); 4];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
         let read = Handoff::read(&out[..length]).expect("readable");
         assert_eq!(read.physical_map(), Some(MAP));
         // Bad fields, and memory past the reach, are refused.
         let bad = PhysicalMap { reach: 0, ..MAP };
         assert_eq!(
-            build(&map, STRIDE, [], bad, &mut space, &mut out),
+            build(&map, STRIDE, [], bad, 0, &mut space, &mut out),
             Err(HandoffFailure::PhysicalMap(BuildError::BadPhysicalMap))
         );
         let short = PhysicalMap {
@@ -114,11 +153,61 @@ mod tests {
         };
         let past = self::map(&[(7, 0, 16), (4, 0x20_0000, 1)]);
         assert_eq!(
-            build(&past, STRIDE, [], short, &mut space, &mut out),
+            build(&past, STRIDE, [], short, 0, &mut space, &mut out),
             Err(HandoffFailure::Write(BuildError::MemoryPastMap {
                 start: 0x20_0000
             }))
         );
+    }
+
+    #[test]
+    fn the_acpi_root_pointer_is_written_as_given() {
+        let map = map(&[(7, 0, 16), (9, 0x10_000, 4)]);
+        let mut space = [Region::default(); 4];
+        let mut out = [0u8; 4096];
+        for root in [0x10_014, 0] {
+            let length = build(&map, STRIDE, [], MAP, root, &mut space, &mut out).expect("built");
+            let read = Handoff::read(&out[..length]).expect("readable");
+            assert_eq!(read.acpi_root(), Some(root).filter(|root| *root != 0));
+        }
+    }
+
+    /// A GUID's bytes in memory, from its fields as the specification
+    /// writes them (UEFI 2.10, appendix A): the 32-bit and two 16-bit
+    /// fields little-endian, then the eight bytes in order.
+    fn guid(first: u32, second: u16, third: u16, rest: [u8; 8]) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        bytes[..4].copy_from_slice(&first.to_le_bytes());
+        bytes[4..6].copy_from_slice(&second.to_le_bytes());
+        bytes[6..8].copy_from_slice(&third.to_le_bytes());
+        bytes[8..].copy_from_slice(&rest);
+        bytes
+    }
+
+    #[test]
+    fn the_acpi_guids_are_the_specifications_in_memory_order() {
+        let newer = [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81];
+        let older = [0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d];
+        assert_eq!(ACPI_20_GUID, guid(0x8868_e871, 0xe4f1, 0x11d3, newer));
+        assert_eq!(ACPI_10_GUID, guid(0xeb9d_2d30, 0x2d88, 0x11d3, older));
+    }
+
+    #[test]
+    fn the_acpi_2_0_root_pointer_comes_first_then_the_1_0_one() {
+        // Other tables, such as SMBIOS's, are passed over.
+        let smbios = guid(0xeb9d_2d31, 0x2d88, 0x11d3, [0; 8]);
+        let entries = [
+            (smbios, 0x1000),
+            (ACPI_10_GUID, 0x0F77_E000),
+            (ACPI_20_GUID, 0x0F77_E014),
+        ];
+        assert_eq!(acpi_root(entries), 0x0F77_E014);
+        assert_eq!(acpi_root([entries[0], entries[1]]), 0x0F77_E000);
+        assert_eq!(acpi_root([entries[0]]), 0);
+        assert_eq!(acpi_root([]), 0);
+        // The first of each counts.
+        let twice = [(ACPI_20_GUID, 0x2000), (ACPI_20_GUID, 0x3000)];
+        assert_eq!(acpi_root(twice), 0x2000);
     }
 
     /// A descriptor as section 7.2 lays it out, at the offsets written as
@@ -151,7 +240,7 @@ mod tests {
         let mut space = [Region::default(); 3 + 2 * 2];
         let mut out = [0u8; 4096];
         let kernel = [(0x11_000, 2), (0x18_000, 1)];
-        let length = build(&map, STRIDE, kernel, MAP, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, kernel, MAP, 0, &mut space, &mut out).expect("built");
         let region = |start, pages, kind| Region { start, pages, kind };
         assert_eq!(
             regions(&out[..length]),
@@ -173,7 +262,7 @@ mod tests {
         map.extend(descriptor(7, 0x10_000, 4, 0));
         let mut space = [Region::default(); 2];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
         let read = Handoff::read(&out[..length]).expect("readable");
         assert_eq!(read.usable_pages(), 4);
         assert_eq!(read.regions().next().map(|r| r.kind), Some(Kind::Reserved));
@@ -193,10 +282,10 @@ mod tests {
         let needed = space_for(descriptors.len());
         let mut out = [0u8; 4096];
         let mut space = vec![Region::default(); needed];
-        assert!(build(&map, STRIDE, kernel.clone(), MAP, &mut space, &mut out).is_ok());
+        assert!(build(&map, STRIDE, kernel.clone(), MAP, 0, &mut space, &mut out).is_ok());
         let mut space = vec![Region::default(); needed - 1];
         assert!(matches!(
-            build(&map, STRIDE, kernel, MAP, &mut space, &mut out),
+            build(&map, STRIDE, kernel, MAP, 0, &mut space, &mut out),
             Err(HandoffFailure::SetAside {
                 error: BuildError::Full,
                 ..
@@ -211,7 +300,7 @@ mod tests {
         // Overlapping descriptors.
         let overlap = map(&[(7, 0, 16), (4, 0x8_000, 16)]);
         assert_eq!(
-            build(&overlap, STRIDE, [], MAP, &mut space, &mut out),
+            build(&overlap, STRIDE, [], MAP, 0, &mut space, &mut out),
             Err(HandoffFailure::Descriptor {
                 start: 0x8_000,
                 error: BuildError::Overlap
@@ -220,7 +309,7 @@ mod tests {
         // A kernel range in free memory.
         let free = map(&[(7, 0, 16)]);
         assert_eq!(
-            build(&free, STRIDE, [(0x1_000, 1)], MAP, &mut space, &mut out),
+            build(&free, STRIDE, [(0x1_000, 1)], MAP, 0, &mut space, &mut out),
             Err(HandoffFailure::SetAside {
                 start: 0x1_000,
                 error: BuildError::NotLoaderMemory
@@ -228,9 +317,9 @@ mod tests {
         );
         // Too little room for the structure.
         assert_eq!(
-            build(&free, STRIDE, [], MAP, &mut space, &mut out[..30]),
+            build(&free, STRIDE, [], MAP, 0, &mut space, &mut out[..30]),
             Err(HandoffFailure::Write(BuildError::OutputTooSmall {
-                needed: 64
+                needed: 72
             }))
         );
     }
@@ -242,13 +331,13 @@ mod tests {
         let map = map(&[(7, 0, 16), (7, 0x10_000, 4)]);
         let mut space = [Region::default(); 8];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
         assert_eq!(
             Handoff::read(&out[..length]).map(|h| h.usable_pages()),
             Ok(20)
         );
         assert_ne!(
-            build(&map, 40, [], MAP, &mut space, &mut out)
+            build(&map, 40, [], MAP, 0, &mut space, &mut out)
                 .map(|length| Handoff::read(&out[..length]).map(|h| h.usable_pages())),
             Ok(Ok(20))
         );

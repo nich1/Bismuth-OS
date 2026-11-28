@@ -22,9 +22,21 @@ damage-physical-map = []
 # that the kernel's first read through it faults with its own report. Only
 # the boot test turns this on.
 move-physical-map = []
+# Hand the kernel no ACPI root pointer, one at 2 GiB, or one at 640 KiB in
+# the legacy hole the memory map does not list, in place of the
+# firmware's, so the boot test can check the kernel's error line for each.
+# Only the boot test turns these on.
+drop-acpi-root = []
+move-acpi-root = []
+unlisted-acpi-root = []
+# Flip one byte of the firmware's MADT before leaving the firmware, so the
+# boot test can check that the kernel refuses its checksum. Only the boot
+# test turns this on; it alone needs the ACPI reader here.
+damage-madt = ["dep:bismuth-acpi"]
 
 [dependencies]
 # Part of this repository, not a third-party package.
+bismuth-acpi = { path = "../acpi", optional = true }
 bismuth-elf = { path = "../elf" }
 bismuth-paging = { path = "../paging" }
 bismuth-handoff = { path = "../handoff" }

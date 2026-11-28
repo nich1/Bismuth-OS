@@ -6,8 +6,8 @@ does after checking its entry state is replace them with tables of its own,
 so that from then on a fault in the kernel is reported by the kernel. This
 explains what those tables are, how they are loaded, what happens when the
 processor takes a fault, how the kernel reaches physical memory and proves
-the map it does that through, and what the fault scenarios in the boot
-test show.
+the map it does that through, how it reads the ACPI tables through it,
+and what the fault scenarios in the boot test show.
 
 ## The three tables
 
@@ -216,8 +216,9 @@ kernel where a physical address becomes one it can use: the map's base
 plus the address, for a range that lies wholly inside the reach. An
 address outside it is refused with an error, never a panic. Its `unsafe`
 is a few small functions, each with its contract: read an entry of an
-address table, copy a whole table, and read and write eight bytes, all
-through the map, and make the table reader `translate` walks with; a block
+address table, copy a whole table, read and write eight bytes, and lend a
+range of bytes in place (for the ACPI tables, below), all through the
+map, and make the table reader `translate` walks with; a block
 inside the reach that holds no memory is not mapped, and the function that
 turns an address into a usable one does not know which those are, so the
 callers vouch for what they touch.
@@ -307,8 +308,11 @@ that no longer holds the marker (`cpu::stack_used`, a `repe scasq`): the
 `stack=` figure is how many bytes below the stack's top that is. Nothing
 live can be below the stack pointer when it is filled: the kernel's target
 has no red zone, interrupts are off, and the non-maskable interrupt and
-the machine check have stacks of their own. In the debug kernel the boot
-test runs the proof uses 10,720 bytes; the test allows up to 24,576, so a
+the machine check have stacks of their own. The figure includes the
+frame of `kernel_main` itself, so it grows with that function's locals
+as well as with the proof: in the debug kernel the boot test runs it is
+11,280 bytes (10,720 before the ACPI reading added its locals to
+`kernel_main`); the test allows up to 24,576, so a
 change that makes it much deeper fails there while 40 KiB of the stack are
 still free. (The write test once kept its 4 KiB of saved words in an array
 moved by value, copied several times without optimisation: 63,784 bytes,
@@ -321,6 +325,124 @@ through the map at their physical addresses, and there they are writable.
 `CR0.WP` and the read-only mapping at the kernel's own addresses do not
 protect them from a write through the map. Leaving them out needs smaller
 pages around the kernel and is a later hardening task.
+
+## The ACPI tables
+
+The firmware describes the machine in the ACPI tables (ACPI 6.5, chapter
+5). The way in is the *root pointer* (RSDP), which names a *table of
+tables*: the XSDT, with 64-bit addresses, from ACPI 2.0 on, or the older
+RSDT, with 32-bit ones. That lists every other table, among them the
+*interrupt controller table* (MADT, signature `APIC`), which lists each
+processor's local interrupt controller (local APIC), the I/O interrupt
+controllers (I/O APICs) that devices' interrupt lines reach, and the
+*interrupt source overrides*: ISA lines that reach another input than
+their number (on QEMU the timer's line 0 reaches input 2). The boot stage
+finds the root pointer through the firmware's configuration table and
+passes its address in the hand-off structure (`docs/handoff.md`); the
+kernel reads the tables once it has proved the map, through the map, in
+`kernel/src/acpi.rs`, which has no hardware code and is tested through
+`xtask`. Every byte of them is parsed by the `bismuth-acpi` library.
+
+**What may be read.** The kernel reads only memory the hand-off lists as
+ACPI reclaimable or ACPI preserved, wholly, inside the map's reach
+(`acpi::allowed`): a range may span neighbouring regions of those kinds,
+cross pages and 2 MiB blocks, but every byte must be in one. Those kinds
+are covered by the map, and the proof found every block that holds
+covered memory mapped, so no read can fault. A range that leaves ACPI
+memory is refused before anything is read. The reach is checked first,
+so a range that ends past it is refused as past the reach whatever its
+earlier bytes lie in; otherwise the refusal says what the range's first
+byte outside ACPI memory lies in: in a 2 MiB block that holds no covered
+memory, which the map leaves out and which would fault; in memory the map
+does not cover in a block it maps for the covered memory it also holds
+(reserved memory, a device's registers, or bytes not listed at all, such
+as the legacy hole at 640 KiB): mapped, but not to be touched; or in
+covered memory of another kind. `Physical::address` only knows the
+reach, so this check is what keeps the reads off unmapped blocks.
+
+**How a table is read.** First its 36-byte header, whose length says how
+long the whole table is (`bismuth_acpi::Header`); then exactly that many
+bytes, checked again against the regions, which go to the reader, so its
+"length past the end" error stays meaningful. The root pointer is read in
+up to three steps as `Rsdp::length` asks: 20 bytes, then 36 if its
+revision is 2 or more, then its stated length. The bytes are not copied:
+`Physical::bytes` lends them in place as a slice for as long as the
+reading lasts, which needs no heap and none of the 64 KiB stack however
+long the table is (the MADT grows with the number of processors). Its
+contract is that the bytes are mapped and that nothing writes them while
+the slice lives; memory the hand-off lists as ACPI reclaimable or ACPI
+preserved meets it today for the tables read here: nothing in the kernel
+writes those kinds, and although the firmware does write some ACPI
+preserved memory while the system runs, of the tables it rewrites only
+the FACS, which the kernel does not read. No reference into the map
+outlives the reading.
+
+**The order.** The hand-off's root pointer; the XSDT if the root pointer
+names one (revision 2 or more and a non-zero address), else the RSDT, and
+it must have the signature the root pointer said; then, in the order the
+table of tables lists them, the header of each table until one is the
+MADT, which is read whole. A listed table that may not be read stops the
+reading, even if it is not the MADT. The reading comes after the
+deliberate faults, so the fault scenarios do not depend on it.
+
+**The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
+lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
+pic=<0 or 1>`, under QEMU with one processor:
+
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1`
+
+- `processors`: local APIC entries (type 0) that are enabled, and x2APIC
+  entries (type 9) that are enabled and whose ID no local APIC entry
+  has, whatever the ID, since firmware may list a processor in both
+  forms. Firmware uses the x2APIC entry for IDs of 255 and up, which do
+  not fit the older entry.
+- `more`: entries not enabled but "online capable", which can be brought
+  online while the system runs. The flag means something only from MADT
+  revision 5 and only when "enabled" is clear, so below revision 5 this
+  is 0. QEMU's MADT is revision 3.
+- `lapic`: the local APICs' physical address, from the first local APIC
+  address override (type 5) if there is one, else the table's 32-bit
+  field.
+- `ioapics` and `ioapic`: how many I/O APICs (type 1) and the address of
+  the first in table order, or `none`.
+- `overrides`: how many interrupt source overrides (type 2).
+- `pic`: whether the two legacy 8259 controllers are present (the
+  `PCAT_COMPAT` flag).
+
+Addresses are hexadecimal without leading zeros. Programming the
+controllers, masking the legacy ones and honouring the overrides is for
+a later task; this only reports what is there.
+
+**When it goes wrong.** Each way is its own line, `BISMUTH KERNEL ACPI
+ERROR: ` and then either `the hand-off gives no root pointer` (the
+firmware gave none, or the structure is older than 1.2), or `the <what>
+at <address> <problem>`, where `<what>` is `root pointer`, `RSDT`,
+`XSDT`, `table` (a listed table, while its header is read) or `MADT`, and
+`<problem>` is one of the refusals above (`reaches past the map of
+physical memory`, `is in a 2 MiB block the map leaves out`, `is in memory
+the map does not cover`, `is not in ACPI memory`), what the reader
+refused (`has the wrong signature`, `fails its checksum`, `fails its
+extended checksum`, `states a length shorter than its fields`, `states a
+length past its bytes`, `names no table of tables`, `is not a whole number
+of entries`, `has an entry too short for its type at offset <n>`, `has an
+entry running past its end at offset <n>`, `is cut short`), or `lists no
+MADT`. For example `BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000
+fails its checksum`. No revision is refused: the reader takes any root
+pointer revision below 2 (1 is not defined) as the 20-byte form and any
+from 2 as the longer one, whose length and extended checksum must hold,
+and a table's revision only says which fields it has.
+
+**Then the kernel stops,** with its failure code, like its other errors:
+the next tasks, which set up the interrupt controllers, cannot work
+without these tables, and a kernel that carried on would only fail later
+and less clearly. QEMU always gives a root pointer, so only the scenarios
+that take it away on purpose see the error.
+
+**A known limit.** On real firmware the tables can lie in memory the map
+leaves out or does not cover, such as reserved memory, or in memory of
+another kind; today that is a clean error line naming the table and its
+address, and giving such memory a mapping of its own, or accepting other
+kinds, is a later task.
 
 ## The fault scenarios
 
@@ -398,4 +520,9 @@ Interrupt Reference" (its entries for the double fault and the page fault
 give the error codes above). `CR0.WP`, CR2 and CR3 are volume 3A, chapter
 "System Architecture Overview", section "Control Registers"; the address
 of the top-level table in CR3 and the entry layouts the map's count reads
-are volume 3A, chapter 4, "4-Level Paging and 5-Level Paging".
+are volume 3A, chapter 4, "4-Level Paging and 5-Level Paging". The ACPI
+tables' layouts are the `bismuth-acpi` library's (ACPI 6.5, chapter 5,
+with the section named at each item in `acpi/src/lib.rs`); the kernel's
+reading names the ones it relies on itself (5.2.6 for the header,
+5.2.12 for the MADT and its entries, 5.2.12.2 for "online capable",
+5.2.12.8 for the address override, 5.2.12.12 for x2APIC entries).

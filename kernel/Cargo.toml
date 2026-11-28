@@ -10,9 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Part of this repository, not third-party packages: the hand-off reader,
-# the placement rules' constants for the hand-off window, and the encoder
-# of the processor's tables.
+# Part of this repository, not third-party packages: the ACPI reader, the
+# hand-off reader, the placement rules' constants for the hand-off window,
+# and the encoder of the processor's tables.
+bismuth-acpi = { path = "../acpi" }
 bismuth-descriptors = { path = "../descriptors" }
 bismuth-elf = { path = "../elf" }
 bismuth-handoff = { path = "../handoff" }
