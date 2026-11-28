@@ -39,7 +39,13 @@ Look for, in this order:
    with `cargo xtask mutate --file <path>` run in your copy (it makes its
    own copy under that copy's `target/`, so even your copy is not left
    broken), and report each change it lists as NOT NOTICED. Do not write a
-   script of your own for this.
+   script of your own for the changes it makes. It cannot drop one condition
+   of several, remove a call or a `match` arm, narrow a range, swap
+   arguments or change `&`, `|`, `^` or `%`: make those breaks by hand, in
+   your copy, never in the working tree. It does not run doc tests; code no
+   test build compiles always comes back as not noticed; and a "noticed by
+   X" where X does not run the changed code deserves a second look
+   (`docs/testing.md`, "Mutation testing").
 3. **Inputs the author did not consider.** Empty, maximum, zero, repeated,
    out of order, hostile.
 4. **Unsafe code.** Is every `SAFETY:` comment true? Does each `unsafe fn`

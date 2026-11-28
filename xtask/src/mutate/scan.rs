@@ -7,8 +7,10 @@
 //! become one token, so nothing inside them is ever seen as code.
 //!
 //! [`Source::new`] then marks which tokens are code a mutation may change:
-//! not attributes, not an item or statement under `#[cfg(test)]` or
-//! `#[test]`, not a `const` assertion (`const _: () = ...`, or a `const`
+//! not attributes, not an item or statement under `#[test]` or a `cfg`
+//! whose condition requires `test` (`test` itself, or `all(...)` with
+//! `test` among its conditions; `any(...)` and `not(test)` are code), not
+//! a `const` assertion (`const _: () = ...`, or a `const`
 //! block), not `macro_rules!` definitions, and not the type-only parts of
 //! items: function signatures, `impl` and `trait` headers, `where` clauses,
 //! whole `struct`, `enum` and `union` items, `type` aliases and `use`
@@ -403,19 +405,54 @@ impl<'a> Source<'a> {
         }
     }
 
-    /// Whether the attribute whose `[` is at `open` is `cfg(test)` or
-    /// `test`.
+    /// Whether the attribute whose `[` is at `open` is `test`, or a `cfg`
+    /// whose condition requires `test` ([`Source::requires_test`]).
     fn is_test_attribute(&self, open: usize) -> bool {
-        let inner: Vec<&str> = (open + 1..self.partner[open])
-            .map(|i| self.text_of(i))
-            .collect();
-        inner == ["test"] || inner == ["cfg", "(", "test", ")"]
+        let close = self.partner[open];
+        if self.is(open + 1, "test") && close == open + 2 {
+            return true;
+        }
+        self.is(open + 1, "cfg")
+            && self.is(open + 2, "(")
+            && self.partner[open + 2] + 1 == close
+            && self.requires_test(open + 3, self.partner[open + 2])
+    }
+
+    /// Whether the `cfg` condition in tokens `from..to` holds only when
+    /// `test` is set: it is the word `test`, or `all(...)` with such a
+    /// condition among its own. `any(...)`, `not(...)` and everything else
+    /// are taken as code.
+    fn requires_test(&self, from: usize, to: usize) -> bool {
+        if to == from + 1 {
+            return self.is(from, "test");
+        }
+        if !(self.is(from, "all") && self.is(from + 1, "(") && self.partner[from + 1] + 1 == to) {
+            return false;
+        }
+        let end = self.partner[from + 1];
+        let (mut start, mut i) = (from + 2, from + 2);
+        while i <= end {
+            if i == end || self.is(i, ",") {
+                if i > start && self.requires_test(start, i) {
+                    return true;
+                }
+                start = i + 1;
+            } else if self.tokens[i].kind == Tok::Open {
+                i = self.partner[i];
+            }
+            i += 1;
+        }
+        false
     }
 
     /// The last token of the item or statement that starts at `start`: the
-    /// `}` closing its body for an item with one, else its `;`, else the
-    /// token before the bracket that closes the block it is in.
+    /// `}` closing a block statement or the body of an item with one, else
+    /// its `;`, else the token before the bracket that closes the block it
+    /// is in.
     pub fn item_end(&self, start: usize) -> usize {
+        if self.is(start, "{") {
+            return self.partner[start];
+        }
         let braced = [
             "fn",
             "mod",

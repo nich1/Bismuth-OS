@@ -20,7 +20,13 @@ How to work:
    (`--lines <a>-<b>` for the new lines, `--test "<cargo test arguments>"`
    when the tests are not the package's own; `docs/testing.md`, "Mutation
    testing"). It works in a copy, so nothing needs restoring. Do not write
-   a script of your own for this.
+   a script of your own for the changes it makes. It cannot drop one
+   condition of several, remove a call or a `match` arm, narrow a range,
+   swap arguments or change `&`, `|`, `^` or `%`: make those breaks by hand,
+   in a scratch copy, never in the working tree. It does not run doc tests;
+   code no test build compiles always comes back as not noticed; and a
+   "noticed by X" where X does not run the changed code deserves a second
+   look.
 3. If the change adds, moves or removes something, update `docs/map.md` in
    the same change. `cargo xtask check` fails if a row names a path that no
    longer exists, or if a new `.rs` file under a `src` folder, a new file

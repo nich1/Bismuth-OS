@@ -84,7 +84,8 @@ xtask mutate` breaks the code in one small way, builds it, runs the tests,
 puts the code back, and does the same for the next change, then reports
 each change no test noticed. The implementer runs it on the code it wrote
 and the verifier on the code it checks, in place of breaking the code by
-hand or with a script of their own.
+hand or with a script of their own, for every change it can make; the
+changes it cannot make (see "What it cannot do") are still made by hand.
 
 ```sh
 cargo xtask mutate --package bismuth-timers               # a library's own tests
@@ -105,8 +106,9 @@ other arguments for `cargo test`. `--only` and `--lines` narrow the
 changes; `--limit` with an optional `--seed` (1 if not given) takes a
 sample, the same one every time for the same arguments. `--timeout` bounds
 one test run in seconds; by default the limit is five times the unchanged
-run's time, and at least 10 seconds. `--list` prints the changes and runs
-nothing.
+run's time, and at least 10 seconds. `--stop-at-first-failure` takes the
+fast path described under "When a change counts as noticed". `--list`
+prints the changes and runs nothing.
 
 ### The changes
 
@@ -123,17 +125,29 @@ nothing.
 | `guard` | `if <condition> { return ...; }` removed, when the block is that one statement, there is no `else` and the condition has no `?` | `else if`, a block of several statements, an `if` used as a value |
 | `return` | `return Err(...);` or `return None;` removed, as a statement | One that is the whole of a guard (that is `guard`), one in a match arm (`=> return Err(...)`) |
 
+It never changes `&`, `|`, `^` or `%`, nor their assignment forms, and
+`%` is not swapped with `/` or `*`.
+
 Nowhere does it change comments, doc comments, strings and characters in
-any form, attributes, an item or statement under `#[cfg(test)]` or
-`#[test]`, a `const` assertion (`const _: () = ...`, `const X: () = ...`,
-a `const { ... }` block), `macro_rules!` definitions, or the type-only
-parts of the code: function signatures, `impl` and `trait` headers,
-`where` clauses, `struct`, `enum` and `union` items, `type` aliases and
-`use` declarations. It reads the source with a scanner of its own, not a
-parser, so a `<` after a name that looks like a type (a capital and a small
-letter, a single capital, a primitive type) is taken as generic: in
-`Kind::A < x` it is wrongly left alone, and a guess the other way makes a
-change that does not build, which costs only time.
+any form, attributes, an item or statement under `#[test]` or under a
+`cfg` whose condition requires `test`, a `const` assertion (`const _: () =
+...`, `const X: () = ...`, a `const { ... }` block), `macro_rules!`
+definitions, or the type-only parts of the code: function signatures,
+`impl` and `trait` headers, `where` clauses, `struct`, `enum` and `union`
+items, `type` aliases and `use` declarations. A condition requires `test`
+when it is `test` or `all(...)` with such a condition among its own:
+`#[cfg(test)]`, `#[cfg(all(test, feature = "x"))]`. Code under
+`#[cfg(any(test, ...))]` or `#[cfg(not(test))]` is built outside the tests
+too, so it is changed. A test-only block statement, `#[cfg(test)] { ... }`,
+hides that block only.
+
+It reads the source with a scanner of its own, not a parser, so a `<` after
+a name that looks like a type (a capital and a small letter, a single
+capital, a primitive type) is taken as generic: in `Kind::A < x`, and in
+`N < x` where `N` is a const generic parameter, the comparison is wrongly
+left alone (`x < N` is changed), and a guess the other way makes a change
+that does not build, which costs only time. A comparison right after a
+block is left alone too: `unsafe { a } < b`, `if c { 1 } else { 2 } < 3`.
 
 ### Where it works, and what that costs
 
@@ -143,64 +157,139 @@ untracked but not ignored), so an uncommitted change is tested as it is;
 each run first refreshes it, writing only the files that differ and
 removing those git no longer sees. The copy is a git repository of its
 own, since some of `xtask`'s tests list the files with git. It builds in
-the copy's own `target` folder, so the caller's build is not disturbed. The
-first run builds the packages the tests need from nothing (on the
+the copy's own `target` folder, so the caller's build is not disturbed.
+
+What keeps it out of the working tree is checked on the real paths, not
+their text. It makes each folder from `target` down to the copy itself and
+refuses to start if one of them is a link; it then resolves the copy's real
+place and refuses it unless it lies inside the real `target` folder and is
+neither the repository nor a folder that holds it, nor anywhere in the
+repository outside its `target` folder (so `target` may itself be a link to
+another disk, but not to a folder of the repository). Inside the copy it
+refuses to write, remove or list through a link: every folder on a file's
+way and the file itself must be real, and `target/mutate/repo/target` and
+`.git` must not be links. A path with `..` in it is refused. A link is a
+symbolic link, and on Windows also a junction or any other reparse point
+(read from the file's attributes, without following it); on Linux and
+macOS a symbolic link. A bind mount on Linux is not a link and is not
+detected. Remove a link it names and run again.
+
+The first run builds the packages the tests need from nothing (on the
 development machine about 1 s for `bismuth-timers` and 4 s for `xtask`);
 later runs rebuild only what changed.
-One run at a time per checkout: two would write the same copy.
+
+One run at a time per checkout: a run takes the lock `target/mutate/lock`
+(created only if it does not exist, naming the run's process, its start
+and the test program it is running) and removes it at the end. A second
+run stops at once with `mutate: not started: another run, process <id>
+..., holds .../lock` and exit code 2. A lock left by a run that was killed
+is found to name a process no longer running (by `tasklist` on Windows,
+`/proc` on Linux, `kill -0` elsewhere, checking the program's name too, so
+a reused process id is not mistaken for the run), and the next run says
+`mutate: taking over ..., left by process <id>, which is no longer running`
+and goes on.
 
 Each change is written in the copy, built with `cargo test --no-run`,
 which rebuilds only the changed package and what depends on it, and its
-test programs run directly, one after another. A run ends at the first
-test libtest reports as failed, without waiting for the slower tests, so
-a change that is noticed costs little more than its build. On the
-development machine a change took 0.8 s on average on `bismuth-timers`
-(a 0.5 s build; a change no test notices waits for all its tests, 2.7 s),
-all 643 of its changes 8 min 39 s; 0.8 s on `bismuth-gpt`, all 378 in
-5 min 15 s; and 1.1 to 1.4 s on `kernel/src/physical.rs` tested through
-`xtask`. Before any change it runs the tests unchanged, and
-stops if they fail or do not build; it then times one rebuild and says how
-many changes there are and about how long they will take.
+test programs run directly, one after another, each to its end. Before any
+change it runs the tests unchanged, and stops if they fail or do not
+build; it then times one rebuild and says how many changes there are and
+about how long they will take.
+
+Running every test to its end is what makes the verdicts true, and it
+costs: on `bismuth-timers`, whose slowest test takes about 2.5 s, a change
+took 3.2 s on average in the default mode (34 min 15 s for all 643)
+against 1.3 s with `--stop-at-first-failure` (14 min; running the
+failed test alone to confirm it adds about 0.5 s to an early stop), and the two
+gave the same verdict for every change. On a package with a slow test, narrow the run: `--lines` to the lines that
+changed, `--only` to the kinds that matter there, or `--limit` for a
+sample; on a library whose tests are pure (they leave no file or other
+state behind) the fast path is safe to use.
 
 A run stopped at any point, by Ctrl-C or by killing it, leaves the working
 tree as it was; the copy may be left holding one change, and the next run's
-refresh puts it back. A test run past its limit is killed with every
-process it started (`taskkill /T` on Windows; on Linux and macOS each
-descendant found with `pgrep -P`).
+refresh puts it back. Without `unsafe` the tool cannot tie the lives of
+the processes it starts to its own, so a hard kill of the tool can leave
+its test program, and what that started, running until the next run or
+until it is stopped by hand: the next run finds the program named in the
+lock it left and, if it still runs, says `the test program that run
+started, process <id> (...), is still running: stopping it and every
+process it started`. A `cargo` build it started ends on its own. A test
+run past its limit is killed with every process it started (`taskkill /T`
+on Windows; on Linux and macOS each descendant found with `pgrep -P`).
+
+### When a change counts as noticed
+
+By default a change counts as noticed only when a test program ran to its
+end and exited with a failure status. The name in `noticed by <test>` is
+the first test its output named as failed (`test <name> ... FAILED`), read
+only to name it: a test that prints such a line itself and passes does not
+make a change noticed.
+
+`--stop-at-first-failure` is faster and less certain. It kills a test
+program as soon as its output names a failed test, then runs that test
+alone (`--exact`) to its end and counts the change as noticed only if it
+fails again; the report line then ends `(fast path: stopped there, then
+failed alone)`. If the test passes alone, the whole program runs again to
+its end and its status counts. It kills tests mid-way, so a test that
+leaves a file, a lock or other state behind when stopped can make a later
+test fail, alone or not, and a change no test notices can be reported as
+noticed: do not use it with such tests. The next run's refresh removes the
+files such a test left in the copy.
 
 ### Reading the report
 
 Each change gets one line as it finishes, with the file, the line, the
 kind, the line before and after, and one of:
 
-- `noticed by <test>`: a test failed (the first one libtest named);
-- `NOT NOTICED`: every test passed;
-- `did not build`: the change does not compile, so it says nothing about
-  the tests, and is not counted as noticed;
+- `noticed by <test>`: a test program ran to its end and failed (with
+  `--stop-at-first-failure`, possibly `noticed by <test> (fast path: ...)`);
+- `NOT NOTICED`: every test program ran to its end and passed;
+- `did not build: <the first error line>`: the change does not compile, so
+  it says nothing about the tests, and is not counted as noticed;
 - `timed out`: the tests ran past the limit, as when a loop no longer ends.
 
-The end has the four counts and the changes no test noticed as a list to
-paste into a pull request. A change not noticed is a gap in the tests or a
-change that makes no difference (an equivalent mutant: `a > b` and
-`a >= b` choosing the larger of two numbers); say which, and test the
-gaps. The exit code is 0 when the run completed, whatever the counts, 2
-for a mistake in the arguments, and 1 when the tests fail or do not build
-unchanged.
+A change that does not build may also mean the copy itself no longer
+builds, as with a build script that breaks: then every later change would
+read `did not build` too. So after two changes in a row that do not build,
+and once at the end if any did not, it builds the copy unchanged; if that
+fails it stops with `mutate: stopped: the copy no longer builds with the
+code unchanged, after <n> of <m> mutations ...` and the first lines of the
+build's error.
+
+The end has the counts, with the changes that did not build counted as not
+tested, and the changes no test noticed as a list to paste into a pull
+request. A change not noticed is a gap in the tests or a change that makes
+no difference (an equivalent mutant: `a > b` and `a >= b` choosing the
+larger of two numbers); say which, and test the gaps. A `noticed by <test>`
+where that test does not run the changed code deserves a second look: it
+can be a test that fails for a reason of its own.
+
+The exit codes:
+
+- 0: the run completed, whatever the counts, or `--list` listed;
+- 1: the tests fail or do not build with the code unchanged, the copy
+  stopped building unchanged during the run, or any other error, such as a
+  file it cannot read, git failing, or a copy refused for a link;
+- 2: a mistake in the arguments, or another run holds the lock.
 
 ### What it cannot do
 
-- It sees only the changes above, one at a time; it does not delete
-  statements in general, drop one condition of a chain of `&&`, remove a
-  call or a `match` arm, narrow a range (`mbr` to `mbr[..510]`), swap
-  arguments, or change a value a test reads from a file. A gap it cannot
-  express is still a gap: on `bismuth-gpt` it did not find three of the
-  four gaps its verifier found by hand for this reason.
+- It sees only the changes above, one at a time. It does not drop one
+  condition of several (`a && b` to `a`), delete statements in general,
+  remove a call or a `match` arm, narrow a range (`mbr` to `mbr[..510]`),
+  swap arguments, change `&`, `|`, `^` or `%`, or change a value a test
+  reads from a file. Those are still made by hand, in a scratch copy and
+  never in the working tree. A gap it cannot express is still a gap: on
+  `bismuth-gpt` it did not find three of the four gaps its verifier found
+  by hand for this reason.
 - It runs the unit and integration test programs, not documentation tests.
-- A change in code only some targets build, such as `#[cfg(not(test))]`
-  code, is never compiled by the tests, so it is reported as not noticed.
+- A change in code that no test build compiles, such as `#[cfg(not(test))]`
+  code, is never tested, so it always comes back as not noticed.
 - It is not a step of `cargo xtask check` and the CI workflow does not run
-  it: one package takes several minutes (`bismuth-timers` has 643 changes),
-  and more on a slower or busier machine, too long for every pull request.
+  it: one package takes several minutes (`bismuth-timers` has 643
+  changes), and more on a slower or busier machine, too long for every
+  pull request.
 - A boot scenario cannot be the test: the tests must be `cargo test`
   programs.
 

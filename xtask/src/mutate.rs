@@ -6,14 +6,18 @@
 //! repository, `target/mutate/repo`, holding exactly the files git would
 //! see (tracked, and untracked but not ignored), refreshed at the start of
 //! each run and kept between runs, with its own build folder,
-//! `target/mutate/repo/target`. Each change is written in the copy, built
-//! with `cargo test --no-run`, its test programs run, and the file put back
-//! in the copy. A run that is stopped at any point leaves a changed file in
-//! the copy at most, and the next run's refresh puts it back.
+//! `target/mutate/repo/target`; [`mirror`] refuses a copy whose real place
+//! is not there, and any link on the way to it or inside it. Each change is
+//! written in the copy, built with `cargo test --no-run`, its test programs
+//! run to their end, and the file put back in the copy. A run that is
+//! stopped at any point leaves a changed file in the copy at most, and the
+//! next run's refresh puts it back; it may also leave a test program
+//! running, which the next run stops ([`lock`]).
 //!
 //! What it changes, and where it does not, is in [`kinds`] and [`scan`].
 
 mod kinds;
+mod lock;
 mod mirror;
 mod process;
 mod scan;
@@ -23,13 +27,14 @@ mod tests;
 use std::env;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use kinds::Kind;
+use lock::Lock;
 use mirror::Mirror;
-use process::Run;
+use process::{Mode, Run};
 
 use crate::Result;
 
@@ -41,7 +46,8 @@ const COPY: [&str; 3] = ["target", "mutate", "repo"];
 const LEAST_LIMIT: Duration = Duration::from_secs(10);
 const LIMIT_TIMES: u32 = 5;
 
-/// The exit code for a mistake in the arguments.
+/// The exit code for a mistake in the arguments, or another run holding
+/// the lock.
 const USAGE_EXIT: u8 = 2;
 
 /// What the arguments asked for.
@@ -56,6 +62,7 @@ struct Options {
     timeout: Option<Duration>,
     only: Vec<Kind>,
     lines: Option<(usize, usize)>,
+    mode: Mode,
 }
 
 /// Reads the arguments after `mutate`.
@@ -65,6 +72,10 @@ fn parse(args: &[&str]) -> std::result::Result<Options, String> {
     while let Some(flag) = rest.next() {
         if *flag == "--list" {
             options.list = true;
+            continue;
+        }
+        if *flag == "--stop-at-first-failure" {
+            options.mode = Mode::StopAtFirstFailure;
             continue;
         }
         let value = rest
@@ -546,12 +557,16 @@ pub fn sample(count: usize, limit: usize, seed: u64) -> Vec<usize> {
 /// What became of one mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// A test failed; the first that did, if the output named it.
+    /// A test program ran to its end and failed; the first test its output
+    /// named as failed, if any.
     Noticed(Option<String>),
-    /// Every test passed.
+    /// The fast path: a test program was stopped at this test's failure,
+    /// and the test failed again run alone to its end.
+    NoticedAlone(String),
+    /// Every test program ran to its end and passed.
     NotNoticed,
-    /// The changed code did not build.
-    DidNotBuild,
+    /// The changed code did not build; the first error line.
+    DidNotBuild(String),
     /// The tests took longer than the limit.
     TimedOut,
 }
@@ -561,8 +576,11 @@ impl Verdict {
         match self {
             Verdict::Noticed(Some(test)) => format!("noticed by {test}"),
             Verdict::Noticed(None) => "noticed".into(),
+            Verdict::NoticedAlone(test) => {
+                format!("noticed by {test} (fast path: stopped there, then failed alone)")
+            }
             Verdict::NotNoticed => "NOT NOTICED".into(),
-            Verdict::DidNotBuild => "did not build".into(),
+            Verdict::DidNotBuild(error) => format!("did not build: {error}"),
             Verdict::TimedOut => "timed out".into(),
         }
     }
@@ -588,17 +606,28 @@ pub fn describe(mutation: &Mutation) -> String {
 /// noticed as a list to paste into a pull request.
 pub fn summary(results: &[(Mutation, Verdict)]) -> Vec<String> {
     let count = |wanted: fn(&Verdict) -> bool| results.iter().filter(|(_, v)| wanted(v)).count();
-    let noticed = count(|v| matches!(v, Verdict::Noticed(_)));
+    let noticed = count(|v| matches!(v, Verdict::Noticed(_) | Verdict::NoticedAlone(_)));
     let missed = count(|v| *v == Verdict::NotNoticed);
-    let unbuilt = count(|v| *v == Verdict::DidNotBuild);
+    let unbuilt = count(|v| matches!(v, Verdict::DidNotBuild(_)));
     let timed_out = count(|v| *v == Verdict::TimedOut);
     let mut lines = vec![format!(
-        "mutate: {} mutations: {noticed} noticed, {missed} NOT NOTICED, {unbuilt} did not build, \
-         {timed_out} timed out",
+        "mutate: {} mutations: {noticed} noticed, {missed} NOT NOTICED, {timed_out} timed out, \
+         {unbuilt} did not build (not tested)",
         results.len()
     )];
+    if unbuilt > 0 {
+        lines.push(format!(
+            "mutate: {unbuilt} of the {} mutations did not build, so no test ran on them; their \
+             lines above give the first error",
+            results.len()
+        ));
+    }
     if missed == 0 {
-        lines.push("mutate: every mutation that built was noticed or timed out".into());
+        lines.push(if unbuilt == 0 {
+            "mutate: every mutation was noticed or timed out".into()
+        } else {
+            "mutate: every mutation that was tested was noticed or timed out".into()
+        });
     } else {
         lines.push(String::new());
         lines.push("Not noticed by any test:".into());
@@ -654,13 +683,22 @@ pub struct Job<'a> {
     /// The time limit on one test run, or `None` for a multiple of the
     /// unchanged run's time.
     pub timeout: Option<Duration>,
+    /// Whether test programs run to their end or stop at a failure.
+    pub mode: Mode,
+    /// The lock the run holds, told which test program is running.
+    pub lock: Option<&'a Lock>,
 }
 
-/// Why a job stopped before its mutations ran.
+/// Why a job stopped before its end.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Stopped {
-    /// The tests failed, or did not build, with the code unchanged.
+    /// The tests failed, or did not build, with the code unchanged, before
+    /// any change.
     Baseline(String),
+    /// The copy stopped building with the code unchanged during the run.
+    Broken(String),
+    /// Another run holds the lock.
+    Held(String),
     /// Anything else that went wrong.
     Error(String),
 }
@@ -671,6 +709,10 @@ impl From<String> for Stopped {
     }
 }
 
+/// After this many changes in a row that do not build, the copy is built
+/// unchanged to see that the copy itself still builds.
+const UNBUILT_IN_A_ROW: usize = 2;
+
 /// Runs a job, reporting as it goes through `say`, and returns what became
 /// of each mutation.
 pub fn execute(
@@ -679,8 +721,7 @@ pub fn execute(
 ) -> std::result::Result<Vec<(Mutation, Verdict)>, Stopped> {
     let started = Instant::now();
     let copy = job.mirror.root().to_path_buf();
-    let target_dir = copy.join("target");
-    let first_run = !target_dir.exists();
+    let first_run = !copy.join("target").exists();
     let refreshed = job.mirror.refresh(&job.files)?;
     say(&format!(
         "mutate: the copy in {} holds {} files ({} written, {} removed)",
@@ -689,14 +730,24 @@ pub fn execute(
         refreshed.written,
         refreshed.removed
     ));
-    if job.git && !copy.join(".git").exists() {
-        git_init(&copy)?;
+    if job.git {
+        let git = job.mirror.own_folder(".git", false)?;
+        if !git.exists() {
+            git_init(&copy)?;
+        }
     }
-    fs::create_dir_all(&target_dir)
-        .map_err(|error| format!("could not create {}: {error}", target_dir.display()))?;
+    let target_dir = job.mirror.own_folder("target", true)?;
     let (cargo_arguments, test_arguments) = process::split_test_arguments(&job.tests);
     let build_log = target_dir.join("mutate-build.log");
     let test_log = target_dir.join("mutate-test.log");
+    for log in [&build_log, &test_log] {
+        mirror::not_a_link(log)?;
+    }
+    let mut started_program = |running: Option<(u32, &Path)>| {
+        if let Some(lock) = job.lock {
+            lock.test_program(running);
+        }
+    };
     say(&format!(
         "mutate: building and running `cargo test {}` with the code unchanged{}",
         job.tests.join(" "),
@@ -709,10 +760,11 @@ pub fn execute(
     let build_started = Instant::now();
     let programs = match process::build(&copy, &target_dir, &cargo_arguments, &build_log)? {
         Ok(programs) => programs,
-        Err(tail) => {
+        Err(failure) => {
             return Err(Stopped::Baseline(format!(
-                "the tests do not build with the code unchanged ({}):\n{tail}",
-                build_log.display()
+                "the tests do not build with the code unchanged ({}):\n{}",
+                build_log.display(),
+                failure.head
             )));
         }
     };
@@ -724,7 +776,14 @@ pub fn execute(
     }
     let run_started = Instant::now();
     let generous = Duration::from_secs(30 * 60);
-    match process::run(&programs, &test_arguments, generous, &test_log)? {
+    match process::run(
+        &programs,
+        &test_arguments,
+        generous,
+        &test_log,
+        Mode::ToTheEnd,
+        &mut started_program,
+    )? {
         Run::Passed => {}
         Run::Failed(test) => {
             return Err(Stopped::Baseline(format!(
@@ -734,6 +793,7 @@ pub fn execute(
                 test_log.display()
             )));
         }
+        Run::FailedAlone(_) => unreachable!("the unchanged run goes to its end"),
         Run::TimedOut => {
             return Err(Stopped::Baseline(
                 "the unchanged tests ran for 30 minutes".into(),
@@ -757,15 +817,24 @@ pub fn execute(
         say("mutate: there is nothing to mutate");
         return Ok(Vec::new());
     };
+    // Builds the copy as it is, unchanged, to see that it still builds.
+    let still_builds = |done: usize| -> std::result::Result<(), Stopped> {
+        match process::build(&copy, &target_dir, &cargo_arguments, &build_log)? {
+            Ok(_) => Ok(()),
+            Err(failure) => Err(Stopped::Broken(format!(
+                "the copy no longer builds with the code unchanged, after {done} of {} \
+                 mutations, so the changes that did not build say nothing ({}):\n{}",
+                job.mutations.len(),
+                build_log.display(),
+                failure.head
+            ))),
+        }
+    };
     // Rebuild once with the first file rewritten unchanged: the time of one
     // mutation's build.
     job.mirror.touch(&first.file)?;
     let rebuild_started = Instant::now();
-    if process::build(&copy, &target_dir, &cargo_arguments, &build_log)?.is_err() {
-        return Err(Stopped::Baseline(
-            "the tests no longer build unchanged".into(),
-        ));
-    }
+    still_builds(0)?;
     let one = rebuild_started.elapsed() + run_time;
     say(&format!(
         "mutate: {} mutations; one takes about {} (a build of {} and the tests), so about {} in \
@@ -778,6 +847,7 @@ pub fn execute(
     let mut results = Vec::new();
     let total = job.mutations.len();
     let loop_started = Instant::now();
+    let mut unbuilt_in_a_row = 0;
     for (index, mutation) in job.mutations.iter().enumerate() {
         let started_one = Instant::now();
         let original = fs::read(job.mirror.path(&mutation.file))
@@ -797,12 +867,20 @@ pub fn execute(
         let verdict = (|| -> Result<Verdict> {
             let programs = match process::build(&copy, &target_dir, &cargo_arguments, &build_log)? {
                 Ok(programs) => programs,
-                Err(_) => return Ok(Verdict::DidNotBuild),
+                Err(failure) => return Ok(Verdict::DidNotBuild(failure.first_error)),
             };
             Ok(
-                match process::run(&programs, &test_arguments, limit, &test_log)? {
+                match process::run(
+                    &programs,
+                    &test_arguments,
+                    limit,
+                    &test_log,
+                    job.mode,
+                    &mut started_program,
+                )? {
                     Run::Passed => Verdict::NotNoticed,
                     Run::Failed(test) => Verdict::Noticed(test),
+                    Run::FailedAlone(test) => Verdict::NoticedAlone(test),
                     Run::TimedOut => Verdict::TimedOut,
                 },
             )
@@ -824,7 +902,19 @@ pub fn execute(
                 String::new()
             }
         ));
+        let unbuilt = matches!(verdict, Verdict::DidNotBuild(_));
         results.push((mutation.clone(), verdict));
+        unbuilt_in_a_row = if unbuilt { unbuilt_in_a_row + 1 } else { 0 };
+        if unbuilt_in_a_row == UNBUILT_IN_A_ROW {
+            still_builds(done)?;
+            unbuilt_in_a_row = 0;
+        }
+    }
+    if results
+        .iter()
+        .any(|(_, verdict)| matches!(verdict, Verdict::DidNotBuild(_)))
+    {
+        still_builds(total)?;
     }
     say(&format!(
         "mutate: done in {}",
@@ -880,11 +970,28 @@ pub fn main(args: &[&str]) -> ExitCode {
         Ok(target) => target,
         Err(message) => return usage(&message),
     };
-    match plan_and_run(&root, &options, &target, visible) {
-        Ok(()) => ExitCode::SUCCESS,
+    let place = Place {
+        target: root.join(COPY[0]),
+        copy: COPY
+            .iter()
+            .fold(root.to_path_buf(), |path, part| path.join(part)),
+        git: true,
+    };
+    match plan_and_run(&root, &options, &target, visible, &place, &mut |line| {
+        say(line)
+    }) {
+        Ok(_) => ExitCode::SUCCESS,
         Err(Stopped::Baseline(message)) => {
             eprintln!("mutate: stopped before mutating: {message}");
             ExitCode::FAILURE
+        }
+        Err(Stopped::Broken(message)) => {
+            eprintln!("mutate: stopped: {message}");
+            ExitCode::FAILURE
+        }
+        Err(Stopped::Held(message)) => {
+            eprintln!("mutate: not started: {message}");
+            ExitCode::from(USAGE_EXIT)
         }
         Err(Stopped::Error(message)) => {
             eprintln!("mutate: {message}");
@@ -916,12 +1023,27 @@ fn chosen(root: &Path, options: &Options, target: &Target) -> Result<Vec<Mutatio
     })
 }
 
+/// Where a run keeps its copy.
+struct Place {
+    /// The `target` folder the copy lies in.
+    target: PathBuf,
+    /// The copy; its lock is the file `lock` next to it.
+    copy: PathBuf,
+    /// Whether the copy is made a git repository.
+    git: bool,
+}
+
+/// Plans the mutations of `target` in the source `root`, of which
+/// `visible` are the files the copy holds, and runs them in `place`,
+/// holding its lock, reporting through `say`. Returns what became of each.
 fn plan_and_run(
     root: &Path,
     options: &Options,
     target: &Target,
     visible: Vec<String>,
-) -> std::result::Result<(), Stopped> {
+    place: &Place,
+    say: &mut dyn FnMut(&str),
+) -> std::result::Result<Vec<(Mutation, Verdict)>, Stopped> {
     let mutations = chosen(root, options, target)?;
     say(&format!(
         "mutate: {} mutations in {} ({} file{}){}",
@@ -945,28 +1067,42 @@ fn plan_and_run(
         for (index, mutation) in mutations.iter().enumerate() {
             say(&format!("[{}] {}", index + 1, describe(mutation)));
         }
-        return Ok(());
+        return Ok(Vec::new());
     }
     let files: Vec<String> = visible
         .into_iter()
         .filter(|file| !file.ends_with('/'))
         .collect();
+    let mirror = Mirror::new(root, &place.target, &place.copy)?;
+    let lock_path = place
+        .copy
+        .parent()
+        .ok_or_else(|| Stopped::Error("the copy has no folder above it".into()))?
+        .join("lock");
+    let lock = Lock::take(&lock_path, say).map_err(|refused| match refused {
+        lock::Refused::Held(message) => Stopped::Held(message),
+        lock::Refused::Error(message) => Stopped::Error(message),
+    })?;
+    if options.mode == Mode::StopAtFirstFailure {
+        say(
+            "mutate: --stop-at-first-failure: a test program is killed at the first test it \
+             names as failed, which is then run alone to confirm; faster, but it stops tests \
+             mid-way, so do not use it with tests that leave files or other state behind",
+        );
+    }
     let job = Job {
-        mirror: Mirror::new(
-            root,
-            &COPY
-                .iter()
-                .fold(root.to_path_buf(), |path, part| path.join(part)),
-        )?,
+        mirror,
         files,
-        git: true,
+        git: place.git,
         mutations: &mutations,
         tests: target.tests.clone(),
         timeout: options.timeout,
+        mode: options.mode,
+        lock: Some(&lock),
     };
-    let results = execute(&job, &mut |line| say(line))?;
+    let results = execute(&job, say)?;
     for line in summary(&results) {
         say(&line);
     }
-    Ok(())
+    Ok(results)
 }

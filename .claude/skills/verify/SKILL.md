@@ -12,11 +12,16 @@ description: Prove a change works and collect the evidence a pull request needs.
    `cargo xtask mutate --file <path>` (add `--test "<cargo test arguments>"`
    when the tests are not the package's own, `--lines <a>-<b>` for the new
    lines), not a script of your own: it works in a copy, so the working
-   tree is never left broken. Keep the output.
+   tree is never left broken. Keep the output. It cannot drop one condition
+   of several, remove a call or a `match` arm, narrow a range, swap
+   arguments or change `&`, `|`, `^` or `%`; make those breaks by hand, in a
+   scratch copy, never in the working tree. It does not run doc tests, and
+   code no test build compiles always comes back as not noticed.
    *Check:* the failure is the one the change is meant to fix, not a
    compile error or a typo; for a mutation run, every change it lists as
    NOT NOTICED is either covered by a new test or named in the pull
-   request with the reason it stays.
+   request with the reason it stays, and each "noticed by X" where X does
+   not run the changed code has had a second look.
 
 2. **Show it passes with the change.**
    *Check:* the same test, the same command, now passing.
@@ -52,3 +57,6 @@ description: Prove a change works and collect the evidence a pull request needs.
 | A check fails only on the code host | Read that job's log for the failing step. Do not rerun and hope |
 | A test passes sometimes | Treat it as a bug. Find the cause or delete the test |
 | `cargo xtask mutate` stops before mutating | The tests fail or do not build with the code unchanged, in its copy. Fix that first; the log it names is in `target/mutate/repo/target` |
+| `cargo xtask mutate` stops: the copy no longer builds unchanged | Something in the copy breaks from one build to the next, such as a build script. The first lines of the error are in its message; fix that, then run again |
+| `cargo xtask mutate` is not started: another run holds the lock | Wait for that run to end. A lock left by a killed run is taken over on its own; only a lock that names no run needs removing by hand |
+| `cargo xtask mutate` refuses a link | Remove the link it names (under `target/mutate`), then run again |

@@ -1,5 +1,6 @@
-//! Building the tests in the copy and running them, with a time limit that
-//! kills a test run and every process it started.
+//! Building the tests in the copy and running them, to their end or, on the
+//! fast path, to their first failure, with a time limit that kills a test
+//! run and every process it started.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -155,16 +156,44 @@ pub fn test_programs(json_lines: &str) -> Vec<TestProgram> {
     programs
 }
 
+/// Why a build failed, from what cargo printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildFailure {
+    /// The first line that starts with `error`, or the last line if none
+    /// does.
+    pub first_error: String,
+    /// The first lines of the output from that line on.
+    pub head: String,
+}
+
+/// How many lines of a build's error [`BuildFailure::head`] keeps.
+const HEAD_LINES: usize = 15;
+
+/// The [`BuildFailure`] in what cargo printed to its error output.
+pub fn build_failure(output: &str) -> BuildFailure {
+    let lines: Vec<&str> = output.lines().collect();
+    match lines.iter().position(|line| line.starts_with("error")) {
+        Some(first) => BuildFailure {
+            first_error: lines[first].trim_end().to_string(),
+            head: lines[first..lines.len().min(first + HEAD_LINES)].join("\n"),
+        },
+        None => BuildFailure {
+            first_error: lines.last().map_or("", |line| line.trim_end()).to_string(),
+            head: last_lines(output, HEAD_LINES),
+        },
+    }
+}
+
 /// Builds the tests with `cargo test --no-run <cargo_arguments>` in
 /// `folder`, with build output in `target_dir`, writing what cargo printed
-/// about the build to `log`. Returns the test programs, or `Err` with the
-/// log's last lines if the build failed.
+/// about the build to `log`. Returns the test programs, or `Err` with why
+/// the build failed.
 pub fn build(
     folder: &Path,
     target_dir: &Path,
     cargo_arguments: &[String],
     log: &Path,
-) -> Result<std::result::Result<Vec<TestProgram>, String>> {
+) -> Result<std::result::Result<Vec<TestProgram>, BuildFailure>> {
     let output = cargo_command(folder, target_dir)
         .args([
             "test",
@@ -180,10 +209,7 @@ pub fn build(
     if output.status.success() {
         Ok(Ok(test_programs(&String::from_utf8_lossy(&output.stdout))))
     } else {
-        Ok(Err(last_lines(
-            &String::from_utf8_lossy(&output.stderr),
-            15,
-        )))
+        Ok(Err(build_failure(&String::from_utf8_lossy(&output.stderr))))
     }
 }
 
@@ -205,12 +231,27 @@ pub fn last_lines(text: &str, count: usize) -> String {
 /// How a test run ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Run {
-    /// Every test program passed.
+    /// Every test program ran to its end and passed.
     Passed,
-    /// A test program failed; with the first failing test it named.
+    /// A test program ran to its end and exited with a failure status; with
+    /// the first failing test its output named.
     Failed(Option<String>),
+    /// The fast path only: a test program was stopped at the first test it
+    /// named as failed, and that test, run alone to its end, failed too.
+    FailedAlone(String),
     /// The run took longer than it was allowed.
     TimedOut,
+}
+
+/// When a run of a test program may end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// Each test program runs to its end; its exit status is the verdict.
+    #[default]
+    ToTheEnd,
+    /// The fast path: a test program is killed as soon as its output names
+    /// a failed test, which is then run alone to confirm it.
+    StopAtFirstFailure,
 }
 
 /// The first test libtest reported as failed in `output`.
@@ -223,69 +264,163 @@ pub fn first_failure(output: &str) -> Option<String> {
     })
 }
 
-/// Runs each test program in turn with `arguments`, in its package's
-/// folder, writing its output to `log`, and stops at the first test that
-/// fails: as soon as the program reports it, the program is killed. The
-/// whole run may take `limit`; past it, the program running is killed with
-/// every process it started.
-pub fn run(
-    programs: &[TestProgram],
+/// The options of libtest that take a value as the next argument.
+const LIBTEST_VALUE_OPTIONS: [&str; 7] = [
+    "--skip",
+    "--test-threads",
+    "--logfile",
+    "--format",
+    "--color",
+    "-Z",
+    "--shuffle-seed",
+];
+
+/// The arguments that run only the test `test` of a program run with
+/// `arguments`: its options (`--ignored`, `--skip <name>` and so on) kept,
+/// its test name filters left out, then `--exact` and the name.
+pub fn alone_arguments(arguments: &[String], test: &str) -> Vec<String> {
+    let mut alone = Vec::new();
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        if LIBTEST_VALUE_OPTIONS.contains(&word.as_str()) {
+            alone.push(word.clone());
+            alone.extend(words.next().cloned());
+        } else if word.starts_with('-') {
+            alone.push(word.clone());
+        }
+    }
+    if !alone.iter().any(|word| word == "--exact") {
+        alone.push("--exact".into());
+    }
+    alone.push(test.to_string());
+    alone
+}
+
+/// What a run tells, each time a test program starts and ends: its process
+/// id and program once it runs, `None` once it is gone.
+pub type Started<'a> = &'a mut dyn FnMut(Option<(u32, &Path)>);
+
+/// How one run of one test program ended.
+enum Ended {
+    /// It exited; whether with success.
+    Exited(bool),
+    /// It was killed when its output named this test as failed.
+    StoppedAt(String),
+    /// It was killed at the deadline.
+    TimedOut,
+}
+
+/// Runs `program` with `arguments` in its package's folder, writing its
+/// output to `log`, until it exits or `deadline`; with `stop_early`, also
+/// until its output names a failed test. Tells `started` the process id
+/// once it runs and `None` once it is gone.
+fn run_one(
+    program: &TestProgram,
     arguments: &[String],
-    limit: Duration,
+    deadline: Instant,
     log: &Path,
-) -> Result<Run> {
-    let deadline = Instant::now() + limit;
-    for program in programs {
-        let file = File::create(log)
-            .map_err(|error| format!("could not write {}: {error}", log.display()))?;
-        let copy = file
-            .try_clone()
-            .map_err(|error| format!("could not write {}: {error}", log.display()))?;
-        let mut child = Command::new(&program.path)
-            .args(arguments)
-            .current_dir(&program.folder)
-            .env("CARGO_MANIFEST_DIR", &program.folder)
-            .stdin(Stdio::null())
-            .stdout(file)
-            .stderr(copy)
-            .spawn()
-            .map_err(|error| format!("could not start {}: {error}", program.path.display()))?;
-        // How much of the log has been read for a failure.
-        let mut seen = 0;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() >= deadline => {
-                    kill_tree(&mut child);
-                    return Ok(Run::TimedOut);
-                }
-                Ok(None) => {
-                    // libtest names each test as it finishes, so the first
-                    // failure ends the run without waiting for the slowest
-                    // test.
+    stop_early: bool,
+    started: Started<'_>,
+) -> Result<Ended> {
+    let file =
+        File::create(log).map_err(|error| format!("could not write {}: {error}", log.display()))?;
+    let copy = file
+        .try_clone()
+        .map_err(|error| format!("could not write {}: {error}", log.display()))?;
+    let mut child = Command::new(&program.path)
+        .args(arguments)
+        .current_dir(&program.folder)
+        .env("CARGO_MANIFEST_DIR", &program.folder)
+        .stdin(Stdio::null())
+        .stdout(file)
+        .stderr(copy)
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", program.path.display()))?;
+    started(Some((child.id(), &program.path)));
+    // How much of the log has been read for a failure.
+    let mut seen = 0;
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(Ended::Exited(status.success())),
+            Ok(None) if Instant::now() >= deadline => {
+                kill_tree(&mut child);
+                break Ok(Ended::TimedOut);
+            }
+            Ok(None) => {
+                if stop_early {
                     let length = fs::metadata(log).map_or(0, |data| data.len());
                     if length != seen {
                         seen = length;
                         let output = fs::read_to_string(log).unwrap_or_default();
                         if let Some(test) = first_failure(&output) {
                             kill_tree(&mut child);
-                            return Ok(Run::Failed(Some(test)));
+                            break Ok(Ended::StoppedAt(test));
                         }
                     }
-                    thread::sleep(Duration::from_millis(10));
                 }
-                Err(error) => {
-                    kill_tree(&mut child);
-                    return Err(format!(
-                        "could not wait for {}: {error}",
-                        program.path.display()
-                    ));
-                }
+                thread::sleep(Duration::from_millis(10));
             }
+            Err(error) => {
+                kill_tree(&mut child);
+                break Err(format!(
+                    "could not wait for {}: {error}",
+                    program.path.display()
+                ));
+            }
+        }
+    };
+    started(None);
+    ended
+}
+
+/// Runs each test program in turn with `arguments`, in its package's
+/// folder, writing its output to `log`, and stops at the first that fails.
+///
+/// With [`Mode::ToTheEnd`] a program fails only when it ran to its end and
+/// exited with a failure status; the failed test's name is read from its
+/// output only to name it. With [`Mode::StopAtFirstFailure`] a program is
+/// killed as soon as its output names a failed test; that test is then run
+/// alone (`--exact`) to its end, and only a failure status counts. If it
+/// passes alone, the whole program runs again to its end and its status
+/// counts.
+///
+/// Each program run may take `limit` (the confirming runs get it again);
+/// past it, the program is killed with every process it started. `started`
+/// is told the process id of each program run once it runs, and `None`
+/// once it is gone.
+pub fn run(
+    programs: &[TestProgram],
+    arguments: &[String],
+    limit: Duration,
+    log: &Path,
+    mode: Mode,
+    started: Started<'_>,
+) -> Result<Run> {
+    let deadline = Instant::now() + limit;
+    let stop_early = mode == Mode::StopAtFirstFailure;
+    let failed =
+        |log: &Path| Run::Failed(first_failure(&fs::read_to_string(log).unwrap_or_default()));
+    for program in programs {
+        let test = match run_one(program, arguments, deadline, log, stop_early, started)? {
+            Ended::Exited(true) => continue,
+            Ended::Exited(false) => return Ok(failed(log)),
+            Ended::TimedOut => return Ok(Run::TimedOut),
+            Ended::StoppedAt(test) => test,
         };
-        if !status.success() {
-            let output = fs::read_to_string(log).unwrap_or_default();
-            return Ok(Run::Failed(first_failure(&output)));
+        // Confirm the early stop: the test alone, to its end.
+        let alone = alone_arguments(arguments, &test);
+        let deadline = Instant::now() + limit;
+        match run_one(program, &alone, deadline, log, false, started)? {
+            Ended::Exited(false) => return Ok(Run::FailedAlone(test)),
+            Ended::TimedOut => return Ok(Run::TimedOut),
+            Ended::Exited(true) | Ended::StoppedAt(_) => {}
+        }
+        // It passed alone: the whole program, to its end, decides.
+        let deadline = Instant::now() + limit;
+        match run_one(program, arguments, deadline, log, false, started)? {
+            Ended::Exited(true) | Ended::StoppedAt(_) => {}
+            Ended::Exited(false) => return Ok(failed(log)),
+            Ended::TimedOut => return Ok(Run::TimedOut),
         }
     }
     Ok(Run::Passed)
@@ -293,20 +428,26 @@ pub fn run(
 
 /// Kills `child` and every process it started, then waits for it.
 fn kill_tree(child: &mut Child) {
+    stop_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Kills the process `pid` and every process it started: on Windows with
+/// `taskkill /F /T`; elsewhere every descendant, found through `pgrep -P`
+/// one generation at a time, then all killed at once.
+pub fn stop_tree(pid: u32) {
     #[cfg(windows)]
     {
-        // `/T` takes the processes it started with it.
         let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
+            .args(["/F", "/T", "/PID", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
     #[cfg(unix)]
     {
-        // Every descendant, found through `pgrep -P` one generation at a
-        // time, then all killed at once.
-        let mut pids = vec![child.id().to_string()];
+        let mut pids = vec![pid.to_string()];
         let mut next = 0;
         while next < pids.len() {
             if let Ok(output) = Command::new("pgrep").args(["-P", &pids[next]]).output() {
@@ -325,6 +466,80 @@ fn kill_tree(child: &mut Child) {
             .stderr(Stdio::null())
             .status();
     }
-    let _ = child.kill();
-    let _ = child.wait();
+}
+
+/// The name of the program the running process `pid` runs, or `None` when
+/// no process has that id; `Err` when it cannot tell. On Windows it asks
+/// `tasklist`; on Linux it reads `/proc/<pid>/stat` (a process that ended
+/// but was not waited for does not count) and `/proc/<pid>/comm` (a name
+/// cut to 15 bytes); elsewhere it asks `kill -0`, which gives no name (an
+/// empty one).
+pub fn running(pid: u32) -> Result<Option<String>> {
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("could not start tasklist: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("tasklist failed ({})", output.status));
+        }
+        // `"name.exe","1234","Console","1","10,000 K"`, or a line saying no
+        // task matches.
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<&str> = line.trim().split("\",\"").collect();
+                (fields.len() > 1 && fields[1] == pid.to_string())
+                    .then(|| fields[0].trim_start_matches('"').to_string())
+            }))
+    }
+    #[cfg(unix)]
+    {
+        if Path::new("/proc/self").exists() {
+            // A process that has ended but not been waited for (state `Z`)
+            // no longer runs.
+            let ended = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| Some(stat[stat.rfind(')')? + 1..].trim_start().starts_with('Z')))
+                .unwrap_or(true);
+            if ended {
+                return Ok(None);
+            }
+            return Ok(fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|name| name.trim_end().to_string()));
+        }
+        let status = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| format!("could not start kill: {error}"))?;
+        Ok(status.success().then(String::new))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        Err("cannot tell which processes run on this platform".into())
+    }
+}
+
+/// Whether `running`, a name [`running`] gave, can be the program named
+/// `recorded` (a file name, with or without `.exe`): the same name without
+/// `.exe`, ignoring case, or the 15-byte start Linux keeps of it. An empty
+/// name, which says nothing, can be any program.
+pub fn same_program(recorded: &str, running: &str) -> bool {
+    let plain = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        lower
+            .strip_suffix(".exe")
+            .map_or(lower.clone(), str::to_string)
+    };
+    let (recorded, running) = (plain(recorded), plain(running));
+    running.is_empty()
+        || recorded == running
+        || (running.len() >= 15 && recorded.starts_with(&running))
 }

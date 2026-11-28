@@ -81,11 +81,13 @@ tasks:
           reproducible kernel file, boot scenarios (not the text checks)
   mutate (--package <name> | --file <path>) [--test \"<cargo test arguments>\"]
           [--only <kind>,...] [--lines <a>-<b>] [--limit <n> [--seed <n>]]
-          [--timeout <seconds>] [--list]
+          [--timeout <seconds>] [--stop-at-first-failure] [--list]
           break the code in small ways, one at a time, in a copy of the
-          repository under target/mutate, run the tests on each, and report
-          each change no test noticed; kinds: compare, arith, method, logic,
-          bool, not, int, shift, guard, return
+          repository under target/mutate, run the tests on each to their
+          end, and report each change no test noticed; kinds: compare,
+          arith, method, logic, bool, not, int, shift, guard, return;
+          --stop-at-first-failure is faster but stops tests mid-way: not for
+          tests that leave files or other state behind
 
 code host tasks (need gh, GitHub's command-line tool):
   issue-list [--label <name>]
