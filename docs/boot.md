@@ -69,7 +69,12 @@ The boot stage then does eight things:
    the firmware left `CR0.WP` in: whether read-only pages also refuse
    writes from the most privileged code, which the boot stage and the
    kernel run as, so the kernel's read-only pages included (the boot
-   stage only reports it). Then it prints a line on the firmware's
+   stage only reports it). The same tables also hold the map of all
+   physical memory (see "The map of physical memory" below), checked on
+   its own and by reading the kernel's pages through it, which prints
+   `BISMUTH PHYSICAL MAP base=0xffff800000000000 reach=256MiB blocks=128
+   tables=2 sum=0x2c79818b343d0424` (QEMU with 256 MiB; the sum is the
+   `COPIED` line's). Then it prints a line on the firmware's
    console, to show the firmware still works under the new tables.
    Anything that goes wrong gets a line starting `BISMUTH KERNEL MAP
    ERROR:` instead: 5-level paging is on, the processor cannot mark pages
@@ -79,7 +84,8 @@ The boot stage then does eight things:
    segment, the stack or the hand-off window, a page of a segment, of the
    stack or of the window is missing or has the wrong frame or
    permissions, the guard page below the stack is mapped, or the bytes
-   read back differ.
+   read back differ. A failure of the map of physical memory gets a line
+   of its own, starting `BISMUTH PHYSICAL MAP ERROR:`.
 6. **Leaves the firmware.** It reads the firmware's memory map and tells
    the firmware to step aside (see "Leaving the firmware" below), turns
    interrupts off, and writes `BISMUTH FIRMWARE LEFT descriptors=102
@@ -95,13 +101,15 @@ The boot stage then does eight things:
    the firmware returned one.
 7. **Builds the hand-off structure.** From the saved map it writes
    Bismuth's own memory map into the hand-off window, with the kernel's
-   segments, its stack and its table frames marked as the kernel's (see
+   segments, its stack and its table frames marked as the kernel's, and
+   where the map of physical memory starts and how far it reaches (see
    "The hand-off" below and `docs/handoff.md`). If the hand-off library
    refuses, it writes a line starting `BISMUTH HANDOFF ERROR:` instead:
    a firmware descriptor (named by its start) is unaligned, ends past
    2^52 or overlaps another, a range of the kernel's is not wholly the
-   boot stage's memory, the working space is full, or the structure
-   needs more bytes than the window has.
+   boot stage's memory, the working space is full, the structure
+   needs more bytes than the window has, the map's fields break its
+   rules, or the final memory map lists memory past the map's reach.
 8. **Jumps to the kernel.** It writes `BISMUTH KERNEL JUMP
    entry=0xffffffff800013a0 stack=0xffffffff80000000
    handoff=0xffffffff7ffe0000` on the serial port (the entry point is an
@@ -110,8 +118,11 @@ The boot stage then does eight things:
    address in `rdi` and jumps to the entry point. The kernel loads its
    own processor tables and prints `BISMUTH KERNEL TABLES OK`
    (`docs/kernel.md`), reads the structure, prints `BISMUTH KERNEL MEMORY
-   regions=41 usable=52425 kernel=99` (the numbers are an example) and
-   `BISMUTH KERNEL OK` on the serial port, and stops.
+   regions=41 usable=52425 kernel=101` (the numbers are an example),
+   checks the map of physical memory from its own side and prints
+   `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
+   frame=65093` (QEMU with 256 MiB), then `BISMUTH KERNEL OK` on the
+   serial port, and stops.
 
 Each failure gets its own line, and then the boot stage stops, putting the
 processor to sleep in a loop, because it is the only thing running. There
@@ -199,12 +210,15 @@ Once boot services have ended, the boot stage builds the hand-off
 structure (`docs/handoff.md`) with the `handoff` library, from the saved
 map, in `boot/src/handoff.rs`: every firmware descriptor, stepping by the
 entry size the firmware states, then the kernel's own ranges set aside:
-each segment's pages, the stack's 16 pages and the whole block of 54
-table frames. It writes the structure into the hand-off window's pages,
+each segment's pages, the stack's 16 pages and the whole block of table
+frames: 54 for the kernel's addresses and those the map of physical
+memory took (two under QEMU with 256 MiB). It also records the map's
+base and reach. It writes the structure into the hand-off window's pages,
 allocated before the map was read, and never writes them again. Any
 refusal stops the boot with a `BISMUTH HANDOFF ERROR:` line. The test
 build with the `damage-handoff` feature also damages the structure's
-marker once it is written, for the boot test.
+marker once it is written, and the one with `damage-physical-map` moves
+the map's base 4 KiB off 2 MiB, for the boot test.
 
 ### How the kernel is entered
 
@@ -229,7 +243,11 @@ relies on all of it, and must not rely on anything not listed.
   stack faults instead of overwriting other memory. The hand-off window
   is 8 pages (32 KiB) at `0xFFFF_FFFF_7FFE_0000` up to
   `0xFFFF_FFFF_7FFE_8000`, read-only, not executable; the pages between
-  it and the guard page are not mapped. The firmware's
+  it and the guard page are not mapped. All physical memory the kernel
+  may use is mapped at `0xFFFF_8000_0000_0000` plus its physical
+  address, read and write, not executable, as far as the reach the
+  hand-off structure gives (see "The map of physical memory" below). The
+  firmware's
   mappings are all still there in the lower half, the boot stage's
   among them, but the kernel must not rely on them: they go once the
   kernel has its own tables.
@@ -244,10 +262,11 @@ relies on all of it, and must not rely on anything not listed.
   back, but the processor still reads all of it.
   The kernel must not reuse it until it runs on tables of its own and has
   loaded descriptor and interrupt tables of its own. The kernel's
-  segments, its stack, the frames of the new tables, the hand-off
-  structure's pages, its working space and the memory map's buffer are
-  loader data, which nothing else will take; the hand-off structure lists
-  the first three as the kernel's and the rest as loader memory.
+  segments, its stack, the frames of the new tables (the map of physical
+  memory's among them), the hand-off structure's pages, its working
+  space and the memory map's buffers are loader data, which nothing else
+  will take; the hand-off structure lists the first three as the
+  kernel's and the rest as loader memory.
 - **`IA32_EFER.NXE`:** on. The tables mark pages that may not run code
   with a bit that is reserved, and faults, while it is off. The boot
   stage turns it on if the firmware has not.
@@ -315,9 +334,12 @@ prints `BISMUTH KERNEL HANDOFF ERROR:` and what is wrong (for example
 `the marker is wrong`) and stops the same way; otherwise it prints
 `BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`: the
 number of regions, the reader's sum of usable pages, and the sum of the
-pages of the kernel's own kind. The rest of the list it does not check:
-a broken mapping or a missing `NXE` makes it fault instead, and the boot
-stage's own checks come first.
+pages of the kernel's own kind. A structure of version 1.0, which has no
+physical map, is refused with `BISMUTH KERNEL HANDOFF ERROR: version 1.0
+has no physical map`. Then it checks the map of physical memory from its
+own side (`docs/kernel.md`, "The map of physical memory"). The rest of
+the list it does not check: a broken mapping or a missing `NXE` makes it
+fault instead, and the boot stage's own checks come first.
 
 The stack cannot meet a kernel segment: its top is the lowest address a
 segment may start at, the placement rules refuse a segment below it or
@@ -367,17 +389,20 @@ nothing. So the boot stage builds new tables:
    only as the segment's flags say. These tables are built by the
    `paging` library (`bismuth-paging`). If entry 511 were already used,
    the boot stage stops, rather than share it with the firmware.
-3. It loads the new top-level table into CR3.
+3. It adds the map of physical memory under entry 256, which the firmware
+   also leaves empty (see "The map of physical memory" below).
+4. It loads the new top-level table into CR3.
 
 Before mapping it checks that the processor uses 4-level paging, which is
 all the library builds, and that it can mark pages no-execute, and turns
 that feature on if the firmware has not, because the library marks pages
 that may not run code with a bit the processor otherwise treats as an
 error. The memory for
-the tables comes from the firmware in one block, enough for any kernel the
-placement rules accept, the stack and the hand-off window: 54 frames, of
-which today's kernel, its stack and the window need six (the window
-shares the stack's tables).
+the tables comes from the firmware in one block: 54 frames, enough for
+any kernel the placement rules accept, the stack and the hand-off window,
+of which today's kernel, its stack and the window need six (the window
+shares the stack's tables), and then the frames the map of physical
+memory needs, counted from the memory map.
 
 **What the `PLACED` line proves.** Each page of each segment is looked up
 in the tables the processor is using (the address read back from CR3, so
@@ -395,7 +420,106 @@ writes: the firmware decides that for now (`wp=1` means it does). It does not sh
 ready to start: the firmware still owns the machine, and the tables still
 hold all of its mappings, which the kernel will replace with its own. And
 it looks only at the kernel's own pages, so it does not show that nothing
-else is mapped in the kernel's half of the address range.
+else is mapped in the kernel's half of the address range; the map of
+physical memory has a check of its own, below.
+
+### The map of physical memory
+
+The kernel reaches physical memory through a permanent map
+(`docs/decisions.md`): all the memory it may use is always visible at
+`0xFFFF_8000_0000_0000`, the start of the kernel's half, plus its physical
+address, so reaching a physical address is one addition. The map lives
+under top-level entry 256, which covers 512 GiB, and is made of 2 MiB
+pages, readable and writable, never executable. The boot stage builds it
+in `boot/src/physical.rs`, with the `paging` library's 2 MiB mapping,
+before it leaves the firmware, and the kernel learns where it is from the
+hand-off structure (`docs/handoff.md`).
+
+**What it covers.** Every 2 MiB block that overlaps a descriptor of the
+firmware's memory map whose type is memory the kernel may read or write:
+UEFI types 1 to 7, 9 and 10 (UEFI 2.10, section 7.2), that is loader code
+and data, boot-services code and data, runtime-services code and data,
+conventional memory, ACPI reclaimable memory and ACPI NVS. In the
+hand-off's terms those are the kinds usable, kernel, boot services,
+loader, firmware runtime, ACPI reclaimable and ACPI preserved; the boot
+stage and the hand-off library use the one rule, `Kind::in_physical_map`,
+so they cannot disagree. Left out:
+
+| Type | Number | Why it is left out |
+|---|---|---|
+| `EfiReservedMemoryType` | 0 | Not memory to use. Firmware lists device windows this way: QEMU's PCI Express configuration window (256 MiB at 0xE000_0000) and its 12 GiB reserved range at 1012 GiB |
+| `EfiUnusableMemory` | 8 | The firmware found errors in it |
+| `EfiMemoryMappedIO`, `EfiMemoryMappedIOPortSpace` | 11, 12 | Device registers, not memory; drivers will map them themselves |
+| `EfiPalCode` | 13 | Processor firmware (Itanium) |
+| `EfiPersistentMemory` | 14 | A storage-like device, which will get a mapping of its own |
+| `EfiUnacceptedMemoryType` | 15 | Must not be touched before it is accepted |
+| Any other number, and memory marked `EFI_MEMORY_SP` | | Not known to be memory the kernel may use; specific-purpose memory is read as reserved |
+
+Because the map is made of 2 MiB blocks, a covered block can also hold
+bytes that are not memory: block 0, for example, holds the legacy hole
+from 640 KiB to 1 MiB, which QEMU's firmware does not list. The map's
+*reach* is the end of the last covered block: physical addresses below it
+are in range, but a 2 MiB block below it that no covered descriptor
+touches is left out, so reading it faults. With 256 MiB QEMU has none;
+with 5 GiB the 2 GiB below 4 GiB hold no memory and are left out.
+
+**How it is built.** Inside the step that builds the kernel's tables
+(step 5 above), while boot services still run:
+
+1. It reads the memory map (into a buffer of its own, loader data) and
+   works out the reach and the tables: one directory per gigabyte that
+   holds covered memory, and one directory-pointer table. It stops with
+   `BISMUTH PHYSICAL MAP ERROR: memory at <start> reaches past 512 GiB` if
+   covered memory reaches past what one top-level entry maps, and with
+   `the memory map lists no memory` if there is none. Memory that is left
+   out may lie anywhere.
+2. It takes the frames for those tables in the same block as the kernel's
+   tables, then allocates the stack and the hand-off window. Each
+   allocation changes the memory map, so it reads the map again after the
+   last one, and stops (`the memory map grew to need ... tables`) if it
+   now needs more tables than it took.
+3. It stops (`top-level entry 256 is already used`) if the firmware's
+   top-level table uses entry 256, and otherwise maps every covered block
+   from the second reading, runs of neighbouring blocks in one call.
+4. After the switch to the new tables it checks the map in the tables in
+   use, with code separate from the code that built it, going descriptor
+   by descriptor rather than block by block: the first and last byte of
+   every 2 MiB of every covered descriptor must reach itself, readable and
+   writable, not executable; every 2 MiB of every left-out descriptor
+   below 512 GiB must be missing unless a covered descriptor shares it;
+   every mapped 2 MiB up to the end of the reach's gigabyte must hold
+   covered memory and lie below the reach; and the tables taken must be
+   exactly the count from step 1, so there is no last-level table under
+   the map and no directory beyond those gigabytes. Then it reads every
+   page of the kernel's copy through the map; their sum must be the
+   copy's.
+5. It prints `BISMUTH PHYSICAL MAP base=<base> reach=<n>MiB blocks=<n>
+   tables=<n> sum=<sum>`.
+
+Under QEMU with 256 MiB the line is `BISMUTH PHYSICAL MAP
+base=0xffff800000000000 reach=256MiB blocks=128 tables=2 sum=...`, and
+with 5 GiB `reach=7168MiB blocks=2560 tables=6`. A failure prints
+`BISMUTH PHYSICAL MAP ERROR:` and the reason, then stops like the other
+failures: the memory map could not be read, no frames or a refusal from
+the table builder, a block missing, at the wrong place or with the wrong
+permissions, a block mapped that should not be, a wrong count of tables,
+or a sum that differs.
+
+**A known weakness.** The kernel's read-only code and data are also
+reachable through the map, at their physical addresses, and there they
+are writable: a bug that writes through the map can change the kernel's
+own code. Leaving them out needs smaller pages around the kernel and is a
+later hardening task. Every other covered kind is writable through the
+map too, the boot-services memory that holds the firmware's lower tables
+among it.
+
+**What it does not prove.** The check reads the tables the processor
+uses, but it does not show that the processor refuses to run code from
+the map or faults on a left-out block; the kernel's fault scenarios do
+(`docs/kernel.md`). Beyond the gigabyte of the reach it relies on the
+count of tables rather than looking at every address. And it takes the
+permissions it expects from the same constant the builder uses; the
+kernel's own check, with its own, is what would catch both being wrong.
 
 ### How the file is read
 
@@ -520,11 +644,13 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    with the kernel's `panic-at-entry` feature, which panics as soon as it
    has printed its `MEMORY` line, a second boot stage with the boot
    stage's `damage-handoff` feature, which damages the hand-off
-   structure's marker after writing it, and one more kernel file for each
-   of the kernel's seven `fault-*` features, which make one fault each
-   once the `MEMORY` line is printed.
+   structure's marker after writing it, a third with `damage-physical-map`,
+   which moves the physical map's base in it off 2 MiB, and one more
+   kernel file for each of the kernel's nine `fault-*` features, which
+   make one fault each once the kernel's physical map line is printed.
 2. For each scenario below it lays out a separate disk folder, starts QEMU
-   with UEFI firmware and presents that folder as a FAT disk. No window is
+   with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
+   of memory, or 5 GiB for the two scenarios that say so. No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
 4. The boot stage prints its lines. If anything failed, it then writes to
@@ -540,22 +666,27 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    expected line gives a range, written `[40000..=60000]`, that the printed
    number must fall in. A range written `[usable:40000..=60000]` also
    names the number, and a later expected line's `[=usable]` must then be
-   the same number: that is how the kernel's count is held to the boot
-   stage's. Anything else fails, and the captured output is shown.
+   the same number, and `[=usable+70]` that number plus 70: that is how
+   the kernel's counts are held to the boot stage's. Anything else fails,
+   and the captured output is shown.
    If the firmware reports a processor exception (a line starting `!!!!
    X64 Exception Type`), for example because the kernel faulted, the test
    stops QEMU at once rather than wait for the time limit, since the
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The twenty-one scenarios: the fourteen in the table below, then the
-seven fault scenarios described after it. "Started" stands for the lines
+The twenty-five scenarios: the sixteen in the table below, then the
+nine fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
 `BISMUTH KERNEL COPIED segments=... pages=... sum=...`, matching the pages
 the test lays out from the file itself, then `BISMUTH KERNEL PLACED` with
 the same numbers and each segment's permissions from its flags (`wp=`
-exactly `0` or `1`), then the firmware console's `Bismuth kernel addresses
+exactly `0` or `1`), then `BISMUTH PHYSICAL MAP base=0xffff800000000000
+reach=256MiB blocks=128 tables=2 sum=...` with exactly those figures (QEMU
+lists memory from 0 to 256 MiB with nothing left out at 2 MiB, so 128
+blocks in one directory) and the `COPIED` sum, then the firmware
+console's `Bismuth kernel addresses
 checked.`, then `BISMUTH FIRMWARE LEFT descriptors=... usable=... bs=0`
 with from 1 to 512 descriptors and from 40000 to 60000 usable pages (QEMU
 is given 256 MiB, 65536 pages, of which the firmware and the boot stage
@@ -569,8 +700,12 @@ descriptors merge to 41), exactly the usable pages of the `FIRMWARE LEFT`
 line of the same boot (counted by the boot stage from the firmware's
 map, and summed by the kernel from the structure the boot stage built),
 and as the kernel's own exactly the file's segment pages as the test lays
-them out, plus the stack's 16 pages and the 54 table frames. So the
-usable memory the kernel reports is tied to what QEMU was given.
+them out, plus the stack's 16 pages, the 54 table frames and the map's
+tables of the boot stage's line, then `BISMUTH KERNEL PHYSICAL MAP
+blocks=... tables=... reach=...MiB frame=...` with the same blocks,
+tables and reach as the boot stage's line, counted by the kernel from its
+own side, and a page below 256 MiB. So the usable memory the kernel
+reports is tied to what QEMU was given.
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -586,18 +721,22 @@ usable memory the kernel reports is tied to what QEMU was given.
 | The entry point moved to the start of the read-only segment | `BISMUTH KERNEL PLACE ERROR: entry point not in an executable segment` | 35 |
 | The last segment moved onto the last page of the address range | `BISMUTH KERNEL PLACE ERROR: segment ... uses the last page of the address range`, naming the last segment | 35 |
 | The real kernel file, on a processor without no-execute pages (QEMU's `-cpu qemu64,-nx`) | The `FILE OK` and `COPIED` lines, then `BISMUTH KERNEL MAP ERROR: the processor cannot mark pages no-execute` | 35 |
-| The kernel file built to panic once it has read the hand-off | Started, then `BISMUTH KERNEL PANIC`, and never `BISMUTH KERNEL OK` | 67 |
+| The kernel file built to panic once it has read the hand-off | Started up to the `MEMORY` line, then `BISMUTH KERNEL PANIC`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to damage the hand-off structure's marker | Started up to the `JUMP` line and the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the marker is wrong`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to move the physical map's base off 2 MiB | Started up to the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, then `BISMUTH KERNEL OK` | 65 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
 OK`, which the kernel prints once it has loaded its own tables, right after
-the `JUMP` line and before it reads the hand-off structure. Seven more
+the `JUMP` line and before it reads the hand-off structure. Nine more
 scenarios, one per deliberate fault, follow these: each is started up to
-the `MEMORY` line, then expects the kernel's own `FAULT` line; they are
-described in `docs/kernel.md`.
+the kernel's physical map line, then expects the kernel's own `FAULT`
+line; they are described in `docs/kernel.md`. The 5 GiB boots take about
+2 s each without hardware acceleration on the development machine, against
+1.5 s for 256 MiB; they were not timed on the code host's machines.
 
-The `qemu-exit`, `damage-handoff`, `panic-at-entry` and `fault-*` features
-are off in normal builds. On a real PC nothing
+The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
+`panic-at-entry` and `fault-*` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage
@@ -642,8 +781,10 @@ there cite.
 The address table layouts in `paging/src/lib.rs` follow the Intel 64 and
 IA-32 Architectures Software Developer's Manual, volume 3A, chapter 4
 "Paging" (sections "4-Level Paging and 5-Level Paging" and "Access
-Rights"), and the AMD64 Architecture Programmer's Manual, volume 2,
-chapter 5. The registers in `boot/src/cpu.rs` (CR0, CR3, CR4 and
+Rights", and for 2 MiB pages the table "Format of a Page-Directory Entry
+that Maps a 2-MByte Page"), and the AMD64 Architecture Programmer's
+Manual, volume 2, chapter 5. The memory types the map of physical memory
+covers are UEFI 2.10, section 7.2. The registers in `boot/src/cpu.rs` (CR0, CR3, CR4 and
 `IA32_EFER`) follow the same Intel manual, volume 3A, chapter 2, sections
 "Control Registers" and "Extended Feature Enable Register", and the AMD
 manual, volume 2, chapter 3, section "System-Control Registers"; the

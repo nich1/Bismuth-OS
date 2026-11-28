@@ -36,16 +36,30 @@ rely on any type's layout. It writes and reads each field at its offset
 with safe code, the way the ELF reader reads a file, and checks every
 offset against the length of the bytes first.
 
-**The header,** 24 bytes in version 1.0:
+**The header,** 40 bytes in version 1.1, which the boot stage writes;
+version 1.0 had the first 24:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Marker: the ASCII bytes `BISMHAND` |
 | 8 | 2 | Major version: 1 |
-| 10 | 2 | Minor version: 0 |
+| 10 | 2 | Minor version: 1 (0 for version 1.0) |
 | 12 | 4 | Total length of the structure in bytes, header included |
-| 16 | 4 | Header size in bytes: where the region list starts (24) |
+| 16 | 4 | Header size in bytes: where the region list starts (40; 24 in version 1.0) |
 | 20 | 4 | Number of regions |
+| 24 | 8 | Since 1.1: the physical map's base, the virtual address at which physical address 0 appears |
+| 32 | 8 | Since 1.1: the physical map's reach, how many bytes of physical addresses from 0 it covers |
+
+**The physical map's fields.** The kernel reaches physical address `p`
+below the reach at base + `p` (`docs/boot.md`, "The map of physical
+memory"). The base must be in the top half of the address range
+(0xFFFF_8000_0000_0000 or above) and a multiple of 2 MiB; the reach must
+be a non-zero multiple of 2 MiB; and base + reach must stay below 2^64,
+so the whole map lies in the top half. Every region of a kind the map
+covers (below) must end at or below the reach; a device's, persistent
+memory and reserved memory may lie anywhere. A 2 MiB block below the reach
+that no covered region touches is not mapped: the reach says how far
+addresses are in range, not that every one of them holds memory.
 
 **The region list** follows, one 24-byte entry per region, sorted by
 address, no two overlapping:
@@ -67,6 +81,12 @@ last four bytes, or new kind numbers, which an older reader treats as
 reserved and so never uses. Anything else, such as moving a field, needs a
 new major version, which an older reader refuses.
 
+Version 1.1 added the physical map's two fields by lengthening the header,
+so a 1.0 reader skips them. A 1.1 reader reads a 1.0 structure as one with
+no physical map, and the kernel refuses that, since it needs the map. A
+structure of minor version 1 or more must have a header of at least 40
+bytes, since every later minor version keeps 1.1's fields.
+
 ## The kinds of memory
 
 | Number | Kind | What it means for the kernel |
@@ -84,6 +104,17 @@ new major version, which an older reader refuses.
 
 Any other number is read as reserved. Number 0 is not used, so an entry
 left as zeros is never mistaken for free memory.
+
+**What the physical map covers.** Kinds 1 to 7 are memory the kernel may
+read or write, and the boot stage maps every 2 MiB block that holds any
+of them; kinds 8 (device), 9 (persistent) and 10 (reserved) are left out.
+Device registers get mappings of their own from the drivers that need
+them; persistent memory is a storage-like device that will get its own;
+reserved memory, which also stands for unusable memory, processor
+firmware, memory not yet accepted and unknown types, is not to be
+touched. `Kind::in_physical_map` is this rule, and both the boot stage,
+when it builds the map, and the builder and the reader, when they hold
+the regions to the reach, use it.
 
 The kernel's own memory is one kind rather than one each for segments,
 stack and tables. The kernel can tell which frame is which by walking the
@@ -141,6 +172,10 @@ allocates and never panics; every refusal leaves the map as it was.
   firmware, as loader data, so a free page there would mean a mistake.
 - Running out of the lent space, and bytes too few for the structure, are
   refused.
+- The physical map is given with `set_physical_map`, which refuses fields
+  that break the rules above. With a map the builder writes version 1.1,
+  and refuses to write a region of a covered kind that ends past the
+  reach; without one it writes version 1.0.
 
 When writing, the builder sorts the regions by address and merges
 neighbours of the same kind, so the list is as short as it can be.
@@ -153,8 +188,11 @@ checks the marker, the major version, that the total length fits the
 bytes, that the header size is at least 24 and fits the length, that the
 regions fit the length, and that each region starts on a page, has at least
 one page, ends at or below 2^52 and starts at or after the end of the one
-before. Then it offers the regions in order and the total number of usable
-pages.
+before. From minor version 1 on it also checks that the header is at least
+40 bytes, that the physical map's fields keep their rules, and that every
+region of a covered kind ends at or below the reach. Then it offers the
+regions in order, the total number of usable pages and the physical map,
+if there is one.
 
 ## How the boot stage fills it in
 
@@ -180,12 +218,16 @@ entry size the firmware states. A descriptor whose attributes carry
 Definitions"), memory set aside for a specific purpose, goes in as
 `EfiReservedMemoryType` whatever its type, since the builder sees only
 the type and such memory is not for general use. Then each range that is
-now the kernel's goes to `set_aside_for_kernel`, and the structure is
-written into the window. Every refusal stops the boot with a line
-starting `BISMUTH HANDOFF ERROR:`.
+now the kernel's goes to `set_aside_for_kernel`, the physical map's base
+and reach go to `set_physical_map`, and the structure is written into the
+window. The reach comes from the memory map as it was read before boot
+services ended; the final map's covered memory must lie inside it, which
+the builder checks. Every refusal stops the boot with a line starting
+`BISMUTH HANDOFF ERROR:`.
 
 **What counts as the kernel's own:** each loaded segment's pages, the
-stack's 16 pages and the whole block of 54 table frames, used or not.
+stack's 16 pages and the whole block of table frames, used or not: 54
+for the kernel's addresses and the ones the physical map took.
 The kernel runs from all of them, and the tables in use are made of the
 last. All are loader data, so all lie in loader memory, as the builder
 requires. **What stays loader memory:** the boot stage's own code and
@@ -204,7 +246,12 @@ address), takes exactly the window's 32 KiB as bytes, and calls
 usable=<pages> kernel=<pages>`: the regions, the reader's usable pages and
 the sum of the regions of the kernel's kind. A refusal prints `BISMUTH
 KERNEL HANDOFF ERROR:` and the reason, and stops with the kernel's
-failure code.
+failure code; so does a structure of version 1.0 (`version 1.0 has no
+physical map`). Damaged map fields read `the physical map's fields are
+bad`, and a covered region past the reach `a region reaches past the
+physical map`. The kernel's `physical` module then takes the map's base
+and reach as the only way to turn a physical address into one it can use
+(`docs/kernel.md`).
 
 The kernel may use the usable regions at once, keeps its own, and must
 still not reuse boot-services memory: the lower levels of the tables it
@@ -237,13 +284,23 @@ tables above, not by the builder, so the two cannot share a mistake.
 4. **Reader tests** for each refusal, and a **corruption test** that
    damages a valid structure 50,000 times (random bytes, fields set to
    values at the edges, truncation) and checks that the reader never
-   panics and never reports a region outside the bytes or out of order.
+   panics and never reports a region outside the bytes or out of order;
+   it runs on a version 1.0 structure and on a version 1.1 one, whose map
+   fields are among the targets, and an accepted map must keep its rules
+   with every covered region inside its reach.
+5. **The physical map's fields:** written byte by byte for each rule the
+   reader and the builder enforce, the edges that pass, the 1.1 header
+   that must hold them, covered kinds past the reach refused and the
+   others accepted, and one test per kind for `Kind::in_physical_map`,
+   with one over every firmware type number that only 1 to 7, 9 and 10
+   are covered.
 
 The boot stage's use of it is tested on the development machine through
 `xtask` (`boot/src/handoff.rs`: setting the kernel's ranges aside,
 specific-purpose memory, the working space exactly enough and one short,
-each refusal, the stated stride), and in QEMU by `cargo xtask test`,
-which requires the kernel's usable pages to equal the boot stage's own
-count and the kernel's pages to equal what the kernel file and the
-constants give, and boots a structure with a damaged marker
-(`docs/boot.md`, "How it is tested").
+each refusal, the stated stride, the physical map written and held to the
+memory), and in QEMU by `cargo xtask test`, which requires the kernel's
+usable pages to equal the boot stage's own count and the kernel's pages
+to equal what the kernel file, the constants and the map's tables give,
+and boots a structure with a damaged marker and one with damaged map
+fields (`docs/boot.md`, "How it is tested").

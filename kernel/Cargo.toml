@@ -16,6 +16,8 @@ workspace = true
 bismuth-descriptors = { path = "../descriptors" }
 bismuth-elf = { path = "../elf" }
 bismuth-handoff = { path = "../handoff" }
+# The table walk, for the kernel's check of the map of physical memory.
+bismuth-paging = { path = "../paging" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only
@@ -34,3 +36,7 @@ fault-run-data = []
 fault-guard-page = []
 fault-stack-overflow = []
 fault-last-vector = []
+# Through the map of physical memory: run code from it, and read a 2 MiB
+# block inside its reach that holds no memory.
+fault-run-map = []
+fault-read-hole = []

@@ -1,9 +1,10 @@
 //! Builds x86-64 4-level page tables ("address tables"): maps a range of
-//! virtual addresses to a range of physical addresses, 4 KiB at a time.
+//! virtual addresses to a range of physical addresses, 4 KiB at a time
+//! ([`map`]) or 2 MiB at a time ([`map_large`]).
 //!
 //! The library holds no memory of its own. The caller lends it page-sized
 //! frames and access to them through [`PhysicalMemory`], and names the
-//! top-level table. Large pages, unmapping, changing permissions and 5-level
+//! top-level table. 1 GiB pages, unmapping, changing permissions and 5-level
 //! paging are not supported.
 //!
 //! The table and entry layouts come from the Intel 64 and IA-32 Architectures
@@ -38,18 +39,22 @@ mod tests;
 
 /// The size of a page, a frame and a table, in bytes.
 pub const PAGE_SIZE: u64 = 4096;
+/// The size of a large page, which one directory entry maps: 2 MiB.
+pub const LARGE_PAGE_SIZE: u64 = 0x20_0000;
 
 /// The memory the tables live in, as the caller provides it.
 pub trait PhysicalMemory {
     /// Hands out the physical address of an unused 4 KiB-aligned frame below
     /// 2^52, or `None` if there are none left. Its contents do not matter:
-    /// [`map`] zeroes every frame it is given before using it as a table.
+    /// [`map`] and [`map_large`] zero every frame they are given before
+    /// using it as a table.
     fn allocate_frame(&mut self) -> Option<u64>;
 
     /// The 512 entries of the table at physical address `address`. [`map`]
-    /// only asks for the top-level table it was given and for frames it
-    /// received from [`PhysicalMemory::allocate_frame`]; [`translate`] also
-    /// asks for any table an entry on its way points to, and only reads.
+    /// and [`map_large`] also ask for tables that existing entries point
+    /// to; [`translate`] asks for any table an entry on its way points to,
+    /// and only reads. [`translate`] never asks for a frame, so a reader of
+    /// tables that may not change them can hand out none.
     fn table(&mut self, address: u64) -> &mut [u64; 512];
 }
 
@@ -62,11 +67,11 @@ pub struct Permissions {
     pub execute: bool,
 }
 
-/// Why [`map`] refused or stopped.
+/// Why [`map`] or [`map_large`] refused or stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     /// The virtual address, physical address or length is not a multiple of
-    /// 4 KiB.
+    /// the page size: 4 KiB for [`map`], 2 MiB for [`map_large`].
     Unaligned,
     /// The length is zero.
     Empty,
@@ -75,12 +80,17 @@ pub enum Error {
     NonCanonical,
     /// The physical range reaches beyond 2^52, the architectural limit.
     PhysicalTooLarge,
-    /// The page at this virtual address is already mapped.
+    /// The page at this virtual address is already mapped: for
+    /// [`map_large`], its directory entry already maps a 2 MiB page.
     AlreadyMapped(u64),
     /// On the way down to the page at this virtual address, an entry maps a
     /// large page (its page-size bit is set), so the page cannot be mapped
     /// separately.
     LargePage(u64),
+    /// [`map_large`] only: the directory entry for the 2 MiB at this virtual
+    /// address points to a table, which may map 4 KiB pages there, so it
+    /// cannot become a 2 MiB page. The table is refused even if empty.
+    TableInTheWay(u64),
     /// [`PhysicalMemory::allocate_frame`] had no frames left.
     OutOfFrames,
 }
@@ -110,9 +120,85 @@ pub fn map(
     length: u64,
     permissions: Permissions,
 ) -> Result<(), Error> {
-    if !virtual_start.is_multiple_of(PAGE_SIZE)
-        || !physical_start.is_multiple_of(PAGE_SIZE)
-        || !length.is_multiple_of(PAGE_SIZE)
+    check_arguments(virtual_start, physical_start, length, PAGE_SIZE)?;
+    let flags = leaf_flags(permissions);
+    // Neither sum below can overflow: both ranges were checked above.
+    for offset in (0..length).step_by(PAGE_SIZE as usize) {
+        let page = virtual_start.wrapping_add(offset);
+        let table = descend(memory, root, page, &[39, 30, 21])?;
+        let leaf = entry(memory.table(table), page, 12);
+        if *leaf & PRESENT != 0 {
+            return Err(Error::AlreadyMapped(page));
+        }
+        *leaf = flags | physical_start.wrapping_add(offset);
+    }
+    Ok(())
+}
+
+/// Maps the `length` bytes starting at virtual address `virtual_start` to
+/// the same number of bytes starting at physical address `physical_start`
+/// with 2 MiB pages, under the top-level table at physical address `root`.
+///
+/// The same as [`map`] in every other way, with 2 MiB in place of 4 KiB:
+/// all three arguments must be multiples of 2 MiB, and an address that is
+/// not is refused, never rounded; every page gets the same permissions and
+/// is never accessible from user mode; tables that exist are reused and
+/// missing ones taken from `memory` and zeroed, down to the directory; the
+/// arguments are checked first, in the order of the [`Error`] variants, and
+/// a bad argument changes nothing; after that the 2 MiB pages are mapped in
+/// order, and an error stops at the page it names, with the same rules for
+/// what stays.
+///
+/// A directory entry that is already present is never replaced: one that
+/// maps a 2 MiB page gives [`Error::AlreadyMapped`], one that points to a
+/// table gives [`Error::TableInTheWay`], and a directory-pointer entry that
+/// maps a 1 GiB page on the way gives [`Error::LargePage`].
+///
+/// The entry is a directory entry with its page-size bit set (SDM vol. 3A
+/// ch. 4, the table "Format of a Page-Directory Entry that Maps a 2-MByte
+/// Page"): the address in bits 51:21, bit 12 (PAT) and the reserved bits
+/// 20:13 clear, so the page's memory type is the one PAT entry 0 and the
+/// MTRRs give, as for the 4 KiB pages [`map`] writes.
+pub fn map_large(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    virtual_start: u64,
+    physical_start: u64,
+    length: u64,
+    permissions: Permissions,
+) -> Result<(), Error> {
+    check_arguments(virtual_start, physical_start, length, LARGE_PAGE_SIZE)?;
+    let flags = leaf_flags(permissions) | PAGE_SIZE_BIT;
+    // Neither sum below can overflow: both ranges were checked above.
+    for offset in (0..length).step_by(LARGE_PAGE_SIZE as usize) {
+        let page = virtual_start.wrapping_add(offset);
+        let directory = descend(memory, root, page, &[39, 30])?;
+        let slot = entry(memory.table(directory), page, 21);
+        if *slot & PRESENT != 0 {
+            return Err(if *slot & PAGE_SIZE_BIT != 0 {
+                Error::AlreadyMapped(page)
+            } else {
+                Error::TableInTheWay(page)
+            });
+        }
+        // 2 MiB-aligned and below 2^52, so it holds no bit below 21 and
+        // none above 51.
+        *slot = flags | physical_start.wrapping_add(offset);
+    }
+    Ok(())
+}
+
+/// The checks every mapping starts with, in the order of the [`Error`]
+/// variants, for pages of `size` bytes, a power of two.
+fn check_arguments(
+    virtual_start: u64,
+    physical_start: u64,
+    length: u64,
+    size: u64,
+) -> Result<(), Error> {
+    if !virtual_start.is_multiple_of(size)
+        || !physical_start.is_multiple_of(size)
+        || !length.is_multiple_of(size)
     {
         return Err(Error::Unaligned);
     }
@@ -124,10 +210,13 @@ pub fn map(
         _ => return Err(Error::NonCanonical),
     }
     match physical_start.checked_add(length) {
-        Some(end) if end <= PHYSICAL_LIMIT => {}
-        _ => return Err(Error::PhysicalTooLarge),
+        Some(end) if end <= PHYSICAL_LIMIT => Ok(()),
+        _ => Err(Error::PhysicalTooLarge),
     }
+}
 
+/// The bits of a page entry, of either size, that give `permissions`.
+fn leaf_flags(permissions: Permissions) -> u64 {
     let mut flags = PRESENT;
     if permissions.write {
         flags |= WRITABLE;
@@ -135,30 +224,35 @@ pub fn map(
     if !permissions.execute {
         flags |= NO_EXECUTE;
     }
-    // Neither sum below can overflow: both ranges were checked above.
-    for offset in (0..length).step_by(PAGE_SIZE as usize) {
-        let page = virtual_start.wrapping_add(offset);
-        let mut table = root;
-        for shift in [39, 30, 21] {
-            let current = *entry(memory.table(table), page, shift);
-            table = if current & PRESENT == 0 {
-                let frame = memory.allocate_frame().ok_or(Error::OutOfFrames)?;
-                *memory.table(frame) = [0; 512];
-                *entry(memory.table(table), page, shift) = PRESENT | WRITABLE | (frame & ADDRESS);
-                frame
-            } else if current & PAGE_SIZE_BIT != 0 {
-                return Err(Error::LargePage(page));
-            } else {
-                current & ADDRESS
-            };
-        }
-        let leaf = entry(memory.table(table), page, 12);
-        if *leaf & PRESENT != 0 {
-            return Err(Error::AlreadyMapped(page));
-        }
-        *leaf = flags | physical_start.wrapping_add(offset);
+    flags
+}
+
+/// Follows the entries for `page` from the table at `root` through the
+/// levels whose index starts at each of `shifts`, taking a zeroed table from
+/// `memory` for each missing one, and returns the physical address of the
+/// table the last entry leads to. An entry with its page-size bit set on
+/// the way gives [`Error::LargePage`].
+fn descend(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    page: u64,
+    shifts: &[u32],
+) -> Result<u64, Error> {
+    let mut table = root;
+    for &shift in shifts {
+        let current = *entry(memory.table(table), page, shift);
+        table = if current & PRESENT == 0 {
+            let frame = memory.allocate_frame().ok_or(Error::OutOfFrames)?;
+            *memory.table(frame) = [0; 512];
+            *entry(memory.table(table), page, shift) = PRESENT | WRITABLE | (frame & ADDRESS);
+            frame
+        } else if current & PAGE_SIZE_BIT != 0 {
+            return Err(Error::LargePage(page));
+        } else {
+            current & ADDRESS
+        };
     }
-    Ok(())
+    Ok(table)
 }
 
 /// Looks up virtual address `address` under the top-level table at physical
@@ -168,7 +262,8 @@ pub fn map(
 /// canonical, or a top-level entry has its page-size bit set (reserved
 /// there).
 ///
-/// Unlike [`map`] it follows large pages. The levels combine as in SDM
+/// It follows 2 MiB pages, which [`map_large`] writes, and 1 GiB pages,
+/// which nothing here writes. The levels combine as in SDM
 /// vol. 3A ch. 4, section "Access Rights": a page may be written only if
 /// every entry on the way allows writes, and run only if none has the
 /// execute-disable bit set. Only the present, read/write, page-size,

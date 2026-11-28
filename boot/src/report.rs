@@ -15,6 +15,7 @@ use bismuth_paging::{Error as PagingError, Permissions};
 
 use crate::handoff::HandoffFailure;
 use crate::leave::{DESCRIPTOR_SIZE, ExitFailure};
+use crate::physical::{self, PhysicalFailure};
 
 /// A step of reading the kernel file that goes through the firmware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +200,9 @@ pub enum MapFailure {
         /// The frame it should lead to.
         expected: u64,
     },
+    /// The map of physical memory could not be built or does not hold
+    /// what it should. Printed as a line of its own.
+    Physical(PhysicalFailure),
 }
 
 /// A line of ASCII text in a fixed buffer. Text past the end is dropped.
@@ -355,10 +359,100 @@ pub fn placed_line(
     line
 }
 
-/// `BISMUTH KERNEL MAP ERROR: <short reason>`.
+/// `BISMUTH PHYSICAL MAP base=0x<hex> reach=<n>MiB blocks=<n> tables=<n>
+/// sum=0x<hex>`: the map of physical memory starts at `base` and covers
+/// physical addresses up to `reach` bytes, given in MiB; `blocks` 2 MiB
+/// blocks of it are mapped, in `tables` tables; and `sum` is the kernel's
+/// pages read through it.
+pub fn physical_line(base: u64, reach: u64, blocks: u64, tables: u64, sum: u64) -> Line {
+    let mut line = Line::new("BISMUTH PHYSICAL MAP base=");
+    line.push_hex(base)
+        .push(" reach=")
+        .push_decimal(reach / (1 << 20))
+        .push("MiB blocks=")
+        .push_decimal(blocks)
+        .push(" tables=")
+        .push_decimal(tables)
+        .push(" sum=")
+        .push_hex(sum);
+    line
+}
+
+/// `BISMUTH PHYSICAL MAP ERROR: <short reason>`.
+pub fn physical_error_line(failure: &PhysicalFailure) -> Line {
+    let mut line = Line::new("BISMUTH PHYSICAL MAP ERROR: ");
+    match *failure {
+        PhysicalFailure::EntryUsed => {
+            line.push("top-level entry ")
+                .push_decimal(physical::TOP_ENTRY as u64)
+                .push(" is already used");
+        }
+        PhysicalFailure::NoMap { status } => {
+            line.push("reading the memory map: ");
+            match status {
+                Some(status) => line.push("status ").push_hex(status as u64),
+                None => line.push("no interface or no usable map"),
+            };
+        }
+        PhysicalFailure::NoMemory => {
+            line.push("the memory map lists no memory");
+        }
+        PhysicalFailure::PastLimit { start } => {
+            line.push("memory at ")
+                .push_hex(start)
+                .push(" reaches past 512 GiB");
+        }
+        PhysicalFailure::Grew { taken, needed } => {
+            line.push("the memory map grew to need ")
+                .push_decimal(needed)
+                .push(" tables, ")
+                .push_decimal(taken)
+                .push(" were taken");
+        }
+        PhysicalFailure::Map { start, error } => {
+            line.push("could not map ").push_hex(start).push(": ");
+            push_paging_error(&mut line, error);
+        }
+        PhysicalFailure::Tables { expected, taken } => {
+            line.push("took ")
+                .push_decimal(taken)
+                .push(" tables, expected ")
+                .push_decimal(expected);
+        }
+        PhysicalFailure::Walk {
+            address,
+            found,
+            expected,
+        } => {
+            line.push_hex(address).push(" is ");
+            push_found(&mut line, found);
+            line.push(", expected ").push_hex(expected).push(" rw-");
+        }
+        PhysicalFailure::Extra { address } => {
+            line.push_hex(address)
+                .push(" is mapped but holds no memory the firmware lists");
+        }
+        PhysicalFailure::Sum { copied, read } => {
+            line.push("sum read through the map ")
+                .push_hex(read)
+                .push(" differs from the copied sum ")
+                .push_hex(copied);
+        }
+        PhysicalFailure::ReadBack { segment } => {
+            line.push("segment ")
+                .push_decimal(segment as u64)
+                .push(" cannot be read back through the map");
+        }
+    }
+    line
+}
+
+/// `BISMUTH KERNEL MAP ERROR: <short reason>`, or for a failure of the map
+/// of physical memory the line of [`physical_error_line`].
 pub fn map_error_line(failure: &MapFailure) -> Line {
     let mut line = Line::new("BISMUTH KERNEL MAP ERROR: ");
     match *failure {
+        MapFailure::Physical(failure) => return physical_error_line(&failure),
         MapFailure::FiveLevel => {
             line.push("5-level paging is on");
         }
@@ -491,6 +585,11 @@ pub fn handoff_error_line(failure: &HandoffFailure) -> Line {
                 .push_decimal(needed as u64)
                 .push(" bytes, more than the window's ")
                 .push_decimal(HANDOFF_PAGES * PAGE_SIZE),
+            BuildError::BadPhysicalMap => line.push("has bad physical map fields"),
+            BuildError::MemoryPastMap { start } => line
+                .push("lists memory at ")
+                .push_hex(start)
+                .push(" past the physical map"),
         };
     };
     match *failure {
@@ -506,7 +605,7 @@ pub fn handoff_error_line(failure: &HandoffFailure) -> Line {
                 .push(" ");
             build(&mut line, error);
         }
-        HandoffFailure::Write(error) => {
+        HandoffFailure::Write(error) | HandoffFailure::PhysicalMap(error) => {
             line.push("the structure ");
             build(&mut line, error);
         }
@@ -523,6 +622,7 @@ fn push_paging_error(line: &mut Line, error: PagingError) {
         PagingError::PhysicalTooLarge => line.push("PhysicalTooLarge"),
         PagingError::AlreadyMapped(at) => line.push("AlreadyMapped at ").push_hex(at),
         PagingError::LargePage(at) => line.push("LargePage at ").push_hex(at),
+        PagingError::TableInTheWay(at) => line.push("TableInTheWay at ").push_hex(at),
         PagingError::OutOfFrames => line.push("OutOfFrames"),
     };
 }
@@ -1099,6 +1199,7 @@ mod tests {
             PagingError::PhysicalTooLarge,
             PagingError::AlreadyMapped(0),
             PagingError::LargePage(0),
+            PagingError::TableInTheWay(0),
             PagingError::OutOfFrames,
         ]
         .map(|error| {
@@ -1112,7 +1213,113 @@ mod tests {
         .to_vec();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 8);
+    }
+
+    #[test]
+    fn the_physical_map_line_has_the_documented_shape() {
+        assert_eq!(
+            physical_line(0xffff_8000_0000_0000, 256 << 20, 128, 2, 0x1234).as_str(),
+            "BISMUTH PHYSICAL MAP base=0xffff800000000000 reach=256MiB blocks=128 tables=2 \
+             sum=0x1234"
+        );
+        let longest = physical_line(u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        assert!(longest.as_str().len() < Line::CAPACITY);
+    }
+
+    #[test]
+    fn each_physical_map_failure_has_its_own_reason() {
+        let prefix = "BISMUTH PHYSICAL MAP ERROR: ";
+        let rw = Permissions {
+            write: true,
+            execute: false,
+        };
+        let cases = [
+            (
+                PhysicalFailure::EntryUsed,
+                "top-level entry 256 is already used",
+            ),
+            (
+                PhysicalFailure::NoMap {
+                    status: Some(0x8000_0000_0000_0005),
+                },
+                "reading the memory map: status 0x8000000000000005",
+            ),
+            (
+                PhysicalFailure::NoMap { status: None },
+                "reading the memory map: no interface or no usable map",
+            ),
+            (PhysicalFailure::NoMemory, "the memory map lists no memory"),
+            (
+                PhysicalFailure::PastLimit {
+                    start: 0xfd_0000_0000,
+                },
+                "memory at 0xfd00000000 reaches past 512 GiB",
+            ),
+            (
+                PhysicalFailure::Grew {
+                    taken: 2,
+                    needed: 3,
+                },
+                "the memory map grew to need 3 tables, 2 were taken",
+            ),
+            (
+                PhysicalFailure::Map {
+                    start: 0x20_0000,
+                    error: PagingError::TableInTheWay(0xffff_8000_0020_0000),
+                },
+                "could not map 0x200000: TableInTheWay at 0xffff800000200000",
+            ),
+            (
+                PhysicalFailure::Tables {
+                    expected: 2,
+                    taken: 3,
+                },
+                "took 3 tables, expected 2",
+            ),
+            (
+                PhysicalFailure::Walk {
+                    address: 0xffff_8000_0000_0000,
+                    found: None,
+                    expected: 0,
+                },
+                "0xffff800000000000 is not mapped, expected 0x0 rw-",
+            ),
+            (
+                PhysicalFailure::Walk {
+                    address: 0xffff_8000_0020_0000,
+                    found: Some((0x40_0000, rw)),
+                    expected: 0x20_0000,
+                },
+                "0xffff800000200000 is at 0x400000 rw-, expected 0x200000 rw-",
+            ),
+            (
+                PhysicalFailure::Extra {
+                    address: 0xffff_8000_e000_0000,
+                },
+                "0xffff8000e0000000 is mapped but holds no memory the firmware lists",
+            ),
+            (
+                PhysicalFailure::Sum { copied: 1, read: 2 },
+                "sum read through the map 0x2 differs from the copied sum 0x1",
+            ),
+            (
+                PhysicalFailure::ReadBack { segment: 1 },
+                "segment 1 cannot be read back through the map",
+            ),
+        ];
+        for (failure, reason) in cases {
+            assert_eq!(
+                map_error_line(&MapFailure::Physical(failure)).as_str(),
+                format!("{prefix}{reason}")
+            );
+        }
+        let longest = physical_error_line(&PhysicalFailure::Walk {
+            address: u64::MAX,
+            found: Some((u64::MAX, rw)),
+            expected: u64::MAX,
+        });
+        assert!(longest.as_str().len() < Line::CAPACITY);
     }
 
     #[test]
@@ -1195,6 +1402,14 @@ mod tests {
             (
                 HandoffFailure::Write(BuildError::OutputTooSmall { needed: 40_000 }),
                 "the structure needs 40000 bytes, more than the window's 32768",
+            ),
+            (
+                HandoffFailure::PhysicalMap(BuildError::BadPhysicalMap),
+                "the structure has bad physical map fields",
+            ),
+            (
+                HandoffFailure::Write(BuildError::MemoryPastMap { start: 0x2000_0000 }),
+                "the structure lists memory at 0x20000000 past the physical map",
             ),
         ];
         for (failure, reason) in cases {

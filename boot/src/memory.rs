@@ -1,7 +1,7 @@
 //! Memory the boot stage reaches by raw address while it gives the kernel
 //! its addresses: the firmware's top-level address table, the frames the new
-//! tables live in, the kernel's pages at their kernel addresses, and the
-//! hand-off builder's working space.
+//! tables live in, the kernel's pages at their kernel addresses and through
+//! the map of physical memory, and the hand-off builder's working space.
 //!
 //! While boot services run, the firmware maps all memory at addresses equal
 //! to its physical ones (UEFI specification 2.10, section 2.3.4, x64
@@ -11,6 +11,7 @@
 use bismuth_handoff::Region;
 use bismuth_paging::{PAGE_SIZE, PhysicalMemory};
 
+use crate::physical;
 use crate::report::{MapFailure, PlaceFailure};
 use crate::uefi::BootServices;
 
@@ -83,6 +84,16 @@ impl Frames {
     pub fn root(&self) -> u64 {
         self.physical
     }
+
+    /// How many frames are in use, the top-level table among them.
+    pub fn used(&self) -> u64 {
+        self.used as u64
+    }
+
+    /// How many frames the block has.
+    pub fn count(&self) -> u64 {
+        self.tables.len() as u64
+    }
 }
 
 impl PhysicalMemory for Frames {
@@ -97,9 +108,10 @@ impl PhysicalMemory for Frames {
     }
 
     /// The frame at `address` if it is one in use. Any other address, which
-    /// `map` never asks for, reads as an empty table: the boot stage only
-    /// walks kernel addresses, whose tables are all its own, so a walk that
-    /// leaves them finds nothing mapped.
+    /// `map` and `map_large` never ask for, reads as an empty table: the
+    /// boot stage only walks kernel addresses and the map of physical
+    /// memory, under top-level entries 511 and 256, whose tables are all its
+    /// own, so a walk that leaves them finds nothing mapped.
     fn table(&mut self, address: u64) -> &mut Table {
         let index = address
             .checked_sub(self.physical)
@@ -151,6 +163,28 @@ pub unsafe fn firmware_root(address: u64) -> Table {
     // SAFETY: by the contract, `address` is a mapped, aligned table of 512
     // entries. It is only read, since the firmware may map it read-only.
     unsafe { core::ptr::read(address as *const Table) }
+}
+
+/// The `pages` pages at physical address `physical`, read through the map
+/// of physical memory at [`physical::BASE`], or `None` if they do not lie
+/// wholly inside the map's [`physical::LIMIT`].
+///
+/// # Safety
+///
+/// The tables in CR3 must map every page of the range, readable, through
+/// the map to the same physical pages, and keep doing so while the slice is
+/// used. Those pages are initialised and nothing writes to them meanwhile.
+pub unsafe fn through_map<'a>(physical: u64, pages: u64) -> Option<&'a [u8]> {
+    let size = pages.checked_mul(PAGE_SIZE)?;
+    let end = physical.checked_add(size)?;
+    if end > physical::LIMIT {
+        return None;
+    }
+    let size = usize::try_from(size).ok()?;
+    // SAFETY: by the contract the range is mapped to initialised memory
+    // nothing writes. It lies inside the map's 512 GiB of the top half, so
+    // it does not wrap and is far below `isize::MAX`.
+    Some(unsafe { core::slice::from_raw_parts((physical::BASE + physical) as *const u8, size) })
 }
 
 /// The `pages` pages at kernel address `address`, read through the address

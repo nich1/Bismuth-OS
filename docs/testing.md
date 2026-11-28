@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Twenty-one scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Twenty-five scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -31,17 +31,25 @@ under `target/boot-scenarios`. Each must print `BISMUTH BOOT OK` and then
 its own lines on the serial port, in order, and QEMU must exit with the
 expected code within two minutes. The expected lines are worked out from
 the same kernel file on the development machine: its entry point, its
-segments, its size and the checksum of its pages.
+segments, its size and the checksum of its pages; and from the memory
+QEMU is given: the map of physical memory's reach, pages and tables, and
+the range the usable pages must fall in.
 
-There are twenty-one scenarios: a good boot, kernel files that are missing,
-empty, damaged or cannot be placed, a processor without no-execute pages, a
-kernel that panics, a damaged hand-off structure, and seven deliberate
-faults. `docs/boot.md`, "How it is tested", lists them with their lines,
-and `docs/kernel.md` describes the fault scenarios.
+There are twenty-five scenarios: a good boot, kernel files that are
+missing, empty, damaged or cannot be placed, a processor without
+no-execute pages, a kernel that panics, a damaged hand-off structure, a
+hand-off structure with damaged physical map fields, a good boot with
+5 GiB, memory above 4 GiB, and nine deliberate faults, two of them
+through the map of physical memory (the last with 5 GiB too). All but
+those two run with 256 MiB. `docs/boot.md`, "How it is tested", lists
+them with their lines, and `docs/kernel.md` describes the fault
+scenarios. Without hardware acceleration a 256 MiB boot takes about 1.5 s
+on the development machine and a 5 GiB one about 2 s; the code host's
+machines have not been timed.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
-panicked, refused its entry state or the hand-off structure, or reported
-a fault; 35 means the boot stage reported a failure. All come from the
+panicked, refused its entry state or the hand-off structure, found the
+map of physical memory wrong, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails, and
 each prints its name, time and lines.

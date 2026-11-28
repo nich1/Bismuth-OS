@@ -1,7 +1,8 @@
 //! Processor instructions the kernel uses. The kernel's `unsafe` lives
-//! here, in `port`, `serial` and `handoff`, and in `load`, `takeover`,
+//! here, in `port`, `serial` and `handoff`, in `load`, `takeover`,
 //! `vectors` and `deliberate`, which take the processor's tables over from
-//! the firmware.
+//! the firmware, in `physical`, which reads and writes through the map of
+//! physical memory, and in `main`'s calls to it for the proof of the map.
 
 use core::arch::{asm, naked_asm};
 
@@ -89,6 +90,20 @@ pub fn cr2() -> u64 {
     unsafe { asm!("mov {}, cr2", out(reg) value, options(nomem, nostack)) }
     value
 }
+
+/// Reads CR3: the physical address of the top-level address table in bits
+/// 51:12, with caching bits below (SDM vol. 3A, "Control Registers", and
+/// ch. 4, "4-Level Paging and 5-Level Paging", the table "Use of CR3 with
+/// 4-Level Paging").
+pub fn cr3() -> u64 {
+    let value;
+    // SAFETY: reading CR3 is allowed in ring 0 and changes nothing.
+    unsafe { asm!("mov {}, cr3", out(reg) value, options(nomem, nostack)) }
+    value
+}
+
+/// The bits of CR3 that hold the top-level table's physical address: 51:12.
+pub const CR3_ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// The selectors in CS, DS, ES, SS, FS, GS and the task register, in that
 /// order. `MOV` from a segment register and `STR` change no flags (SDM vol.
