@@ -29,7 +29,8 @@ definitions are in `.claude/agents/`.
    A decision comes with a small prototype or a measurement, not only an
    argument.
 4. **Implement.** On a branch named for the task. The failing test comes
-   first, and the implementer breaks its own code once to see a test notice.
+   first, and the implementer breaks its own code with `cargo xtask mutate`
+   to see a test notice.
    If the change adds, moves or removes something, the implementer updates
    the feature map in the same change.
 5. **Verify.** `cargo xtask check` passes and the work is committed, then the
