@@ -274,8 +274,9 @@ prints `BISMUTH KERNEL PHYSICAL MAP ERROR:` and the reason, and stops with
 the kernel's failure code. The walk takes about as long as the earlier
 count and search for a block that holds no memory together took, or less:
 on the development machine under QEMU without acceleration, with 5 GiB,
-about 40 million processor time-stamp ticks against about 80 million. The
-search for a block that holds no memory now runs only in the
+two measurements gave about 23 million and about 40 million processor
+time-stamp ticks, against about 80 million measured once for the earlier
+code. The search for a block that holds no memory now runs only in the
 `fault-read-hole` kernel.
 
 **A map that is not at the stated base.** The kernel has no way yet to
@@ -285,8 +286,20 @@ and the boot log ends with the `CHECKING` line and the kernel's own
 report, `BISMUTH KERNEL FAULT vector=14 #PF error=0x0 ...` with `cr2` an
 address inside the map as the hand-off states it. The `moved-physical-map`
 scenario shows that, with the base moved by 512 GiB to top-level entry
-257. A base that is wrong but still lands on mapped memory, such as one
-moved by 2 MiB, is refused at step 2.
+257. What decides between a refusal and a fault is whether the address
+the kernel reads the top-level table at is mapped: with the base moved by
+2 MiB it is, and the kernel refuses at step 2, because what it read is not
+the processor's table; with the base moved by 1 GiB on the 5 GiB machine
+it is not, and the kernel faults.
+
+**A corrupt map can fault too.** The walk reads each directory at the
+address its directory-pointer entry names before it knows that address is
+mapped: it refuses an address past the reach, but an entry that names a
+table in a block below the reach that holds no memory makes the read
+fault. The lookups the kernel makes with the `paging` library read tables
+the same way and have the same gap. Such a map can only come from a fault
+in the boot stage; the kernel checking a table's address against the
+hand-off's regions before reading it is left for later.
 
 **How deep the stack goes.** The kernel's stack is 64 KiB. Before the
 proof the kernel fills the stack below its stack pointer with a marker
