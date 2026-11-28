@@ -39,7 +39,8 @@ pub enum Vendor {
     Intel,
     /// `AuthenticAMD`.
     Amd,
-    /// Any other string, a hypervisor's or another maker's.
+    /// Any other string, such as another maker's. A hypervisor normally
+    /// passes on the processor's own string here.
     Other,
 }
 
@@ -107,8 +108,9 @@ impl CrystalRatio {
 /// Information" (SDM): EAX the denominator of the counter's ratio to the
 /// crystal clock, EBX its numerator, ECX the crystal clock in hertz. Intel
 /// only: `None` for another vendor, when leaf 0 says leaf 15h does not
-/// exist, or when EAX or EBX is zero, which the SDM says means the ratio is
-/// not stated. A zero ECX, the crystal clock not stated, gives a ratio
+/// exist, or when EAX or EBX is zero: the SDM says a zero EBX means the
+/// ratio is not stated, and a zero EAX would be a zero denominator. A zero
+/// ECX, the crystal clock not stated, gives a ratio
 /// without a crystal, whose [`CrystalRatio::rate`] is `None`.
 pub fn crystal_ratio(leaf_0: Registers, leaf_15: Registers) -> Option<CrystalRatio> {
     if Vendor::decode(leaf_0) != Vendor::Intel || leaf_0.eax < 0x15 {

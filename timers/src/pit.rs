@@ -119,7 +119,8 @@ pub enum Mode {
     /// count of 1 is not allowed. 010 (110 also selects it).
     RateGenerator,
     /// Mode 3, square wave: high for half of every N ticks, low for the
-    /// other half. 011 (111 also selects it).
+    /// other half; for an odd N, high for (N + 1) / 2 ticks and low for
+    /// (N - 1) / 2. 011 (111 also selects it).
     SquareWave,
     /// Mode 4, a strobe started by writing the count. 100.
     SoftwareStrobe,
@@ -385,7 +386,10 @@ impl Divisor {
 }
 
 /// The value to write to channel 2 in [`Mode::InterruptOnTerminalCount`]
-/// to time `ticks` ticks, 1 to 65536 (65536 is written as 0).
+/// for a count of `ticks`, 1 to 65536 (65536 is written as 0). The output
+/// goes high `ticks` + 1 clock pulses after the write, so the time from
+/// the write is between `ticks` and `ticks` + 1 periods, not exactly
+/// `ticks`.
 pub fn interval_count(ticks: u32) -> Result<u16, Error> {
     if (1..=Divisor::MAX).contains(&ticks) {
         Ok(ticks as u16)

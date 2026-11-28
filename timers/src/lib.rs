@@ -12,9 +12,12 @@
 //!   nanoseconds, and [`frequency`], a rate measured against another clock.
 //!
 //! Nothing here touches the hardware or executes `CPUID`. Builders check
-//! their input and return an [`Error`]; readers of registers take any value
-//! and return `None` for anything this library would not have built.
-//! Nothing allocates or can panic, and the lints below keep it that way.
+//! their input and return an [`Error`]; readers of registers take any
+//! value, and several accept values this library would never write: each
+//! one's documentation says what it refuses. Nothing allocates. Nothing is
+//! meant to panic: the lints below forbid indexing, unchecked arithmetic
+//! and unwrapping, and the tests cover the shifts by a variable amount,
+//! which the lints do not see.
 //! The local APIC's timer is in `bismuth-apic`, not here.
 
 #![cfg_attr(not(test), no_std)]
