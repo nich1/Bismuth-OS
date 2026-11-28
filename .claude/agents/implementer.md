@@ -19,7 +19,8 @@ How to work:
    fails, and restore it.
 3. If the change adds, moves or removes something, update `docs/map.md` in
    the same change. `cargo xtask check` fails if a row names a path that no
-   longer exists, but not if an addition has no row.
+   longer exists, or if a new source file, tool or workflow file has no
+   row, but not if an addition inside a file, such as a command, has none.
 4. Run `cargo xtask check`. Fix what it reports. If you cannot run part of it
    (for example QEMU is missing), say so; do not guess the result.
 
