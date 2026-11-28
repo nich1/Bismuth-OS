@@ -59,6 +59,10 @@ mod kernel_physical;
 #[cfg(test)]
 #[path = "../../kernel/src/proof.rs"]
 mod kernel_proof;
+// And for what it reads of the ACPI tables and the line it prints.
+#[cfg(test)]
+#[path = "../../kernel/src/acpi.rs"]
+mod kernel_acpi;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -726,7 +730,8 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// one matches a decimal number in that range, and `[<name>:<min>..=<max>]`
 /// also records the number in `named` under `name` if the whole line
 /// matches; `[=<name>]` matches only the number recorded under `name`, and
-/// `[=<name>+<n>]` only that number plus `n`.
+/// `[=<name>+<n>]` only that number plus `n`; `[hex]` matches `0x` and
+/// lowercase hexadecimal digits.
 /// Everything else must be the same.
 fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool {
     if let Some(start) = expected.strip_suffix(BIT) {
@@ -744,6 +749,22 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         let Some((bounds, rest)) = range[1..].split_once(']') else {
             return false;
         };
+        // `[hex]`: `0x` and one or more lowercase hexadecimal digits, for
+        // an address the test cannot know.
+        if bounds == "hex" {
+            let Some(hex) = after.strip_prefix("0x") else {
+                return false;
+            };
+            let digits = hex.len()
+                - hex
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || ('a'..='f').contains(&c))
+                    .len();
+            if digits == 0 {
+                return false;
+            }
+            (expected, printed) = (rest, &hex[digits..]);
+            continue;
+        }
         let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let Ok(value) = after[..digits].parse::<u64>() else {
             return false;
@@ -783,6 +804,27 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         named.extend(found);
     }
     matched
+}
+
+/// The kernel's line once it has read the ACPI tables of QEMU's q35
+/// machine with `processors` processors: one local APIC entry each, enabled;
+/// the local APIC at its architectural address and one I/O APIC at its
+/// usual one; the five interrupt source overrides QEMU lists (`acpi/src/tests.rs`
+/// reads them); and the legacy controllers. QEMU's MADT is revision 3, below
+/// the one where "online capable" means something, so `more` is 0.
+fn acpi_line(processors: u32) -> String {
+    format!(
+        "BISMUTH KERNEL ACPI processors={processors} more=0 lapic=0xfee00000 ioapics=1 \
+         ioapic=0xfec00000 overrides=5 pic=1"
+    )
+}
+
+/// `scenario` with the kernel's ACPI line for `processors` processors just
+/// before its last line.
+fn with_acpi(mut scenario: Scenario, processors: u32) -> Scenario {
+    let last = scenario.lines.len().saturating_sub(1);
+    scenario.lines.insert(last, acpi_line(processors));
+    scenario
 }
 
 /// The line the boot stage prints on the serial port just before it jumps
@@ -1068,6 +1110,9 @@ struct Scenario {
     boot: Option<PathBuf>,
     /// The memory QEMU gives the machine (its `-m` argument).
     memory: &'static str,
+    /// The processors QEMU gives the machine (its `-smp` argument), or
+    /// `None` for its default of one.
+    processors: Option<&'static str>,
 }
 
 impl Scenario {
@@ -1082,6 +1127,7 @@ impl Scenario {
             fault: None,
             boot: None,
             memory: SMALL.memory,
+            processors: None,
         }
     }
 
@@ -1123,7 +1169,10 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     let truncated = kernel
         .get(..cut)
         .ok_or("the kernel is too short to truncate")?;
-    let normal = started("normal", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?;
+    let normal = with_acpi(
+        started("normal", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+        1,
+    );
 
     // gABI ch. 4, "ELF Header": `e_entry` is the eight bytes at 24; ch. 5,
     // "Program Header": `p_vaddr` is at 16 and `p_memsz` at 40 in a header.
@@ -1167,7 +1216,10 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         last + 40,
         get_u64(kernel, last + 40) + 2 * place::PAGE_SIZE,
     );
-    let long_segment = started("long-segment", &long, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?;
+    let long_segment = with_acpi(
+        started("long-segment", &long, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+        1,
+    );
     // The last segment moved onto the last page of the address range, at
     // the same place in the page.
     let mut top_page = kernel.to_vec();
@@ -1584,6 +1636,96 @@ fn moved_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// The real kernel file `kernel` on `machine`, started by the boot image
+/// `boot`, built with one of the boot stage's ACPI test features: started
+/// like the normal kernel up to its physical map line, then the kernel's
+/// ACPI error line ending `reason`, and QEMU exits with the kernel's
+/// failure code.
+fn acpi_error_scenario(
+    name: &'static str,
+    kernel: &[u8],
+    boot: PathBuf,
+    reason: &str,
+    machine: &Machine,
+) -> Result<Scenario> {
+    let last = format!("BISMUTH KERNEL ACPI ERROR: {reason}");
+    let mut scenario = started_on(name, kernel, &last, KERNEL_FAILURE_EXIT, machine)?;
+    scenario.absent.push(KERNEL_MARKER.to_string());
+    scenario.boot = Some(boot);
+    Ok(scenario)
+}
+
+/// The scenarios of the boot stage's ACPI test features, each with the
+/// boot image built with it: no root pointer; one at 2 GiB, past the
+/// map's reach with 256 MiB and in the 2 GiB below 4 GiB that hold no
+/// memory with 5 GiB; one at 640 KiB, which the memory map does not list
+/// though its 2 MiB block holds memory; and the firmware's MADT with one
+/// byte flipped, whose address the test cannot know.
+fn acpi_error_scenarios(
+    kernel: &[u8],
+    none: PathBuf,
+    moved: PathBuf,
+    unlisted: PathBuf,
+    damaged: PathBuf,
+) -> Result<Vec<Scenario>> {
+    Ok(vec![
+        acpi_error_scenario(
+            "no-acpi-root",
+            kernel,
+            none,
+            "the hand-off gives no root pointer",
+            &SMALL,
+        )?,
+        acpi_error_scenario(
+            "acpi-root-past-reach",
+            kernel,
+            moved.clone(),
+            "the root pointer at 0x80000000 reaches past the map of physical memory",
+            &SMALL,
+        )?,
+        acpi_error_scenario(
+            "acpi-root-in-hole",
+            kernel,
+            moved,
+            "the root pointer at 0x80000000 is in a 2 MiB block the map leaves out",
+            &LARGE,
+        )?,
+        acpi_error_scenario(
+            "acpi-root-unlisted",
+            kernel,
+            unlisted,
+            "the root pointer at 0xa0000 is in memory the map does not cover",
+            &SMALL,
+        )?,
+        acpi_error_scenario(
+            "damaged-madt",
+            kernel,
+            damaged,
+            "the MADT at [hex] fails its checksum",
+            &SMALL,
+        )?,
+    ])
+}
+
+/// The real kernel file `kernel` on a machine with two processors and room
+/// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
+/// too, not enabled, so the kernel must count two.
+fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
+    let mut scenario = with_acpi(
+        started("processors", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+        2,
+    );
+    scenario.processors = Some("2,maxcpus=4");
+    Ok(scenario)
+}
+
+/// Where the boot images built with the ACPI test features are kept for
+/// their scenarios.
+const NO_ACPI_BOOT: &str = "target/boot-no-acpi/BOOTX64.EFI";
+const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
+const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
+const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
+
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
     let elf = bismuth_elf::Elf::parse(kernel)
@@ -1630,6 +1772,17 @@ fn test() -> Result<()> {
         &build_boot(&["qemu-exit", "move-physical-map"])?,
         &moved_map,
     )?;
+    let mut acpi_boots = Vec::new();
+    for (feature, path) in [
+        ("drop-acpi-root", NO_ACPI_BOOT),
+        ("move-acpi-root", MOVED_ACPI_BOOT),
+        ("unlisted-acpi-root", UNLISTED_ACPI_BOOT),
+        ("damage-madt", DAMAGED_MADT_BOOT),
+    ] {
+        let path = root().join(path);
+        copy_file(&build_boot(&["qemu-exit", feature])?, &path)?;
+        acpi_boots.push(path);
+    }
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -1641,12 +1794,21 @@ fn test() -> Result<()> {
     all.push(damaged_handoff_scenario(&kernel, damaged)?);
     all.push(damaged_map_scenario(&kernel, damaged_map)?);
     all.push(moved_map_scenario(&kernel, moved_map)?);
-    all.push(started_on(
-        "large-memory",
-        &kernel,
-        KERNEL_MARKER,
-        KERNEL_SUCCESS_EXIT,
-        &LARGE,
+    all.push(with_acpi(
+        started_on(
+            "large-memory",
+            &kernel,
+            KERNEL_MARKER,
+            KERNEL_SUCCESS_EXIT,
+            &LARGE,
+        )?,
+        1,
+    ));
+    all.push(processors_scenario(&kernel)?);
+    let [none, moved, unlisted, damaged] = <[PathBuf; 4]>::try_from(acpi_boots)
+        .map_err(|_| "four ACPI boot images were built".to_string())?;
+    all.extend(acpi_error_scenarios(
+        &kernel, none, moved, unlisted, damaged,
     )?);
     for fault in &DELIBERATE_FAULTS {
         let file = build_kernel(&["qemu-exit", fault.feature])?;
@@ -1659,7 +1821,7 @@ fn test() -> Result<()> {
     for scenario in all {
         let started = Instant::now();
         let disk = scenario_disk(&scenario)?;
-        let (status, serial) = boot(&disk, scenario.cpu, scenario.memory)?;
+        let (status, serial) = boot(&disk, scenario.cpu, scenario.memory, scenario.processors)?;
         let seconds = started.elapsed().as_secs_f32();
         if let Some(reason) = boot_failure(&scenario, status, &serial) {
             eprintln!(
@@ -1781,12 +1943,21 @@ fn seen_lines<'s>(
 }
 
 /// Boots the folder `disk` in QEMU with no window and `memory` (its `-m`),
-/// imitating processor model `cpu` if one is given. Returns QEMU's exit code, or `None` if it ran past
+/// imitating processor model `cpu` if one is given, with `processors` (its
+/// `-smp`) if given. Returns QEMU's exit code, or `None` if it ran past
 /// [`BOOT_TIMEOUT`] or was stopped by a signal, and the serial output.
-fn boot(disk: &str, cpu: Option<&str>, memory: &str) -> Result<(Option<i32>, String)> {
+fn boot(
+    disk: &str,
+    cpu: Option<&str>,
+    memory: &str,
+    processors: Option<&str>,
+) -> Result<(Option<i32>, String)> {
     let mut qemu = qemu_command(disk, memory)?;
     if let Some(cpu) = cpu {
         qemu.args(["-cpu", cpu]);
+    }
+    if let Some(processors) = processors {
+        qemu.args(["-smp", processors]);
     }
     qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
@@ -2353,10 +2524,11 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
 mod tests {
     use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
-        Result, Scenario, Step, Stop, boot_failure, copied_line, damaged_handoff_scenario,
-        damaged_map_scenario, describe_kernel, fault_scenario, get_u64, locate_qemu,
-        moved_map_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
-        remap_config, run_steps, scenarios, set_u64, split_kernel, started_on,
+        Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
+        damaged_handoff_scenario, damaged_map_scenario, describe_kernel, fault_scenario, get_u64,
+        locate_qemu, moved_map_scenario, page_images, panic_scenario, paths_in_markdown,
+        placed_line, processors_scenario, remap_config, run_steps, scenarios, set_u64,
+        split_kernel, started_on, with_acpi,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -2904,7 +3076,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 13, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 14, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -2930,14 +3102,21 @@ mod tests {
                 "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
                  frame=[1..=65535] stack=[1..=24576]"
             );
-            assert_eq!(scenario.lines[12], "BISMUTH KERNEL OK");
+            assert_eq!(
+                scenario.lines[12],
+                "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+                 ioapic=0xfec00000 overrides=5 pic=1"
+            );
+            assert_eq!(scenario.lines[13], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
-        let large =
-            started_on("large-memory", &kernel, KERNEL_MARKER, 65, &LARGE).expect("scenario");
+        let large = with_acpi(
+            started_on("large-memory", &kernel, KERNEL_MARKER, 65, &LARGE).expect("scenario"),
+            1,
+        );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 13);
+        assert_eq!(large.lines.len(), 14);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
@@ -2947,9 +3126,19 @@ mod tests {
             "{}",
             large.lines[11]
         );
-        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12] {
+        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12, 13] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
+        // Two processors: the same lines but the count, and QEMU told so.
+        let processors = processors_scenario(&kernel).expect("scenario");
+        assert_eq!(processors.processors, Some("2,maxcpus=4"));
+        assert_eq!(processors.lines.len(), 14);
+        assert_eq!(
+            processors.lines[12],
+            all[0].lines[12].replacen("processors=1", "processors=2", 1)
+        );
+        assert_eq!(processors.lines[..12], all[0].lines[..12]);
+        assert!(all.iter().all(|s| s.processors.is_none()));
         // The kernel exits now, so nothing expects the boot stage's success.
         assert!(all.iter().all(|s| s.exit_code != QEMU_SUCCESS_EXIT));
         assert!(all.iter().all(|s| s.fault.is_none()));
@@ -3013,6 +3202,93 @@ mod tests {
         assert_eq!(map.exit_code, 67);
         // Only they boot another image.
         assert!(all.iter().all(|s| s.boot.is_none()) && panic.boot.is_none());
+    }
+
+    #[test]
+    fn each_acpi_scenario_expects_its_own_error_after_the_proof() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boots = ["a.efi", "b.efi", "c.efi", "d.efi"].map(PathBuf::from);
+        let [a, b, c, d] = boots.clone();
+        let all = acpi_error_scenarios(&kernel, a, b, c, d).expect("scenarios");
+        let expected = [
+            (
+                "no-acpi-root",
+                "256M",
+                0,
+                "the hand-off gives no root pointer",
+            ),
+            (
+                "acpi-root-past-reach",
+                "256M",
+                1,
+                "the root pointer at 0x80000000 reaches past the map of physical memory",
+            ),
+            (
+                "acpi-root-in-hole",
+                "5G",
+                1,
+                "the root pointer at 0x80000000 is in a 2 MiB block the map leaves out",
+            ),
+            (
+                "acpi-root-unlisted",
+                "256M",
+                2,
+                "the root pointer at 0xa0000 is in memory the map does not cover",
+            ),
+            (
+                "damaged-madt",
+                "256M",
+                3,
+                "the MADT at [hex] fails its checksum",
+            ),
+        ];
+        assert_eq!(all.len(), expected.len());
+        for (scenario, (name, memory, boot, reason)) in all.iter().zip(expected) {
+            assert_eq!(scenario.name, name);
+            assert_eq!(scenario.memory, memory, "{name}");
+            assert_eq!(scenario.boot.as_ref(), Some(&boots[boot]), "{name}");
+            assert_eq!(scenario.exit_code, 67, "{name}");
+            assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
+            // The proof's line, then the error in place of the ACPI line.
+            assert_eq!(scenario.lines.len(), 13, "{name}");
+            assert!(scenario.lines[11].starts_with("BISMUTH KERNEL PHYSICAL MAP blocks="));
+            assert_eq!(
+                scenario.lines[12],
+                format!("BISMUTH KERNEL ACPI ERROR: {reason}")
+            );
+            if memory == "256M" {
+                assert_eq!(scenario.lines[..12], normal.lines[..12], "{name}");
+            }
+        }
+        // The damaged table's address is the firmware's; any is matched.
+        let line = &all[4].lines[12];
+        assert!(super::line_matches(
+            line,
+            "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
+        ));
+    }
+
+    #[test]
+    fn hex_in_an_expected_line_matches_only_a_hexadecimal_number() {
+        let expected = "AT [hex] END";
+        for (printed, passes) in [
+            ("AT 0x0 END", true),
+            ("AT 0xf778000 END", true),
+            ("AT 0xffffffffffffffff END", true),
+            ("AT 0x END", false),
+            ("AT f778000 END", false),
+            ("AT 0xF778000 END", false),
+            ("AT 0xf778000g END", false),
+            ("AT 0xf778000 ENDS", false),
+            ("AT [hex] END", false),
+        ] {
+            assert_eq!(super::line_matches(expected, printed), passes, "{printed}");
+        }
+        // It mixes with ranges and names.
+        let mixed = "T at=[hex] n=[n:1..=9]";
+        assert!(super::line_matches(mixed, "T at=0x1f n=3"));
+        assert!(!super::line_matches(mixed, "T at=0x1f n=10"));
     }
 
     #[test]

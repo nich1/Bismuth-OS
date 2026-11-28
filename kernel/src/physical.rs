@@ -122,6 +122,35 @@ impl Physical {
         Ok(unsafe { (address as *const u64).read_volatile() })
     }
 
+    /// The `length` bytes from physical address `physical`, in place
+    /// through the map, borrowed for as long as `self` is: how the kernel
+    /// reads a table of any length without copying it, since it has no
+    /// heap and its stack is 64 KiB. [`Outside`] unless all of them lie
+    /// inside the reach, and for a length of zero, as
+    /// [`Physical::address`] gives it; nothing is read before that check.
+    ///
+    /// # Safety
+    ///
+    /// Every byte must lie in a 2 MiB block the map maps (one that holds
+    /// memory of a kind [`bismuth_handoff::Kind::in_physical_map`]
+    /// accepts), and nothing may write them while the slice lives. Memory
+    /// the hand-off lists wholly as ACPI reclaimable or ACPI preserved
+    /// meets both today: those kinds are covered, so every block that
+    /// holds them is mapped, and nothing in the kernel writes them. The
+    /// firmware changes nothing there but the FACS, which the kernel does
+    /// not read.
+    pub unsafe fn bytes(&self, physical: u64, length: u64) -> Result<&[u8], Outside> {
+        let address = self.address(physical, length)?;
+        let length = usize::try_from(length).map_err(|_| Outside { physical })?;
+        // SAFETY: `address` is the map's address of the range, which lies
+        // inside the reach (just checked) and so inside the map, whose end
+        // fits in 64 bits: it is not null, and `length` is at most the
+        // reach, far below `isize::MAX`. By the contract every byte is
+        // mapped, readable, and unchanged for as long as the slice lives;
+        // bytes need no alignment.
+        Ok(unsafe { core::slice::from_raw_parts(address as *const u8, length) })
+    }
+
     /// Writes `value` to the eight bytes at `physical` through the map.
     ///
     /// # Safety
@@ -250,6 +279,26 @@ mod tests {
                 Err(Outside { physical: at }),
                 "{at:#x} {length}"
             );
+        }
+    }
+
+    #[test]
+    fn bytes_outside_the_reach_are_refused_before_anything_is_read() {
+        // The map's addresses do not exist on the development machine, so
+        // only refusals can be shown here: each returns before the slice is
+        // made. The boot test reads tables through it.
+        let physical = map(256 << 20);
+        for (at, length) in [
+            (256 << 20, 1),
+            ((256 << 20) - 35, 36),
+            (0x8000_0000, 36),
+            (u64::MAX - 7, 16),
+            (0x0F77_E014, 0),
+        ] {
+            // SAFETY: every case is outside the reach or empty, so `bytes`
+            // refuses it without making a slice.
+            let read = unsafe { physical.bytes(at, length) };
+            assert_eq!(read, Err(Outside { physical: at }), "{at:#x} {length}");
         }
     }
 }

@@ -1,6 +1,6 @@
-boot image bytes: 208896
-kernel file bytes: 90810
-kernel loaded pages: 37
+boot image bytes: 210432
+kernel file bytes: 131882
+kernel loaded pages: 47
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -32,6 +32,7 @@ unsafe attributes in gpt/src/lib.rs: 0
 unsafe attributes in gpt/src/tests.rs: 0
 unsafe attributes in handoff/src/lib.rs: 0
 unsafe attributes in handoff/src/tests.rs: 0
+unsafe attributes in kernel/src/acpi.rs: 0
 unsafe attributes in kernel/src/cpu.rs: 2
 unsafe attributes in kernel/src/deliberate.rs: 0
 unsafe attributes in kernel/src/entry.rs: 0
@@ -65,14 +66,14 @@ unsafe blocks in boot/src/cpu.rs: 9
 unsafe blocks in boot/src/handoff.rs: 0
 unsafe blocks in boot/src/leave.rs: 0
 unsafe blocks in boot/src/load.rs: 0
-unsafe blocks in boot/src/main.rs: 5
+unsafe blocks in boot/src/main.rs: 9
 unsafe blocks in boot/src/map.rs: 5
 unsafe blocks in boot/src/memory.rs: 6
 unsafe blocks in boot/src/physical.rs: 0
 unsafe blocks in boot/src/port.rs: 3
 unsafe blocks in boot/src/report.rs: 0
 unsafe blocks in boot/src/serial.rs: 3
-unsafe blocks in boot/src/uefi.rs: 2
+unsafe blocks in boot/src/uefi.rs: 4
 unsafe blocks in boot/src/uefi/boot_services.rs: 12
 unsafe blocks in boot/src/uefi/file.rs: 13
 unsafe blocks in descriptors/src/lib.rs: 0
@@ -87,14 +88,15 @@ unsafe blocks in gpt/src/lib.rs: 0
 unsafe blocks in gpt/src/tests.rs: 0
 unsafe blocks in handoff/src/lib.rs: 0
 unsafe blocks in handoff/src/tests.rs: 0
+unsafe blocks in kernel/src/acpi.rs: 0
 unsafe blocks in kernel/src/cpu.rs: 8
 unsafe blocks in kernel/src/deliberate.rs: 9
 unsafe blocks in kernel/src/entry.rs: 0
 unsafe blocks in kernel/src/fault.rs: 0
 unsafe blocks in kernel/src/handoff.rs: 1
 unsafe blocks in kernel/src/load.rs: 5
-unsafe blocks in kernel/src/main.rs: 5
-unsafe blocks in kernel/src/physical.rs: 5
+unsafe blocks in kernel/src/main.rs: 6
+unsafe blocks in kernel/src/physical.rs: 7
 unsafe blocks in kernel/src/port.rs: 3
 unsafe blocks in kernel/src/proof.rs: 0
 unsafe blocks in kernel/src/serial.rs: 3
@@ -142,6 +144,7 @@ unsafe extern blocks in gpt/src/lib.rs: 0
 unsafe extern blocks in gpt/src/tests.rs: 0
 unsafe extern blocks in handoff/src/lib.rs: 0
 unsafe extern blocks in handoff/src/tests.rs: 0
+unsafe extern blocks in kernel/src/acpi.rs: 0
 unsafe extern blocks in kernel/src/cpu.rs: 0
 unsafe extern blocks in kernel/src/deliberate.rs: 0
 unsafe extern blocks in kernel/src/entry.rs: 0
@@ -175,14 +178,14 @@ unsafe fn declarations in boot/src/cpu.rs: 3
 unsafe fn declarations in boot/src/handoff.rs: 0
 unsafe fn declarations in boot/src/leave.rs: 0
 unsafe fn declarations in boot/src/load.rs: 0
-unsafe fn declarations in boot/src/main.rs: 1
+unsafe fn declarations in boot/src/main.rs: 2
 unsafe fn declarations in boot/src/map.rs: 0
 unsafe fn declarations in boot/src/memory.rs: 3
 unsafe fn declarations in boot/src/physical.rs: 0
 unsafe fn declarations in boot/src/port.rs: 3
 unsafe fn declarations in boot/src/report.rs: 0
 unsafe fn declarations in boot/src/serial.rs: 0
-unsafe fn declarations in boot/src/uefi.rs: 1
+unsafe fn declarations in boot/src/uefi.rs: 2
 unsafe fn declarations in boot/src/uefi/boot_services.rs: 2
 unsafe fn declarations in boot/src/uefi/file.rs: 1
 unsafe fn declarations in descriptors/src/lib.rs: 0
@@ -197,6 +200,7 @@ unsafe fn declarations in gpt/src/lib.rs: 0
 unsafe fn declarations in gpt/src/tests.rs: 0
 unsafe fn declarations in handoff/src/lib.rs: 0
 unsafe fn declarations in handoff/src/tests.rs: 0
+unsafe fn declarations in kernel/src/acpi.rs: 0
 unsafe fn declarations in kernel/src/cpu.rs: 1
 unsafe fn declarations in kernel/src/deliberate.rs: 0
 unsafe fn declarations in kernel/src/entry.rs: 0
@@ -204,7 +208,7 @@ unsafe fn declarations in kernel/src/fault.rs: 0
 unsafe fn declarations in kernel/src/handoff.rs: 1
 unsafe fn declarations in kernel/src/load.rs: 5
 unsafe fn declarations in kernel/src/main.rs: 0
-unsafe fn declarations in kernel/src/physical.rs: 5
+unsafe fn declarations in kernel/src/physical.rs: 6
 unsafe fn declarations in kernel/src/port.rs: 2
 unsafe fn declarations in kernel/src/proof.rs: 0
 unsafe fn declarations in kernel/src/serial.rs: 0
@@ -252,6 +256,7 @@ unsafe impls in gpt/src/lib.rs: 0
 unsafe impls in gpt/src/tests.rs: 0
 unsafe impls in handoff/src/lib.rs: 0
 unsafe impls in handoff/src/tests.rs: 0
+unsafe impls in kernel/src/acpi.rs: 0
 unsafe impls in kernel/src/cpu.rs: 0
 unsafe impls in kernel/src/deliberate.rs: 0
 unsafe impls in kernel/src/entry.rs: 0

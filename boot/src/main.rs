@@ -68,6 +68,29 @@ pub unsafe extern "efiapi" fn efi_main(
     // SAFETY: as above, and `image` is the handle the firmware passed with
     // it. Boot services stay running: nothing here exits them.
     let boot_services = unsafe { uefi::BootServices::from_system_table(image, system_table) };
+    // The ACPI root pointer's address, from the firmware's configuration
+    // table while boot services run, for the hand-off. None is not a
+    // failure here: the kernel reports it. The test features put no
+    // address, one at 2 GiB (past the map's reach with 256 MiB, in the
+    // 2 GiB below 4 GiB that hold no memory with 5 GiB) or one at 640 KiB,
+    // which the memory map does not list, in its place.
+    // SAFETY: as above, and boot services are still running.
+    let found = unsafe { uefi::acpi_root(system_table) };
+    let acpi_root = if cfg!(feature = "drop-acpi-root") {
+        0
+    } else if cfg!(feature = "move-acpi-root") {
+        0x8000_0000
+    } else if cfg!(feature = "unlisted-acpi-root") {
+        0xA_0000
+    } else {
+        found
+    };
+    #[cfg(feature = "damage-madt")]
+    // SAFETY: boot services are running and `found` is the address the
+    // firmware's configuration table gave.
+    unsafe {
+        damage_madt(found)
+    };
     let checked = read_kernel(boot_services.as_ref());
     let line = match &checked {
         Ok((bytes, elf)) => report::ok_line(elf.entry(), elf.segments().count(), bytes.len()),
@@ -178,6 +201,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 left.map.descriptor_size,
                 segments.chain(own),
                 map,
+                acpi_root,
                 left.space,
                 placed.handoff,
             );
@@ -243,6 +267,60 @@ fn read_kernel(
     let bytes = boot_services.read_file(&KERNEL_PATH, KERNEL_LIMIT)?;
     let elf = Elf::parse(bytes).map_err(Failure::Elf)?;
     Ok((bytes, elf))
+}
+
+/// For the boot test's `damaged-madt` scenario only: flips the low bit of
+/// the MADT's OEM revision (byte 24 of its header, ACPI 6.5, section
+/// 5.2.6), so that its checksum fails and nothing else about it changes.
+/// Finds it from the root pointer at `root` through the table of tables,
+/// with the ACPI reader; does nothing if a step fails.
+///
+/// # Safety
+///
+/// Boot services must be running, so that memory is identity mapped (UEFI
+/// 2.10, section 2.3.4), and `root` must be the address the firmware's
+/// configuration table gave: its tables are the firmware's, in memory it
+/// gave over to them, which nothing else reads or writes meanwhile.
+#[cfg(feature = "damage-madt")]
+unsafe fn damage_madt(root: u64) {
+    use bismuth_acpi::{Header, Root, Rsdp, TableList};
+    let bytes = |at: u64, length: usize| -> &'static [u8] {
+        // SAFETY: by the contract the tables are identity mapped and
+        // readable. Only the root pointer and the tables it leads to are
+        // asked for, each with the length it states.
+        unsafe { core::slice::from_raw_parts(at as *const u8, length) }
+    };
+    let mut length = 20;
+    for _ in 0..3 {
+        match Rsdp::length(bytes(root, length)) {
+            Ok(wanted) if wanted > length => length = wanted,
+            Ok(_) => break,
+            Err(_) => return,
+        }
+    }
+    let Ok(rsdp) = Rsdp::read(bytes(root, length)) else {
+        return;
+    };
+    let list_at = match rsdp.root() {
+        Root::Rsdt(address) => u64::from(address),
+        Root::Xsdt(address) => address,
+    };
+    let Ok(header) = Header::read(bytes(list_at, 36)) else {
+        return;
+    };
+    let Ok(list) = TableList::read(bytes(list_at, header.length)) else {
+        return;
+    };
+    for address in list.addresses() {
+        if Header::read(bytes(address, 36)).is_ok_and(|header| header.signature == *b"APIC") {
+            let byte = (address + 24) as *mut u8;
+            // SAFETY: the MADT's header is identity mapped firmware memory
+            // that holds ACPI tables, which nothing else uses meanwhile; no
+            // slice of it is alive here.
+            unsafe { byte.write_volatile(byte.read_volatile() ^ 0x01) };
+            return;
+        }
+    }
 }
 
 /// Tells QEMU to quit with exit code 35, so the boot test can finish: the

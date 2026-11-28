@@ -145,6 +145,36 @@ impl Rsdp {
         }
     }
 
+    /// How many bytes from the start of `bytes` the root pointer takes, as
+    /// far as they tell: for a caller that reads memory in steps, so that
+    /// [`Rsdp::read`] gets exactly the root pointer. Fewer than 20 bytes
+    /// tell nothing, and the answer is 20. From 20 on the signature must be
+    /// right, and a revision below 2 means 20 bytes; from revision 2 the
+    /// answer is 36 until 36 bytes are given, then the length they state,
+    /// which must be at least 36. The checksums are not looked at; the
+    /// signature is, so that a caller stops before asking for more bytes of
+    /// something that is not a root pointer.
+    pub fn length(bytes: &[u8]) -> Result<usize, Error> {
+        let Some(first) = bytes.first_chunk::<RSDP_V1_SIZE>() else {
+            return Ok(RSDP_V1_SIZE);
+        };
+        if first.first_chunk() != Some(b"RSD PTR ") {
+            return Err(Error::BadSignature);
+        }
+        if get::<1>(first, 15)[0] < 2 {
+            return Ok(RSDP_V1_SIZE);
+        }
+        let Some(long) = bytes.first_chunk::<RSDP_V2_SIZE>() else {
+            return Ok(RSDP_V2_SIZE);
+        };
+        // A u32 always fits in a usize on the targets Bismuth builds for.
+        let length = usize::try_from(get_u32(long, 20)).map_err(|_| Error::LengthPastEnd)?;
+        if length < RSDP_V2_SIZE {
+            return Err(Error::LengthTooShort);
+        }
+        Ok(length)
+    }
+
     /// The table of tables to read. The XSDT when there is one: the
     /// specification says to use it if present, and this reader takes a
     /// zero address to mean it is absent. Otherwise (revision 0, or
@@ -156,6 +186,37 @@ impl Rsdp {
             0 => Root::Rsdt(self.rsdt_address),
             address => Root::Xsdt(address),
         }
+    }
+}
+
+/// What a table's header says before the rest of the table is read
+/// (section 5.2.6): its signature and its length. For a caller that reads
+/// memory in steps, the header first, then exactly the table for
+/// [`Table::read`]. Nothing is checked but the length: the checksum covers
+/// the whole table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    /// The four-character name of the table.
+    pub signature: [u8; 4],
+    /// The whole table's length in bytes, header included: at least 36.
+    pub length: usize,
+}
+
+impl Header {
+    /// Reads the header at the start of `bytes`, which must hold at least
+    /// its 36 bytes; bytes past them are not read. A stated length shorter
+    /// than the header is refused.
+    pub fn read(bytes: &[u8]) -> Result<Header, Error> {
+        let header = bytes.first_chunk::<HEADER_SIZE>().ok_or(Error::Truncated)?;
+        // A u32 always fits in a usize on the targets Bismuth builds for.
+        let length = usize::try_from(get_u32(header, 4)).map_err(|_| Error::LengthPastEnd)?;
+        if length < HEADER_SIZE {
+            return Err(Error::LengthTooShort);
+        }
+        Ok(Header {
+            signature: get(header, 0),
+            length,
+        })
     }
 }
 

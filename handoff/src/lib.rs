@@ -1,8 +1,9 @@
 //! The hand-off structure: what the boot stage tells the kernel about the
-//! machine, in a layout of Bismuth's own. Today it holds two things: the
+//! machine, in a layout of Bismuth's own. Today it holds three things: the
 //! memory map, which ranges of physical memory exist and what each may be
-//! used for, and since version 1.1 where the kernel's map of all physical
-//! memory starts and how far it reaches. `docs/handoff.md` explains it.
+//! used for, since version 1.1 where the kernel's map of all physical
+//! memory starts and how far it reaches, and since version 1.2 where the
+//! firmware's ACPI root pointer is. `docs/handoff.md` explains it.
 //!
 //! The structure is a run of bytes with every field at a stated offset,
 //! little-endian, so that the boot stage and the kernel agree on it without
@@ -52,12 +53,15 @@ pub const MAJOR: u16 = 1;
 /// The minor version this library writes when it is given the physical map,
 /// and the newest whose fields it reads. Any minor version is read; without
 /// a map the builder writes version 1.0.
-pub const MINOR: u16 = 1;
+pub const MINOR: u16 = 2;
 /// The size of the version 1.0 header, the least the reader accepts.
 pub const HEADER_SIZE: usize = 24;
 /// The size of the version 1.1 header, which adds the physical map's
-/// fields; a newer minor version may state a larger one.
+/// fields.
 pub const MAP_HEADER_SIZE: usize = 40;
+/// The size of the version 1.2 header, which adds the ACPI root pointer's
+/// address; a newer minor version may state a larger one.
+pub const ACPI_HEADER_SIZE: usize = 48;
 /// The size of one region entry.
 pub const REGION_SIZE: usize = 24;
 /// What the physical map's base and reach are multiples of: 2 MiB, the size
@@ -78,6 +82,8 @@ const AT_COUNT: usize = 20;
 // Version 1.1.
 const AT_MAP_BASE: usize = 24;
 const AT_MAP_REACH: usize = 32;
+// Version 1.2.
+const AT_ACPI_ROOT: usize = 40;
 
 /// Where the kernel finds all of physical memory: physical address `p`
 /// below `reach` is at virtual address `base + p`. Not every 2 MiB below
@@ -305,6 +311,9 @@ pub enum BuildError {
         /// The region's physical start.
         start: u64,
     },
+    /// An ACPI root pointer was given before the physical map: version 1.0
+    /// has no place for it, and version 1.2 keeps 1.1's map.
+    AcpiRootWithoutMap,
 }
 
 /// Collects the memory map in space the caller lends it, then writes the
@@ -316,6 +325,7 @@ pub struct Builder<'a> {
     space: &'a mut [Region],
     count: usize,
     physical_map: Option<PhysicalMap>,
+    acpi_root: u64,
 }
 
 impl<'a> Builder<'a> {
@@ -326,11 +336,12 @@ impl<'a> Builder<'a> {
             space,
             count: 0,
             physical_map: None,
+            acpi_root: 0,
         }
     }
 
     /// Records where the kernel's map of physical memory is, so that the
-    /// structure is written as version 1.1 with it. Refused, changing
+    /// structure is written as version 1.2 with it. Refused, changing
     /// nothing, unless the fields keep the rules of
     /// [`PhysicalMap::is_valid`].
     pub fn set_physical_map(&mut self, map: PhysicalMap) -> Result<(), BuildError> {
@@ -338,6 +349,18 @@ impl<'a> Builder<'a> {
             return Err(BuildError::BadPhysicalMap);
         }
         self.physical_map = Some(map);
+        Ok(())
+    }
+
+    /// Records the physical address of the firmware's ACPI root pointer,
+    /// zero for none, written in version 1.2's field as it is: the builder
+    /// does not check it, since only the kernel can say what it may read.
+    /// Refused, changing nothing, unless the physical map was set first.
+    pub fn set_acpi_root(&mut self, address: u64) -> Result<(), BuildError> {
+        if self.physical_map.is_none() {
+            return Err(BuildError::AcpiRootWithoutMap);
+        }
+        self.acpi_root = address;
         Ok(())
     }
 
@@ -467,8 +490,8 @@ impl<'a> Builder<'a> {
 
     /// Writes the structure at the start of `out`, regions sorted by address
     /// with neighbours of the same kind merged, and returns its length:
-    /// version 1.1 with the physical map if one was set, version 1.0
-    /// without. Bytes of `out` past that length are left as they were, and
+    /// version 1.2 with the physical map and the ACPI root pointer (zero
+    /// unless one was set) if a map was set, version 1.0 without. Bytes of `out` past that length are left as they were, and
     /// a refusal writes nothing. With a map, a region of a kind the map covers
     /// that ends past its reach is refused, as the reader would.
     pub fn write(&mut self, out: &mut [u8]) -> Result<usize, BuildError> {
@@ -482,7 +505,7 @@ impl<'a> Builder<'a> {
             return Err(BuildError::MemoryPastMap { start: past.start });
         }
         let (minor, header_size) = match self.physical_map {
-            Some(_) => (MINOR, MAP_HEADER_SIZE),
+            Some(_) => (MINOR, ACPI_HEADER_SIZE),
             None => (0, HEADER_SIZE),
         };
         // The count and the length must fit their 32-bit fields.
@@ -512,6 +535,7 @@ impl<'a> Builder<'a> {
         if let Some(map) = self.physical_map {
             put(header, AT_MAP_BASE, &map.base.to_le_bytes());
             put(header, AT_MAP_REACH, &map.reach.to_le_bytes());
+            put(header, AT_ACPI_ROOT, &self.acpi_root.to_le_bytes());
         }
         let (entries, _) = table.as_chunks_mut::<REGION_SIZE>();
         for (entry, region) in entries.iter_mut().zip(regions) {
@@ -603,6 +627,8 @@ pub struct Handoff<'a> {
     table: &'a [[u8; REGION_SIZE]],
     /// The physical map, from version 1.1 on.
     physical_map: Option<PhysicalMap>,
+    /// The ACPI root pointer's address, from version 1.2 on, if not zero.
+    acpi_root: Option<u64>,
 }
 
 impl<'a> Handoff<'a> {
@@ -612,7 +638,8 @@ impl<'a> Handoff<'a> {
     /// knows, inside the stated sizes, and is skipped. Version 1.0 has no
     /// physical map; from 1.1 on the header must hold its fields, which
     /// must keep the rules, and every region of a kind it covers must lie inside
-    /// its reach.
+    /// its reach. From 1.2 on the header must also hold the ACPI root
+    /// pointer's field, whose value is passed on unchecked.
     pub fn read(bytes: &'a [u8]) -> Result<Self, ReadError> {
         let header = bytes
             .first_chunk::<HEADER_SIZE>()
@@ -631,10 +658,10 @@ impl<'a> Handoff<'a> {
             return Err(ReadError::LengthPastEnd);
         }
         let minor = u16::from_le_bytes(get(header, AT_MINOR));
-        let least = if minor >= 1 {
-            MAP_HEADER_SIZE
-        } else {
-            HEADER_SIZE
+        let least = match minor {
+            0 => HEADER_SIZE,
+            1 => MAP_HEADER_SIZE,
+            _ => ACPI_HEADER_SIZE,
         };
         let header_size = get_u32(header, AT_HEADER_SIZE) as usize;
         if header_size < least || header_size > length {
@@ -653,6 +680,8 @@ impl<'a> Handoff<'a> {
         } else {
             None
         };
+        // Inside the header too, from minor version 2 on.
+        let acpi_root = Some(get_u64(bytes, AT_ACPI_ROOT)).filter(|root| minor >= 2 && *root != 0);
         let count = get_u32(header, AT_COUNT) as usize;
         let table_end = count
             .checked_mul(REGION_SIZE)
@@ -685,6 +714,7 @@ impl<'a> Handoff<'a> {
         Ok(Handoff {
             table,
             physical_map,
+            acpi_root,
         })
     }
 
@@ -692,6 +722,14 @@ impl<'a> Handoff<'a> {
     /// `None` for version 1.0.
     pub fn physical_map(&self) -> Option<PhysicalMap> {
         self.physical_map
+    }
+
+    /// The physical address of the firmware's ACPI root pointer, from
+    /// version 1.2 on: `None` before 1.2, and when the field is zero, which
+    /// means the firmware gave none. Not checked: it need not be aligned,
+    /// and whether the kernel may read there is for the kernel to decide.
+    pub fn acpi_root(&self) -> Option<u64> {
+        self.acpi_root
     }
 
     /// The regions, sorted by address and not overlapping.

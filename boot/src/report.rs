@@ -590,6 +590,9 @@ pub fn handoff_error_line(failure: &HandoffFailure) -> Line {
                 .push("lists memory at ")
                 .push_hex(start)
                 .push(" past the physical map"),
+            BuildError::AcpiRootWithoutMap => {
+                line.push("has an ACPI root pointer but no physical map")
+            }
         };
     };
     match *failure {
@@ -1410,6 +1413,10 @@ mod tests {
             (
                 HandoffFailure::Write(BuildError::MemoryPastMap { start: 0x2000_0000 }),
                 "the structure lists memory at 0x20000000 past the physical map",
+            ),
+            (
+                HandoffFailure::PhysicalMap(BuildError::AcpiRootWithoutMap),
+                "the structure has an ACPI root pointer but no physical map",
             ),
         ];
         for (failure, reason) in cases {

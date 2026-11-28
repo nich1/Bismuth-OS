@@ -6,12 +6,14 @@
 //! kernel checks what of that state it can, loads its own descriptor tables
 //! in place of the firmware's, reads the hand-off structure the boot stage
 //! left it, prints what it was told, proves the map of physical memory from
-//! its own side and prints what it found, then one more line on the serial
-//! port, and stops.
+//! its own side and prints what it found, reads the ACPI tables through the
+//! map and prints what interrupt hardware they describe, then one more line
+//! on the serial port, and stops.
 
 #![no_std]
 #![no_main]
 
+mod acpi;
 mod cpu;
 mod deliberate;
 mod entry;
@@ -151,6 +153,23 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
             None
         },
     });
+    // The ACPI tables, through the map, after the deliberate faults so that
+    // a fault scenario does not depend on them. Without them the next steps
+    // (the interrupt controllers) cannot be taken, so an error stops the
+    // kernel like the others.
+    let memory = AcpiMemory {
+        read: &read,
+        physical: &physical,
+    };
+    match acpi::read(&read, &memory) {
+        Ok(summary) => serial.write_str(acpi::summary_line(&summary).as_str()),
+        Err(error) => {
+            serial.write_str(acpi::error_line(&error).as_str());
+            serial.write_str("\n");
+            stop_failed();
+        }
+    }
+    serial.write_str("\n");
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);
@@ -238,6 +257,27 @@ fn prove_map(
         tables: tables_found,
         frame,
     })
+}
+
+/// The ACPI tables' bytes, read in place through the map of physical
+/// memory, and only where the hand-off's regions allow.
+struct AcpiMemory<'a> {
+    read: &'a bismuth_handoff::Handoff<'a>,
+    physical: &'a physical::Physical,
+}
+
+impl acpi::Memory for AcpiMemory<'_> {
+    fn bytes(&self, at: u64, length: u64) -> Result<&[u8], acpi::Refusal> {
+        acpi::allowed(self.read, self.physical.reach(), at, length)?;
+        // SAFETY: `allowed` has just found every byte in regions the
+        // hand-off lists as ACPI reclaimable or ACPI preserved, inside the
+        // reach. Those kinds are covered by the map, and the kernel's proof
+        // found every block that holds covered memory mapped, so every byte
+        // is mapped and readable. Nothing in the kernel writes those kinds,
+        // and the firmware changes nothing there but the FACS, which is
+        // never asked for: the slice stays as it is while it lives.
+        unsafe { self.physical.bytes(at, length) }.map_err(|_| acpi::Refusal::OutsideReach)
+    }
 }
 
 #[panic_handler]

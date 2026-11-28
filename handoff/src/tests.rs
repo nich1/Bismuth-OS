@@ -88,6 +88,22 @@ fn encode_map(minor: u16, header_size: u32, base: u64, reach: u64, regions: &[Ra
     bytes
 }
 
+/// As [`encode_map`] for version 1.2 or later with a header of
+/// `header_size` bytes, at least 48: the ACPI root pointer's physical
+/// address at 40.
+fn encode_acpi(
+    minor: u16,
+    header_size: u32,
+    base: u64,
+    reach: u64,
+    root: u64,
+    regions: &[Raw],
+) -> Vec<u8> {
+    let mut bytes = encode_map(minor, header_size, base, reach, regions);
+    put64(&mut bytes, 40, root);
+    bytes
+}
+
 /// Three regions of version 1.1, under a map reaching 2 MiB.
 fn three_mapped() -> Vec<u8> {
     encode_map(
@@ -735,23 +751,147 @@ fn refuses_another_major_version() {
 
 #[test]
 fn accepts_a_newer_minor_version_and_skips_what_it_added() {
-    // Version 1.7: the fields of 1.1, eight more header bytes, and sixteen
+    // Version 1.7: the fields of 1.2, eight more header bytes, and sixteen
     // bytes of later fields after the regions.
-    let mut bytes = encode(1, 7, 48, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
+    let mut bytes = encode(1, 7, 56, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
     put64(&mut bytes, 24, MAP_BASE);
     put64(&mut bytes, 32, TWO_MIB);
+    put64(&mut bytes, 40, 0x0F77_E014);
     assert_eq!(
         read_back(&bytes),
         [at(0, 2, Kind::Usable), at(4, 1, Kind::Kernel)]
     );
+    let handoff = Handoff::read(&bytes).unwrap();
     assert_eq!(
-        Handoff::read(&bytes).unwrap().physical_map(),
+        handoff.physical_map(),
         Some(PhysicalMap {
             base: MAP_BASE,
             reach: TWO_MIB
         })
     );
-    assert!(Handoff::read(&encode_map(u16::MAX, 40, MAP_BASE, TWO_MIB, &[])).is_ok());
+    assert_eq!(handoff.acpi_root(), Some(0x0F77_E014));
+    assert!(Handoff::read(&encode_acpi(u16::MAX, 48, MAP_BASE, TWO_MIB, 0, &[])).is_ok());
+    // Every minor version from 2 on keeps 1.2's field, so its header must
+    // hold it.
+    assert_eq!(
+        refused(&encode_map(u16::MAX, 40, MAP_BASE, TWO_MIB, &[])),
+        ReadError::BadHeaderSize
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The ACPI root pointer's field (version 1.2).
+
+#[test]
+fn reads_the_acpi_root_pointer_of_version_1_2() {
+    let regions = [(0, 16, 1), (16 * PAGE, 4, 6)];
+    let bytes = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0x0F77_E014, &regions);
+    let handoff = Handoff::read(&bytes).expect("accepted");
+    assert_eq!(handoff.acpi_root(), Some(0x0F77_E014));
+    assert_eq!(
+        handoff.regions().collect::<Vec<_>>(),
+        [at(0, 16, Kind::Usable), at(16, 4, Kind::AcpiReclaimable)]
+    );
+    // Not aligned: QEMU's ends in 0x014. Any value is passed on as it is;
+    // the kernel decides what it may read.
+    for root in [1, 0x14, u64::MAX, PHYSICAL_LIMIT] {
+        let bytes = encode_acpi(2, 48, MAP_BASE, TWO_MIB, root, &regions);
+        assert_eq!(Handoff::read(&bytes).unwrap().acpi_root(), Some(root));
+    }
+    // Zero means the firmware gave none.
+    let bytes = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0, &regions);
+    assert_eq!(Handoff::read(&bytes).unwrap().acpi_root(), None);
+}
+
+#[test]
+fn versions_before_1_2_have_no_acpi_root_pointer() {
+    // Version 1.1, whose header ends before the field; and version 1.1 and
+    // 1.0 with longer headers, whose bytes 40 to 47 are not the field.
+    let mut longer = encode_map(1, 48, MAP_BASE, TWO_MIB, &[(0, 1, 1)]);
+    put64(&mut longer, 40, 0x0F77_E014);
+    let mut old = encode(1, 0, 48, &[(0, 1, 1)], 0);
+    put64(&mut old, 40, 0x0F77_E014);
+    for bytes in [three_mapped(), longer, old, three()] {
+        assert_eq!(Handoff::read(&bytes).unwrap().acpi_root(), None);
+    }
+}
+
+#[test]
+fn version_1_2_needs_a_header_with_the_acpi_root_pointer() {
+    for size in [24, 40, 47] {
+        let mut bytes = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0x1000, &[(0, 1, 1)]);
+        put32(&mut bytes, 16, size);
+        assert_eq!(refused(&bytes), ReadError::BadHeaderSize, "{size}");
+    }
+    // Version 1.2 still keeps 1.1's rules for the map's fields.
+    for (base, reach) in BAD_MAPS {
+        let bytes = encode_acpi(2, 48, base, reach, 0x1000, &[(0, 1, 1)]);
+        assert_eq!(refused(&bytes), ReadError::BadPhysicalMap, "{base:#x}");
+    }
+}
+
+#[test]
+fn a_1_1_reader_reads_a_1_2_structure_as_1_1() {
+    // What a reader of version 1.1 does with a structure of 1.2: it reads
+    // the map at 24 and 32 and the regions from the stated header size, and
+    // skips the bytes in between. The same bytes stated as minor version 1
+    // stand for that reader: they keep its rules and give the same map and
+    // regions.
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder.add_firmware(ACPI_RECLAIM, 16 * PAGE, 4).unwrap();
+    let map = PhysicalMap {
+        base: MAP_BASE,
+        reach: TWO_MIB,
+    };
+    builder.set_physical_map(map).unwrap();
+    builder.set_acpi_root(16 * PAGE + 0x14).unwrap();
+    let mut bytes = written(&mut builder);
+    let new = Handoff::read(&bytes).unwrap();
+    let (regions, root) = (new.regions().collect::<Vec<_>>(), new.acpi_root());
+    assert_eq!(root, Some(16 * PAGE + 0x14));
+    put16(&mut bytes, 10, 1);
+    let old = Handoff::read(&bytes).expect("a 1.1 reader accepts it");
+    assert_eq!(old.physical_map(), Some(map));
+    assert_eq!(old.regions().collect::<Vec<_>>(), regions);
+    assert_eq!(old.acpi_root(), None);
+}
+
+#[test]
+fn the_builder_writes_the_acpi_root_pointer_as_documented() {
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder.add_firmware(ACPI_RECLAIM, 16 * PAGE, 4).unwrap();
+    let map = PhysicalMap {
+        base: MAP_BASE,
+        reach: TWO_MIB,
+    };
+    builder.set_physical_map(map).unwrap();
+    // Without a root pointer, version 1.2 with zero in its place.
+    let regions = [(0, 16, 1), (16 * PAGE, 4, 6)];
+    let none = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0, &regions);
+    assert_eq!(written(&mut builder), none);
+    builder.set_acpi_root(0x10_014).unwrap();
+    let some = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0x10_014, &regions);
+    assert_eq!(written(&mut builder), some);
+    // Zero sets it back to none.
+    builder.set_acpi_root(0).unwrap();
+    assert_eq!(written(&mut builder), none);
+}
+
+#[test]
+fn the_builder_refuses_an_acpi_root_pointer_without_a_map() {
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    // Version 1.0 has no place for it, and 1.2 needs 1.1's map.
+    assert_eq!(
+        builder.set_acpi_root(0x10_014),
+        Err(BuildError::AcpiRootWithoutMap)
+    );
+    assert_eq!(written(&mut builder), encode(1, 0, 24, &[(0, 16, 1)], 0));
 }
 
 // ---------------------------------------------------------------------------
@@ -912,11 +1052,13 @@ fn the_builder_writes_the_map_as_documented() {
             reach: 2 * TWO_MIB,
         })
         .unwrap();
-    let expected = encode_map(
-        1,
-        40,
+    // Version 1.2, since a map is given, with no ACPI root pointer.
+    let expected = encode_acpi(
+        2,
+        48,
         MAP_BASE,
         2 * TWO_MIB,
+        0,
         &[
             (0, 16, 1),
             (16 * PAGE, 4, 4),
@@ -1282,6 +1424,37 @@ fn damaged_structures_with_a_map_are_refused_or_keep_its_rules() {
     damage_many(valid, &fields, 0x5EED_B15B_4A4D_0002);
 }
 
+/// The same for version 1.2, with the ACPI root pointer among the targets,
+/// which any accepted structure must report only from minor version 2 on
+/// and never as zero.
+#[test]
+fn damaged_structures_with_an_acpi_root_are_refused_or_keep_the_rules() {
+    let regions: [Raw; 4] = [
+        (0, 16, 1),
+        (16 * PAGE, 4, 6),
+        (0x10_0000, 0x100, 3),
+        (0xFEC0_0000, 1, 8),
+    ];
+    let mut valid = encode(1, 2, 48, &regions, 8);
+    put64(&mut valid, 24, MAP_BASE);
+    put64(&mut valid, 32, 0x60_0000);
+    put64(&mut valid, 40, 16 * PAGE + 0x14);
+    let mut fields: Vec<(usize, usize)> = vec![
+        (8, 2),
+        (10, 2),
+        (12, 4),
+        (16, 4),
+        (20, 4),
+        (24, 8),
+        (32, 8),
+        (40, 8),
+    ];
+    for i in 0..regions.len() {
+        fields.extend([(0, 8), (8, 8), (16, 4)].map(|(f, w)| (48 + 24 * i + f, w)));
+    }
+    damage_many(valid, &fields, 0x5EED_B15B_4A4D_0003);
+}
+
 /// Damages `valid` 50,000 times, each time in one to four of `fields`
 /// (offset, width) or bytes, and sometimes cut short, and checks what the
 /// reader accepts.
@@ -1351,6 +1524,14 @@ fn damage_many(mut valid: Vec<u8>, fields: &[(usize, usize)], seed: u64) {
                     inside.start <= table.start.cast() && table.end.cast() <= inside.end,
                     "case {case}: the regions are outside the bytes"
                 );
+                let minor = u16::from_le_bytes([bytes[10], bytes[11]]);
+                match handoff.acpi_root() {
+                    Some(root) => {
+                        assert!(minor >= 2 && root != 0, "case {case}: {root:#x}");
+                        assert_eq!(root, get_u64(&bytes, 40), "case {case}");
+                    }
+                    None => assert!(minor < 2 || get_u64(&bytes, 40) == 0, "case {case}"),
+                }
                 let map = handoff.physical_map();
                 if let Some(map) = map {
                     assert!(map.base >= MAP_BASE, "case {case}: {map:x?}");
