@@ -4,7 +4,8 @@
 //! pointer to its "system table", a structure of pointers to firmware
 //! services. Only the fields the boot stage reads are declared here; the
 //! layouts come from the UEFI specification, version 2.10: section 4.3
-//! (system table) and section 12.4 (simple text output) in this file, and the
+//! (system table), section 4.6 (configuration table) and section 12.4
+//! (simple text output) in this file, and the
 //! sections named in the submodules for the rest.
 //!
 //! - `boot_services`: memory allocation, protocol lookup, and reading the
@@ -49,8 +50,8 @@ pub struct TableHeader {
     reserved: u32,
 }
 
-/// The start of the UEFI system table (section 4.3). Fields after the boot
-/// services table are not declared because nothing here reads them.
+/// The UEFI system table (section 4.3, `EFI_SYSTEM_TABLE`), every field up
+/// to the configuration table, which is its last.
 #[repr(C)]
 pub struct SystemTable {
     header: TableHeader,
@@ -64,6 +65,62 @@ pub struct SystemTable {
     standard_error: *mut c_void,
     runtime_services: *mut c_void,
     boot_services: *mut boot_services::Table,
+    number_of_table_entries: usize,
+    configuration_table: *const ConfigurationTable,
+}
+
+/// One entry of the firmware's configuration table (section 4.6,
+/// `EFI_CONFIGURATION_TABLE`): a GUID naming a table and the table's
+/// address. The GUID is kept as its bytes in memory.
+#[repr(C)]
+struct ConfigurationTable {
+    vendor_guid: [u8; 16],
+    vendor_table: *mut c_void,
+}
+
+// Section 4.3: after the 24-byte header come eleven pointer-sized fields,
+// the firmware revision padded to eight bytes among them, so the count is
+// at 104 and the table's address at 112. Section 4.6: an entry is the
+// 16-byte GUID and an address, 24 bytes.
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(SystemTable, boot_services) == 96);
+    assert!(offset_of!(SystemTable, number_of_table_entries) == 104);
+    assert!(offset_of!(SystemTable, configuration_table) == 112);
+    assert!(size_of::<ConfigurationTable>() == 24);
+};
+
+/// The physical address of the ACPI root pointer the firmware's
+/// configuration table names (`handoff::acpi_root`: the ACPI 2.0 entry,
+/// then the 1.0 one), or zero if it names none or the system table is
+/// unusable. Nothing at the address is read.
+///
+/// # Safety
+///
+/// `table` must be null or the pointer the firmware passed to the entry
+/// point, and boot services must still be running.
+pub unsafe fn acpi_root(table: *mut SystemTable) -> u64 {
+    // SAFETY: the caller guarantees `table` is null or points to the
+    // firmware's system table, which stays valid during boot services.
+    let Some(table) = (unsafe { table.as_ref() }) else {
+        return 0;
+    };
+    if table.header.signature != SYSTEM_TABLE_SIGNATURE || table.configuration_table.is_null() {
+        return 0;
+    }
+    // SAFETY: section 4.3 says the configuration table is an array of
+    // `number_of_table_entries` entries at that address, which the firmware
+    // keeps while boot services run; the system table was checked above,
+    // and memory is identity mapped while boot services run (section
+    // 2.3.4), so the address is a pointer. Entries are 8-byte aligned.
+    let entries = unsafe {
+        core::slice::from_raw_parts(table.configuration_table, table.number_of_table_entries)
+    };
+    crate::handoff::acpi_root(
+        entries
+            .iter()
+            .map(|entry| (entry.vendor_guid, entry.vendor_table as u64)),
+    )
 }
 
 /// The start of the firmware's text-output interface.

@@ -30,7 +30,9 @@ The boot stage then does eight things:
    needs no firmware help, which makes it the most dependable way to get text
    out of a machine this early.
 2. **Prints a line on the firmware's console,** using the system table, so
-   something also appears on the screen.
+   something also appears on the screen. It also notes where the ACPI root
+   pointer is (see "The ACPI root pointer" below), for the hand-off; it
+   prints nothing about it.
 3. **Reads the kernel file and checks it.** It reads
    `EFI\BISMUTH\KERNEL.ELF` from the disk it was started from, hands the bytes
    to the `elf` reader (described below) and writes one more line to the
@@ -101,9 +103,10 @@ The boot stage then does eight things:
    the firmware returned one.
 7. **Builds the hand-off structure.** From the saved map it writes
    Bismuth's own memory map into the hand-off window, with the kernel's
-   segments, its stack and its table frames marked as the kernel's, and
-   where the map of physical memory starts and how far it reaches (see
-   "The hand-off" below and `docs/handoff.md`). If the hand-off library
+   segments, its stack and its table frames marked as the kernel's, where
+   the map of physical memory starts and how far it reaches, and where the
+   ACPI root pointer is (see "The hand-off" below and `docs/handoff.md`).
+   If the hand-off library
    refuses, it writes a line starting `BISMUTH HANDOFF ERROR:` instead:
    a firmware descriptor (named by its start) is unaligned, ends past
    2^52 or overlaps another, a range of the kernel's is not wholly the
@@ -122,16 +125,38 @@ The boot stage then does eight things:
    prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093 stack=10720` (QEMU with 256 MiB), then `BISMUTH KERNEL OK`
-   on the serial port, and stops.
+   frame=65093 stack=11280` (QEMU with 256 MiB), reads the ACPI tables
+   through the map and prints `BISMUTH KERNEL ACPI processors=1 more=0
+   lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1`
+   (`docs/kernel.md`, "The ACPI tables"), then `BISMUTH KERNEL OK` on the
+   serial port, and stops.
 
 Each failure gets its own line, and then the boot stage stops, putting the
 processor to sleep in a loop, because it is the only thing running. There
 is no screen to rely on and nobody to report to, so a clear message on the
 serial port is the only way to learn what went wrong.
 
-The memory map reaches the kernel only through the hand-off structure;
-nothing else is passed to it.
+The memory map and the ACPI root pointer's address reach the kernel only
+through the hand-off structure; nothing else is passed to it.
+
+### The ACPI root pointer
+
+The firmware publishes a few tables of its own for the operating system
+through the system table's *configuration table*: an array of entries,
+each a GUID naming a table and the table's address (UEFI 2.10, section
+4.3 for the system table's `NumberOfTableEntries` and
+`ConfigurationTable` fields, section 4.6 for the entries). The ACPI root
+pointer is one of them, named by one of two GUIDs from section 4.6.1.1:
+`EFI_ACPI_TABLE_GUID` for ACPI 2.0 and later, `ACPI_TABLE_GUID` for ACPI
+1.0. The boot stage takes the 2.0 entry's address if there is one, else
+the 1.0 entry's (`boot/src/handoff.rs`, `acpi_root`), while boot services
+still run, since the specification promises the table only then. It does
+not search memory for the root pointer, and does not require it to be
+aligned: QEMU's is at `0x0F77E014`. A GUID is compared by its bytes in
+memory, where its first three fields are little-endian (appendix A).
+With neither entry, or an unusable system table, the address is zero;
+the boot stage does not stop for that, and the kernel reports it. Nothing
+at the address is read or checked here: the kernel does that.
 
 ### Leaving the firmware
 
@@ -216,13 +241,20 @@ frames set aside: 54 for the kernel's addresses and as many as the first
 reading of the memory map called for the map of physical memory (two
 under QEMU with 256 MiB), more than the map took if the second reading
 needs fewer. It also records the map's
-base and reach. It writes the structure into the hand-off window's pages,
+base and reach and the ACPI root pointer's address. It writes the
+structure into the hand-off window's pages,
 allocated before the map was read, and never writes them again. Any
 refusal stops the boot with a `BISMUTH HANDOFF ERROR:` line. The test
 build with the `damage-handoff` feature also damages the structure's
 marker once it is written, the one with `damage-physical-map` moves
 the map's base 4 KiB off 2 MiB, and the one with `move-physical-map`
-moves it by 512 GiB, under top-level entry 257, for the boot test.
+moves it by 512 GiB, under top-level entry 257, for the boot test. The
+ones with `drop-acpi-root`, `move-acpi-root` and `unlisted-acpi-root`
+record no root pointer, one at 2 GiB or one at 640 KiB instead of the
+firmware's, and the one with `damage-madt` flips one bit of the
+firmware's MADT (the low bit of its OEM revision, byte 24) while boot
+services run, finding it with the ACPI reader through the identity
+mapping, so that its checksum fails.
 
 ### How the kernel is entered
 
@@ -311,7 +343,8 @@ relies on all of it, and must not rely on anything not listed.
   gone. The specification says the firmware should clear the system
   table's pointers to them, and QEMU's firmware does, but that is not
   guaranteed. Its runtime services remain, but nothing is passed to the
-  kernel to find them with yet.
+  kernel to find them with yet. Its ACPI tables stay where it put them;
+  the hand-off gives the root pointer's address.
 - **The serial port:** set to 115200 baud, 8 data bits, no parity, one
   stop bit by the boot stage, and written to by it and, until boot
   services ended, by the firmware.
@@ -568,8 +601,9 @@ it onto the boot disk at `target/esp/EFI/BISMUTH/KERNEL.ELF`, next to the
 boot stage. Today the
 kernel's entry function checks its entry state, loads its own processor
 tables and writes `BISMUTH KERNEL TABLES OK`, reads the hand-off structure
-and writes its `MEMORY` line, then writes `BISMUTH KERNEL OK` and stops the
-processor in a loop. If the kernel panics, it writes `BISMUTH KERNEL PANIC`
+and writes its `MEMORY` line, proves the map of physical memory and writes
+its line, reads the ACPI tables and writes its `ACPI` line, then writes
+`BISMUTH KERNEL OK` and stops the processor in a loop. If the kernel panics, it writes `BISMUTH KERNEL PANIC`
 instead and stops; if it faults, it writes a `BISMUTH KERNEL FAULT` line
 and stops (`docs/kernel.md`).
 
@@ -660,20 +694,26 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    structure's marker after writing it, a third with `damage-physical-map`,
    which moves the physical map's base in it off 2 MiB, a fourth with
    `move-physical-map`, which moves the base by 512 GiB to where nothing
-   is mapped, and one more
+   is mapped, four more with `drop-acpi-root`, `move-acpi-root`,
+   `unlisted-acpi-root` and `damage-madt` (kept in target/boot-no-acpi,
+   target/boot-moved-acpi, target/boot-unlisted-acpi and
+   target/boot-damaged-madt), and one more
    kernel file for each of the kernel's nine `fault-*` features, which
    make one fault each once the kernel's physical map line is printed.
 2. For each scenario below it lays out a separate disk folder, starts QEMU
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
-   of memory, or 5 GiB for the two scenarios that say so. No window is
+   of memory, or 5 GiB for the three scenarios that say so, and one
+   processor, or two with room for four (`-smp 2,maxcpus=4`) for the one
+   that says so. No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
 4. The boot stage prints its lines. If anything failed, it then writes to
    a special QEMU device that makes QEMU quit with exit code 35. Otherwise
    it jumps to the kernel, which prints its own line and makes QEMU quit
    with codes of its own: 65 once it has printed `BISMUTH KERNEL OK`, 67
-   if it panicked, refused its entry state or the hand-off structure, or
-   reported a fault. (33 was the boot stage's success before it started the
+   if it panicked, refused its entry state or the hand-off structure,
+   found the map wrong, could not read the ACPI tables, or reported a
+   fault. (33 was the boot stage's success before it started the
    kernel; nothing uses it now.)
 5. A scenario passes if the serial output contains `BISMUTH BOOT OK` and then
    its expected lines in order, and QEMU exits with the expected code within
@@ -682,15 +722,18 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    number must fall in. A range written `[usable:40000..=60000]` also
    names the number, and a later expected line's `[=usable]` must then be
    the same number, and `[=usable+70]` that number plus 70: that is how
-   the kernel's counts are held to the boot stage's. Anything else fails,
-   and the captured output is shown.
+   the kernel's counts are held to the boot stage's. `[hex]` matches `0x`
+   and every lowercase hexadecimal digit that follows, for an address the
+   test cannot know; it cannot be followed directly by text that starts
+   with such a digit. Anything else fails, and the captured output is
+   shown.
    If the firmware reports a processor exception (a line starting `!!!!
    X64 Exception Type`), for example because the kernel faulted, the test
    stops QEMU at once rather than wait for the time limit, since the
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The twenty-six scenarios: the seventeen in the table below, then the
+The thirty-two scenarios: the twenty-three in the table below, then the
 nine fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -721,12 +764,16 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (10720 measured). So the usable memory the kernel
-reports is tied to what QEMU was given.
+stack used by the proof (11280 measured). So the usable memory the kernel
+reports is tied to what QEMU was given. A boot that gets as far as the
+kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
+processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
+overrides=5 pic=1`: what QEMU's q35 machine has, with one processor
+unless the scenario says otherwise (`docs/kernel.md`, "The ACPI tables").
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
-| The real kernel file | Started, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file | Started, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | No kernel file | `BISMUTH KERNEL FILE ERROR: file not found` | 35 |
 | An empty file | `BISMUTH KERNEL FILE ERROR: file is empty` | 35 |
 | A file whose signature is damaged | `BISMUTH KERNEL FILE ERROR: ELF reader: BadSignature` | 35 |
@@ -734,7 +781,7 @@ reports is tied to what QEMU was given.
 | The kernel moved to a low address | `BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000` | 35 |
 | The second segment moved onto the first one's page | `BISMUTH KERNEL PLACE ERROR: segments 0 and 1 share a page` | 35 |
 | The last segment grown to 64 MiB | `BISMUTH KERNEL PLACE ERROR: ... pages, more than the limit of 16384` | 35 |
-| The last segment grown by two pages the file does not fill | Started, with the pages and sum the test lays out from this file, then `BISMUTH KERNEL OK` | 65 |
+| The last segment grown by two pages the file does not fill | Started, with the pages and sum the test lays out from this file, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | The entry point moved to the start of the read-only segment | `BISMUTH KERNEL PLACE ERROR: entry point not in an executable segment` | 35 |
 | The last segment moved onto the last page of the address range | `BISMUTH KERNEL PLACE ERROR: segment ... uses the last page of the address range`, naming the last segment | 35 |
 | The real kernel file, on a processor without no-execute pages (QEMU's `-cpu qemu64,-nx`) | The `FILE OK` and `COPIED` lines, then `BISMUTH KERNEL MAP ERROR: the processor cannot mark pages no-execute` | 35 |
@@ -742,7 +789,13 @@ reports is tied to what QEMU was given.
 | The real kernel file, started by the boot stage built to damage the hand-off structure's marker | Started up to the `JUMP` line and the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the marker is wrong`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base off 2 MiB | Started up to the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
-| The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with two processors and room for four (`-smp 2,maxcpus=4`) | Started, then the ACPI line with `processors=2`: QEMU lists the two missing processors too, not enabled, and its MADT is revision 3, so `more=0`; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to give no ACPI root pointer | Started, then `BISMUTH KERNEL ACPI ERROR: the hand-off gives no root pointer`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to give a root pointer at 2 GiB | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 reaches past the map of physical memory`, and never `BISMUTH KERNEL OK` | 67 |
+| The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
 OK`, which the kernel prints once it has loaded its own tables, right after
@@ -754,7 +807,9 @@ line; they are described in `docs/kernel.md`. The 5 GiB boots take about
 1.5 s for 256 MiB; they were not timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
-`move-physical-map`, `panic-at-entry` and `fault-*` features are off in normal builds. On a real PC nothing
+`move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
+`unlisted-acpi-root`, `damage-madt`, `panic-at-entry` and `fault-*`
+features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage
@@ -781,7 +836,9 @@ The structures in `boot/src/uefi.rs` and the files beside it follow the UEFI
 specification (version 2.10), declared by hand, and their comments name the
 sections: 2.3.4 for the identity mapping on x64, 4.3 for the system table
 (and its boot services pointer, read again after the exit in the test
-build), 4.4 for the boot services table, 7.2 for memory and page allocation and
+build, and its configuration table fields), 4.4 for the boot services
+table, 4.6 for the configuration table's entries and 4.6.1.1 for the two
+ACPI GUIDs, whose byte order in memory is appendix A's, 7.2 for memory and page allocation and
 for `GetMemoryMap`, the memory descriptor and its attribute bits
 (`EFI_MEMORY_SP`), 7.3 for looking up a
 protocol, 7.4 for `ExitBootServices`, 9.1 for the Loaded Image
@@ -794,7 +851,9 @@ boot services, and the reading and count of the map's descriptors, are in
 
 The ELF layouts in `elf/src/lib.rs` follow the System V ABI's ELF
 specification (chapters 4 and 5) and its x86-64 supplement, as the comments
-there cite.
+there cite. The `damage-madt` build's one write to the MADT relies on the
+ACPI reader, whose layouts follow ACPI 6.5, chapter 5, and on the
+header's OEM revision being at byte 24 (section 5.2.6).
 
 The address table layouts in `paging/src/lib.rs` follow the Intel 64 and
 IA-32 Architectures Software Developer's Manual, volume 3A, chapter 4

@@ -16,5 +16,7 @@ bismuth-handoff = { path = "../handoff" }
 bismuth-paging = { path = "../paging" }
 
 [dev-dependencies]
-# Part of this repository: the kernel's fault report, tested here, uses it.
+# Part of this repository: the kernel's fault report and its reading of the
+# ACPI tables, tested here, use them.
+bismuth-acpi = { path = "../acpi" }
 bismuth-descriptors = { path = "../descriptors" }
