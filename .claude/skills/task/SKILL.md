@@ -53,15 +53,19 @@ one holds.
    `explainer` agent the change. It updates the explainers in `docs/` and
    checks the map's rows for accuracy and plain wording.
    *Check:* the last line of `cargo xtask check` is `check passed`, and its
-   output has a line starting `check: map: ok`. For the map it catches only
-   a row naming a path that does not exist, so check by eye that every
-   addition has a row.
+   output has a line starting `check: map: ok`. For the map it catches a
+   row naming a path that does not exist, and, with no row, a `.rs` file
+   under a `src` folder, a file under `tools`, `.github` or `.githooks`, or
+   a folder directly under `.claude`, tracked or untracked but not ignored. It does
+   not catch an addition inside a file, such as a command or a feature, so
+   check those by eye.
 
 8. **Open the pull request.** Use the `open-pr` skill. If step 6 opened a
    draft, do not open another: push the commits made since then with
    `git push origin refs/heads/<branch>:refs/heads/<branch>`, then replace
-   the description with `cargo xtask pr-edit`. The draft is marked ready
-   only now, by that skill's last step.
+   the description with `cargo xtask pr-edit --body-file <path>`, which
+   leaves the title as it is. The draft is marked ready only now, by that
+   skill's last step.
    *Check:* the pull request exists, its head is the branch's last commit,
    and its checks are running.
 

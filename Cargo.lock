@@ -35,6 +35,10 @@ name = "bismuth-frames"
 version = "0.0.0"
 
 [[package]]
+name = "bismuth-gpt"
+version = "0.0.0"
+
+[[package]]
 name = "bismuth-handoff"
 version = "0.0.0"
 
@@ -58,6 +62,13 @@ version = "0.0.0"
 
 [[package]]
 name = "bismuth-pci"
+version = "0.0.0"
+dependencies = [
+ "bismuth-acpi",
+]
+
+[[package]]
+name = "bismuth-timers"
 version = "0.0.0"
 dependencies = [
  "bismuth-acpi",
