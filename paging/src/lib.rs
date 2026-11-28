@@ -51,8 +51,8 @@ pub const LARGE_PAGE_SIZE: u64 = 0x20_0000;
 pub trait PhysicalMemory {
     /// Hands out the physical address of an unused 4 KiB-aligned frame below
     /// 2^52, or `None` if there are none left. Its contents do not matter:
-    /// [`map`] and [`map_large`] zero every frame they are given before
-    /// using it as a table.
+    /// [`map`], [`map_with_caching`] and [`map_large`] zero every frame they
+    /// are given before using it as a table.
     fn allocate_frame(&mut self) -> Option<u64>;
 
     /// The 512 entries of the table at physical address `address`. [`map`]

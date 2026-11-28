@@ -803,8 +803,9 @@ back, the free pages named, from 3 to 6 pages in use (74 to 114 with
 5 GiB: what the copy of the regions and the bitmap can take) and the
 block at any address, then `BISMUTH KERNEL ADDRESS SPACE root=...
 dropped=... checked=35 frames=1` with the kernel's own top-level table at
-any address and from 1 to 510 of the boot stage's entries dropped (2
-seen), then `BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000
+any address and from 1 to 256 of the boot stage's lower-half entries
+dropped (2 seen; the exact count depends on the firmware build) and none
+of its half (one besides 256 and 511 is refused with an error line), then `BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000
 register=0x50014 version=0x14 entries=6 pat=0x7040600070406 frames=3
 in-use=...`: the local interrupt controller at the ACPI line's address,
 mapped at the start of the device area, its version register as QEMU's

@@ -664,8 +664,11 @@ switch would refuse such a base: it requires the map at entry 256.)
 stage's top-level table (the one in CR3) through the map and keeps
 exactly two entries, 256 and 511, as they are: they point at the boot
 stage's lower tables, in frames the hand-off lists as the kernel's.
-Every other present entry is dropped; under QEMU two are, both in the
-lower half, the firmware's (`dropped=` on the line). The new table is one
+Every other present entry of the lower half is dropped; under QEMU two
+are, the firmware's (`dropped=` on the line; how many depends on the
+firmware build). A present entry of the kernel's half other than 256 and
+511 is refused, not dropped: the layout puts nothing there, so one would
+be a mistake of the boot stage's. The new table is one
 frame from the tracker, written whole: the two entries and 510 zeros,
 since a frame comes out of the tracker as its last user left it. No
 lower table is copied: the kernel's code, stack, window and map stay on
@@ -684,10 +687,21 @@ mapped, but the guard page, and each it needs must lie under entry 256 or
 emergency stacks are statics in the kernel's writable segment, which the
 kernel itself set up (`takeover`), and the serial port the fault report
 writes to is reached through I/O ports, not memory. Had the interrupt
-table or the task state segment been in the lower half, the first fault
-after the switch would have been undeliverable, and the processor would
-have reset (a triple fault); the fault scenarios below, which now all
-fault after the switch, show the reports still come.
+table or the segment table been in the lower half, the first fault after
+the switch would have been undeliverable, and the processor would have
+reset (a triple fault): delivering any interrupt or exception reads the
+gate from the interrupt table and the descriptor of the gate's code
+segment from the segment table. The task state segment is read only
+when the stack is switched: here, for the faults whose gates name an
+emergency stack (double fault, non-maskable interrupt, machine check),
+since nothing yet runs in ring 3. An ordinary page fault in ring 0,
+whose gate names no stack, does not read it, so a task state segment in
+the lower half would have broken only those three. This rests on the
+SDM's description of interrupt delivery in 64-bit mode (vol. 3A, chapter
+"Interrupt and Exception Handling", sections "64-Bit Mode IDT", "Stack
+Switching in IA-32e Mode" and "Interrupt Stack Table"), not on a test
+that moves the tables. The fault scenarios below, which now all fault
+after the switch, show the reports still come.
 
 **The switch** is one write to CR3 (Intel SDM vol. 3A ch. 4, "4-Level
 Paging and 5-Level Paging", the table "Use of CR3 with 4-Level Paging and
@@ -714,12 +728,14 @@ bit the processor may set. Then it prints:
 `BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=2 checked=35 frames=1`
 
 the new table's physical address (the first free frame after the block:
-`0x171000` with 5 GiB), the boot stage's entries dropped, the addresses
+`0x171000` with 5 GiB), the boot stage's lower-half entries dropped
+(none of its half is: one would have been refused), the addresses
 compared, and the frames taken. Anything wrong prints `BISMUTH KERNEL
 ADDRESS SPACE ERROR: ` and one of: `the map of physical memory is not at
 top-level entry 256 but at <address>`, `the boot stage's top-level table
-has no entry <index>` (256 or 511), `before the switch the lookup is not
-what it must be at <address>`, `something the kernel needs is outside the
+has no entry <index>` (256 or 511), `the boot stage's top-level table has
+an entry in the kernel's half besides 256 and 511: <index>`, `before the
+switch the lookup is not what it must be at <address>`, `something the kernel needs is outside the
 entries it keeps at <address>`, `no free frame for the top-level table`,
 `the table's frame may not be written at <address>`, `CR3 does not hold
 the kernel's table at <address>`, `after the switch the lookup differs at
@@ -758,8 +774,10 @@ table it is asked for is either a frame just taken from the tracker or
 a table of the kernel's own tree (its top-level table, or a table under
 the device area's entry) that the tracker handed to the kernel for good
 and nothing else lends or references; and the trait's `&mut self` means
-only one is lent at a time. Its one `unsafe` is the contract of
-`OwnTables::new`, which the two callers state. The processor reads the
+only one is lent at a time. It has two `unsafe`s: the contract of
+`OwnTables::new`, which the two callers state, and the block in
+`OwnTables::table` that calls `Physical::usable_words` to lend a table,
+sound by that contract. The processor reads the
 tables in use and may set the accessed and dirty bits of their present
 entries meanwhile; the library only reads entries and writes ones that
 are not present, which the processor never writes. A table that may not
@@ -814,10 +832,17 @@ physical page, readable, writable, not executable, uncached.
 **The register access.** Touching a device's registers is `unsafe` by
 nature: a read may change the device's state. `device::Registers`, which
 only `device::map` makes, is the kernel's one way to do it: `read_u32`
-makes one aligned volatile 32-bit load at an offset it holds to the
-mapping, and its contract is that the four bytes are a register that may
-be read whole and that the read has no effect the caller has not
-accounted for. There is no write yet; nothing needs one.
+makes one aligned volatile 32-bit load, and its contract is that the four
+bytes are a register that may be read whole and that the read has no
+effect the caller has not accounted for. Before it loads, it refuses
+(`space::register_at`, tested on the development machine) unless the four
+bytes lie wholly inside the bytes the mapping was asked for, not merely
+inside the pages mapped around them, and unless the address of the load
+itself is a multiple of 4. `device::map` accepts a range starting on any
+byte, so an offset that is a multiple of 4 does not make an aligned
+address; an unaligned load would break `read_volatile`'s rule (in a debug
+build the kernel panics, in a release build it is undefined behaviour).
+There is no write yet; nothing needs one.
 
 **The first mapping, and its line.** The kernel maps the local interrupt
 controller, at the address the ACPI line gives (`0xfee00000` under
@@ -846,7 +871,8 @@ of the device area, pages: <n>`, `no free frame for a table`, `a table
 may not be written at <address>`, `the table builder refused the mapping
 at <address>`, `the page is not mapped as it should be at <address>`,
 `the page attribute table does not make entry 3 uncached: <value>`, `the
-register may not be read at <offset>`; and the kernel stops. The
+register may not be read at <offset>`, `the register is not 4-byte
+aligned at <address>`; and the kernel stops. The
 refusals of ranges, those two among them, are tested on the development
 machine (`kernel/src/space.rs`), not booted: QEMU's tables give no range
 that would meet them.

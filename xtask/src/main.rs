@@ -777,11 +777,14 @@ const TABLE_FRAMES_TAKEN: u64 = ROOT_FRAMES + DEVICE_FRAMES;
 const SWITCH_POINTS: u64 = 35;
 
 /// The kernel's line once it runs on its own top-level table: the table
-/// anywhere, at least one of the firmware's entries dropped (QEMU's maps
-/// the lower half), every point looked up, and one frame taken.
+/// anywhere, from one to all 256 of the lower half's entries dropped
+/// (QEMU's firmware maps the lower half; how many entries depends on its
+/// build), every point looked up, and one frame taken. No entry of the
+/// kernel's half is dropped: one besides 256 and 511 is refused with an
+/// error line instead, so this line holds that figure to zero.
 fn space_line() -> String {
     format!(
-        "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=510] checked={SWITCH_POINTS} \
+        "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=256] checked={SWITCH_POINTS} \
          frames={ROOT_FRAMES}"
     )
 }
@@ -3338,7 +3341,7 @@ mod tests {
             // which the leak test, run after them, counts in use.
             assert_eq!(
                 scenario.lines[14],
-                "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=510] checked=35 frames=1"
+                "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=256] checked=35 frames=1"
             );
             assert_eq!(
                 scenario.lines[15],
@@ -3531,7 +3534,7 @@ mod tests {
         let left = "BISMUTH FIRMWARE LEFT descriptors=103 usable=52607 bs=0";
         let frames = "BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 \
                       in-use=5 bitmap=0x0000000000100000";
-        let space = "BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=1 checked=35 frames=1";
+        let space = "BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=2 checked=35 frames=1";
         let device = "BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 \
                       register=0x50014 version=0x14 entries=6 pat=0x7040600070406 frames=3 \
                       in-use=9";
@@ -3551,7 +3554,11 @@ mod tests {
                 space.replace("checked=35", "checked=34"),
                 device.to_string(),
             ),
-            (space.replace("dropped=1", "dropped=0"), device.to_string()),
+            (space.replace("dropped=2", "dropped=0"), device.to_string()),
+            (
+                space.replace("dropped=2", "dropped=257"),
+                device.to_string(),
+            ),
             (space.to_string(), device.replace("frames=3", "frames=4")),
             (space.to_string(), device.replace("in-use=9", "in-use=5")),
             (space.to_string(), device.replace("in-use=9", "in-use=10")),

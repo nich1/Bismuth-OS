@@ -2,8 +2,8 @@
 //! it takes (`docs/kernel.md`, "The kernel's own address tables"): what is
 //! under each top-level entry, the top-level table the kernel builds for
 //! itself from the boot stage's, what must lead where it did after the
-//! switch, the device area and its refusals, the check of a device mapping
-//! and of the page attribute table, and the lines. `kernel/src/main.rs`
+//! switch, the device area and its refusals, the check of a device mapping,
+//! of the page attribute table and of a register read, and the lines. `kernel/src/main.rs`
 //! makes the reads and the switch, `kernel/src/device.rs` the mapping.
 //!
 //! The layout, one top-level entry (512 GiB) each:
@@ -74,6 +74,10 @@ pub enum SpaceError {
     /// The boot stage's top-level table has no present entry at this index,
     /// one of the two the kernel keeps.
     NotKept(u64),
+    /// The boot stage's top-level table has a present entry at this index,
+    /// in the kernel's half, other than the two the kernel keeps: nothing
+    /// should be there.
+    Unkept(u64),
     /// Before the switch, the lookup of this address is not what it must
     /// be: something the kernel needs is not mapped, or the guard page is.
     Before(u64),
@@ -122,6 +126,11 @@ pub fn reason(error: SpaceError) -> (&'static str, Option<Value>) {
             "the boot stage's top-level table has no entry",
             Some(Count(index)),
         ),
+        SpaceError::Unkept(index) => (
+            "the boot stage's top-level table has an entry in the kernel's half besides 256 \
+             and 511:",
+            Some(Count(index)),
+        ),
         SpaceError::Before(at) => (
             "before the switch the lookup is not what it must be at",
             Some(Address(at)),
@@ -154,15 +163,18 @@ pub struct Kept {
     pub map: u64,
     /// Entry 511: the kernel's image, stack and hand-off window.
     pub kernel: u64,
-    /// The other present entries: the firmware's, in the lower half.
+    /// The present entries of the lower half: the firmware's.
     pub dropped: u64,
 }
 
 /// What the kernel keeps of the boot stage's top-level table at physical
 /// address `root`, whose entries `read` gives by index (`None` for a table
 /// outside the map), for a map of physical memory at `base`. The map must
-/// be at [`MAP_BASE`], entries 256 and 511 must be present, and every other
-/// present entry is counted as dropped. The lower tables of the two kept
+/// be at [`MAP_BASE`], entries 256 and 511 must be present, every other
+/// present entry of the lower half is counted as dropped, and a present
+/// entry of the kernel's half other than those two is refused: the layout
+/// puts nothing there, so one would be a mistake of the boot stage's, not
+/// something to drop quietly. The lower tables of the two kept
 /// entries are the boot stage's, in frames the hand-off lists as the
 /// kernel's.
 pub fn kept(
@@ -183,8 +195,9 @@ pub fn kept(
         match index {
             MAP_ENTRY => kept.map = entry,
             KERNEL_ENTRY => kept.kernel = entry,
-            _ if entry & PRESENT != 0 => kept.dropped += 1,
-            _ => {}
+            _ if entry & PRESENT == 0 => {}
+            _ if index < MAP_ENTRY => kept.dropped += 1,
+            _ => return Err(SpaceError::Unkept(index)),
         }
     }
     for (index, entry) in [(MAP_ENTRY, kept.map), (KERNEL_ENTRY, kept.kernel)] {
@@ -347,7 +360,7 @@ pub fn check_root(
 pub struct Switched {
     /// The table's physical address.
     pub root: u64,
-    /// The boot stage's entries it dropped.
+    /// The boot stage's lower-half entries it dropped.
     pub dropped: u64,
     /// The addresses looked up on both sides.
     pub checked: u64,
@@ -448,8 +461,11 @@ pub enum DeviceError {
     /// The page attribute table, this value, does not make entry 3
     /// uncached.
     Pat(u64),
-    /// The register at this offset may not be read.
+    /// The four bytes from this offset do not lie wholly inside the bytes
+    /// the mapping was asked for.
     Register(u64),
+    /// The register read would be at this address, not a multiple of 4.
+    Unaligned(u64),
 }
 
 /// What went wrong, as the text after `BISMUTH KERNEL DEVICE ERROR: `,
@@ -487,7 +503,29 @@ pub fn device_reason(error: DeviceError) -> (&'static str, Option<Value>) {
             Some(Address(pat)),
         ),
         DeviceError::Register(offset) => ("the register may not be read at", Some(Address(offset))),
+        DeviceError::Unaligned(at) => ("the register is not 4-byte aligned at", Some(Address(at))),
     }
+}
+
+/// The address of the 32-bit register `offset` bytes from `address`, the
+/// first byte of a device mapping that was asked for `length` bytes, or
+/// why it may not be read: [`DeviceError::Register`] unless the four bytes
+/// lie wholly inside those `length` bytes (not merely inside the pages
+/// mapped, which reach further) and their address does not wrap, then
+/// [`DeviceError::Unaligned`] unless that address is a multiple of 4. The
+/// address, not the offset, is what must be aligned: a range may start on
+/// any byte, and a read at an unaligned address would break
+/// `read_volatile`'s alignment rule.
+pub fn register_at(address: u64, length: u64, offset: u64) -> Result<u64, DeviceError> {
+    let at = offset
+        .checked_add(4)
+        .filter(|&end| end <= length)
+        .and_then(|_| address.checked_add(offset))
+        .ok_or(DeviceError::Register(offset))?;
+    if !at.is_multiple_of(4) {
+        return Err(DeviceError::Unaligned(at));
+    }
+    Ok(at)
 }
 
 /// Decides where the `length` bytes of device memory from physical
@@ -732,12 +770,23 @@ mod tests {
             };
             assert_eq!(root_entry(&kept_now, index), expected, "{index}");
         }
-        // Every other present entry counts, in either half; an entry not
+        // Every other present entry of the lower half counts; an entry not
         // present does not, whatever else it holds.
         table[255] = 0x9000 | 1;
-        table[300] = 0x9000 | 1;
         table[1] = 0x9000;
-        assert_eq!(kept(MAP_BASE, ROOT, read(table)).unwrap().dropped, 3);
+        table[300] = 0x9000;
+        assert_eq!(kept(MAP_BASE, ROOT, read(table)).unwrap().dropped, 2);
+        // A present entry of the kernel's half other than 256 and 511 is
+        // refused, at either end of it.
+        for index in [257, 300, 510] {
+            let mut table = boot_table();
+            table[index] = 0x9000 | 1;
+            assert_eq!(
+                kept(MAP_BASE, ROOT, read(table)),
+                Err(SpaceError::Unkept(index as u64)),
+                "{index}"
+            );
+        }
         // The map elsewhere, a kept entry missing, a table outside the map.
         assert_eq!(
             kept(DEVICE_BASE, ROOT, read(boot_table())),
@@ -1123,6 +1172,51 @@ mod tests {
     }
 
     #[test]
+    fn a_register_read_lies_aligned_inside_the_bytes_asked_for() {
+        let at = |address: u64, length: u64, offset: u64| register_at(address, length, offset);
+        // An aligned start, a mapping asked for 0x400 bytes of its page:
+        // the first word, the one at 0x30, the last whole word, one past
+        // it, the page's last word, past the bytes asked for though inside
+        // the page mapped, and an offset that is not a multiple of 4.
+        assert_eq!(at(DEVICE_BASE, 0x400, 0), Ok(DEVICE_BASE));
+        assert_eq!(at(DEVICE_BASE, 0x400, 0x30), Ok(DEVICE_BASE + 0x30));
+        assert_eq!(at(DEVICE_BASE, 0x400, 0x3FC), Ok(DEVICE_BASE + 0x3FC));
+        assert_eq!(
+            at(DEVICE_BASE, 0x400, 0x400),
+            Err(DeviceError::Register(0x400))
+        );
+        assert_eq!(
+            at(DEVICE_BASE, 0x400, 0xFFC),
+            Err(DeviceError::Register(0xFFC))
+        );
+        assert_eq!(
+            at(DEVICE_BASE, 0x400, 2),
+            Err(DeviceError::Unaligned(DEVICE_BASE + 2))
+        );
+        // An unaligned start, as `device::map(.., 0xFED0_0FFE, 4)` gives:
+        // offset 0 is refused; on a longer range an offset that is not a
+        // multiple of 4 is the aligned one, and one that is is not.
+        let odd = DEVICE_BASE + 0xFFE;
+        assert_eq!(at(odd, 4, 0), Err(DeviceError::Unaligned(odd)));
+        assert_eq!(at(odd, 8, 2), Ok(DEVICE_BASE + 0x1000));
+        assert_eq!(at(odd, 8, 4), Err(DeviceError::Unaligned(odd + 4)));
+        assert_eq!(at(odd, 8, 6), Err(DeviceError::Register(6)));
+        // A length that is not a multiple of 4 holds only its whole words;
+        // one shorter than 4 holds none.
+        assert_eq!(at(DEVICE_BASE, 6, 0), Ok(DEVICE_BASE));
+        assert_eq!(at(DEVICE_BASE, 6, 4), Err(DeviceError::Register(4)));
+        assert_eq!(at(DEVICE_BASE, 3, 0), Err(DeviceError::Register(0)));
+        assert_eq!(at(DEVICE_BASE, 0, 0), Err(DeviceError::Register(0)));
+        // Overflow: of the offset plus four, and of the address plus the
+        // offset, refused, not wrapped.
+        assert_eq!(
+            at(DEVICE_BASE, u64::MAX, u64::MAX - 3),
+            Err(DeviceError::Register(u64::MAX - 3))
+        );
+        assert_eq!(at(u64::MAX - 3, 16, 8), Err(DeviceError::Register(8)));
+    }
+
+    #[test]
     fn the_page_attribute_table_must_make_entry_3_uncached() {
         // The value the processor starts with: WB, WT, UC-, UC, twice.
         let reset = 0x0007_0406_0007_0406;
@@ -1144,13 +1238,23 @@ mod tests {
     fn the_lines_say_what_happened() {
         let switched = Switched {
             root: 0x10_5000,
-            dropped: 1,
+            dropped: 2,
             checked: POINTS as u64,
             frames: 1,
         };
         assert_eq!(
             switch_line(&switched).as_str(),
-            "BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=1 checked=35 frames=1"
+            "BISMUTH KERNEL ADDRESS SPACE root=0x105000 dropped=2 checked=35 frames=1"
+        );
+        assert_eq!(
+            switch_error_line(SpaceError::Unkept(300)).as_str(),
+            "BISMUTH KERNEL ADDRESS SPACE ERROR: the boot stage's top-level table has an entry \
+             in the kernel's half besides 256 and 511: 300"
+        );
+        assert_eq!(
+            device_error_line(DeviceError::Unaligned(DEVICE_BASE + 0xFFE)).as_str(),
+            "BISMUTH KERNEL DEVICE ERROR: the register is not 4-byte aligned at \
+             0xffff808000000ffe"
         );
         let report = DeviceReport {
             physical: 0xFEE0_0000,
@@ -1195,6 +1299,7 @@ mod tests {
         let space = [
             SpaceError::MapElsewhere(0),
             SpaceError::NotKept(0),
+            SpaceError::Unkept(0),
             SpaceError::Before(0),
             SpaceError::Outside(0),
             SpaceError::NoFrame,
@@ -1222,6 +1327,7 @@ mod tests {
             DeviceError::NotAsMapped(0),
             DeviceError::Pat(0),
             DeviceError::Register(0),
+            DeviceError::Unaligned(0),
         ];
         let mut texts: Vec<_> = device.map(|error| device_reason(error).0).to_vec();
         texts.sort();

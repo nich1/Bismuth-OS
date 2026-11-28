@@ -137,8 +137,14 @@ pub unsafe fn switch_tables(root: u64) {
     // instructions use, so the switch changes no address they touch. The
     // CR4 writes change only `PGE`, which decides only whether global
     // translations may be kept, and put it back as it was. Not `nomem`: the
-    // tables in use change. Interrupts are off, so nothing runs between the
-    // writes.
+    // tables in use change. Interrupts are off, so no maskable interrupt
+    // runs between the writes; a non-maskable interrupt, a machine check or
+    // a system-management interrupt still can. One that comes after the
+    // CR3 write runs on the new table, which is fine: by the contract it
+    // maps the descriptor tables, the task state segment and the emergency
+    // stacks the first two's handlers use, at the addresses they had. The
+    // system-management handler runs in its own environment and puts CR3
+    // and CR4 back as they were when it returns.
     unsafe {
         asm!(
             "mov cr3, {root}",

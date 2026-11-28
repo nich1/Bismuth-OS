@@ -14,8 +14,9 @@ use crate::physical::OwnTables;
 use crate::space::{self, DeviceArea, DeviceError, Planned};
 
 /// A device's registers, mapped uncached into the device area: from
-/// `address` for `length` bytes, the first byte the caller asked for to the
-/// end of the last page mapped.
+/// `address` for `length` bytes, exactly the bytes the caller asked for
+/// (the pages mapped around them reach further, but are not the caller's
+/// to read).
 pub struct Registers {
     address: u64,
     length: u64,
@@ -34,9 +35,10 @@ impl Registers {
     }
 
     /// The 32-bit register `offset` bytes from [`Registers::address`], read
-    /// with one aligned volatile load, or [`DeviceError::Register`] unless
-    /// `offset` is a multiple of 4 and the four bytes lie inside the
-    /// mapping.
+    /// with one aligned volatile load, or refused as [`space::register_at`]
+    /// says: [`DeviceError::Register`] unless the four bytes lie wholly
+    /// inside the bytes asked for, [`DeviceError::Unaligned`] unless their
+    /// address is a multiple of 4.
     ///
     /// # Safety
     ///
@@ -45,17 +47,17 @@ impl Registers {
     /// device the caller has not accounted for (some registers change state
     /// when read). Nothing else may be driving the device meanwhile.
     pub unsafe fn read_u32(&self, offset: u64) -> Result<u32, DeviceError> {
-        if !offset.is_multiple_of(4) || offset.checked_add(4).is_none_or(|end| end > self.length) {
-            return Err(DeviceError::Register(offset));
-        }
-        // SAFETY: `address + offset` lies inside the pages `map` mapped,
-        // present, readable, uncached, at an address of the device area
-        // nothing else uses (just checked against the length), and it is
-        // 4-byte aligned, since the mapping keeps the range's offset in its
-        // page and the caller's register offsets are the device's. Volatile,
-        // so the load is made exactly once and not merged or moved; by the
-        // contract the read is the caller's to make.
-        Ok(unsafe { ((self.address + offset) as *const u32).read_volatile() })
+        let at = space::register_at(self.address, self.length, offset)?;
+        // SAFETY: `register_at` accepted `at`, so its four bytes lie wholly
+        // inside the `length` bytes `map` was asked for from `address`,
+        // which lie inside the pages it mapped, present, readable and
+        // uncached, at addresses of the device area nothing else uses (each
+        // handed out once, never unmapped); and `at` itself is a multiple
+        // of 4, as `read_volatile` requires of a `*const u32`, whatever byte
+        // the range started on. Volatile, so the load is made exactly once
+        // and not merged or moved; by the contract the read is the
+        // caller's to make.
+        Ok(unsafe { (at as *const u32).read_volatile() })
     }
 }
 
@@ -101,7 +103,7 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     }
     Ok(Registers {
         address: planned.address,
-        length: planned.length - (planned.address - planned.virtual_start),
+        length,
         planned,
     })
 }
