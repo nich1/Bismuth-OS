@@ -17,7 +17,9 @@ bismuth-paging = { path = "../paging" }
 
 [dev-dependencies]
 # Part of this repository: the kernel's fault report, its reading of the
-# ACPI tables and what it gives the frame tracker, tested here, use them.
+# ACPI tables, what it gives the frame tracker and the layout of its half
+# of the address range, tested here, use them.
 bismuth-acpi = { path = "../acpi" }
+bismuth-apic = { path = "../apic" }
 bismuth-descriptors = { path = "../descriptors" }
 bismuth-frames = { path = "../frames" }

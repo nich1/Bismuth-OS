@@ -296,6 +296,93 @@ impl PhysicalMemory for Tables<'_> {
     }
 }
 
+/// The kernel's own address tables, for `bismuth_paging`'s mapping: frames
+/// from the frame tracker, and each table lent through the map, as words of
+/// usable memory ([`Physical::usable_words`]), one at a time. A table that
+/// may not be lent reads as an empty scratch table whose writes go nowhere,
+/// and is remembered in `refused`; the caller checks it after mapping.
+pub struct OwnTables<'a, 't, R> {
+    physical: &'a Physical,
+    tracker: &'a mut bismuth_frames::Tracker<'t>,
+    regions: R,
+    /// The frame tracker's block, never lent.
+    block: core::ops::Range<u64>,
+    scratch: [u64; 512],
+    /// The frames taken from the tracker.
+    pub taken: u64,
+    /// The first table asked for that could not be lent.
+    pub refused: Option<u64>,
+}
+
+impl<'a, 't, R: Iterator<Item = Region> + Clone> OwnTables<'a, 't, R> {
+    /// Tables whose frames come from `tracker` and are lent through the map.
+    ///
+    /// # Safety
+    ///
+    /// `regions` must be the kernel's copy of the hand-off's regions, the
+    /// map must have been proved (`prove_map`), and `block` must be the
+    /// tracker's block. The value may only be used to take the kernel's own
+    /// top-level table and to map into it, under the device area's
+    /// top-level entry: then every table [`PhysicalMemory::table`] is asked
+    /// for is the kernel's own top-level table or a table under that entry,
+    /// each a frame taken from `tracker` for the kernel's tables by this or
+    /// an earlier `OwnTables`, in use in the tracker and never lent by
+    /// anything else, or a frame just taken. Nothing in the kernel holds a
+    /// reference into those frames but the one `table` returns, which
+    /// lives only while `self` is borrowed, so only one at a time. The
+    /// processor reads the tables in use, and may set accessed and dirty
+    /// bits in their present entries meanwhile; the library reads entries
+    /// and writes only entries that are not present, which the processor
+    /// never writes.
+    pub unsafe fn new(
+        physical: &'a Physical,
+        tracker: &'a mut bismuth_frames::Tracker<'t>,
+        regions: R,
+        block: core::ops::Range<u64>,
+    ) -> Self {
+        OwnTables {
+            physical,
+            tracker,
+            regions,
+            block,
+            scratch: [0; 512],
+            taken: 0,
+            refused: None,
+        }
+    }
+}
+
+impl<R: Iterator<Item = Region> + Clone> PhysicalMemory for OwnTables<'_, '_, R> {
+    /// The lowest free frame the tracker has, now in use. Its contents are
+    /// left as they are: the library zeroes every frame it takes.
+    fn allocate_frame(&mut self) -> Option<u64> {
+        let frame = self.tracker.allocate()?;
+        self.taken += 1;
+        Some(frame)
+    }
+
+    fn table(&mut self, address: u64) -> &mut [u64; 512] {
+        if !self.block.contains(&address) {
+            // SAFETY: by `OwnTables::new`'s contract the regions are the
+            // kernel's copy and the map is proved, and `address` is a frame
+            // the tracker handed out for the kernel's tables, which nothing
+            // else touches but the processor; `usable_words` refuses it
+            // unless it is usable memory inside the reach. The slice lives
+            // only as long as this borrow of `self`.
+            let lent = unsafe {
+                self.physical
+                    .usable_words(self.regions.clone(), address, 512)
+            };
+            if let Ok(Ok(table)) = lent.map(<&mut [u64; 512]>::try_from) {
+                return table;
+            }
+        }
+        self.refused.get_or_insert(address);
+        self.scratch = [0; 512];
+        &mut self.scratch
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +527,45 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn own_tables_take_frames_from_the_tracker_and_never_lend_the_block_or_other_memory() {
+        // Only refusals can be shown on the development machine, as for
+        // `bytes`: each returns the scratch table before a slice is made.
+        let physical = map(2 << 20);
+        let regions = listed();
+        let mut bitmap = [0u64; 2];
+        let mut tracker = bismuth_frames::Tracker::new(&mut bitmap, 0x10_0000, 16).unwrap();
+        tracker.add_usable(0x10_0000, 16).unwrap();
+        // SAFETY: only refusals are asked for: the block, boot-services
+        // memory, a gap and an address past the reach.
+        let mut tables = unsafe {
+            OwnTables::new(
+                &physical,
+                &mut tracker,
+                regions.iter().copied(),
+                0x10_0000..0x10_2000,
+            )
+        };
+        assert_eq!(tables.allocate_frame(), Some(0x10_0000));
+        assert_eq!(tables.allocate_frame(), Some(0x10_1000));
+        assert_eq!(tables.taken, 2);
+        for (at, first) in [
+            (0x10_1000, 0x10_1000),
+            (0x10_0000, 0x10_1000),
+            (0x12_0000, 0x10_1000),
+            (0x13_0000, 0x10_1000),
+            (0x20_0000, 0x10_1000),
+        ] {
+            let table = tables.table(at);
+            assert_eq!(*table, [0; 512], "{at:#x}");
+            // Writes go to the scratch table, which reads empty next time.
+            table[3] = 7;
+            assert_eq!(tables.refused, Some(first), "{at:#x}");
+        }
+        assert_eq!(*tables.table(0x12_0000), [0; 512]);
+        assert_eq!(tracker.counts().in_use, 2);
     }
 
     #[test]

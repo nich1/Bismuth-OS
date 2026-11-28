@@ -7,8 +7,10 @@
 //! in place of the firmware's, reads the hand-off structure the boot stage
 //! left it, prints what it was told, proves the map of physical memory from
 //! its own side and prints what it found, reads the ACPI tables through the
-//! map and prints what interrupt hardware they describe, then one more line
-//! on the serial port, and stops.
+//! map and prints what interrupt hardware they describe, sets up its free
+//! memory, switches to an address table of its own and maps the local
+//! interrupt controller into its device area, runs its leak test, then one
+//! more line on the serial port, and stops.
 
 #![no_std]
 #![no_main]
@@ -16,6 +18,7 @@
 mod acpi;
 mod cpu;
 mod deliberate;
+mod device;
 mod entry;
 mod fault;
 mod frames;
@@ -25,10 +28,13 @@ mod physical;
 mod port;
 mod proof;
 mod serial;
+mod space;
 mod takeover;
 mod vectors;
 
 use core::panic::PanicInfo;
+
+use bismuth_paging::PhysicalMemory;
 
 /// The line the boot test looks for once the kernel runs.
 const KERNEL_MESSAGE: &str = "BISMUTH KERNEL OK\n";
@@ -143,6 +149,46 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
             stop_failed();
         }
     };
+    // The ACPI tables, through the map. Without them the next steps (the
+    // interrupt controllers) cannot be taken, so an error stops the kernel
+    // like the others.
+    let memory = AcpiMemory {
+        read: &read,
+        physical: &physical,
+    };
+    let summary = match acpi::read(&read, &memory) {
+        Ok(summary) => {
+            serial.write_str(acpi::summary_line(&summary).as_str());
+            summary
+        }
+        Err(error) => {
+            serial.write_str(acpi::error_line(&error).as_str());
+            serial.write_str("\n");
+            stop_failed();
+        }
+    };
+    serial.write_str("\n");
+    // The free memory, kept here for as long as the kernel runs: this
+    // function never returns. Later steps borrow it to allocate.
+    let mut memory = free_memory(&read, &physical, &serial);
+    // The kernel's own top-level table, from the tracker, and the switch
+    // to it: from here on nothing of the firmware's is mapped. It needs the
+    // tracker, so it comes after it; the deliberate faults come after it,
+    // so they show the fault path works on the kernel's own table.
+    let root = own_tables(&mut memory, &physical, &serial);
+    // The first device mapping, under the kernel's own table.
+    let mut devices = space::DeviceArea::new();
+    let lapic = map_lapic(
+        &mut memory,
+        root,
+        &mut devices,
+        &physical,
+        summary.local,
+        &serial,
+    );
+    // The leak test, once the tables have taken their frames, so its
+    // counts include them.
+    leak_test(&mut memory, &physical, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,
@@ -153,27 +199,8 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         } else {
             None
         },
+        device: lapic.address(),
     });
-    // The ACPI tables, through the map, after the deliberate faults so that
-    // a fault scenario does not depend on them. Without them the next steps
-    // (the interrupt controllers) cannot be taken, so an error stops the
-    // kernel like the others.
-    let memory = AcpiMemory {
-        read: &read,
-        physical: &physical,
-    };
-    match acpi::read(&read, &memory) {
-        Ok(summary) => serial.write_str(acpi::summary_line(&summary).as_str()),
-        Err(error) => {
-            serial.write_str(acpi::error_line(&error).as_str());
-            serial.write_str("\n");
-            stop_failed();
-        }
-    }
-    serial.write_str("\n");
-    // The free memory, kept here for as long as the kernel runs: this
-    // function never returns. Later steps borrow it to allocate.
-    let _memory = free_memory(&read, &physical, &serial);
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);
@@ -300,34 +327,35 @@ const FRAMES_ERROR: &str = "BISMUTH KERNEL FRAMES ERROR: ";
 /// The start of the line printed when the leak test fails.
 const LEAK_ERROR: &str = "BISMUTH KERNEL LEAK TEST ERROR: ";
 
-/// Sets up the frame tracker and prints `BISMUTH KERNEL FRAMES ...`, then
-/// runs the leak test and prints `BISMUTH KERNEL LEAK TEST ...`; on any
+/// Prints `start`, the reason and its number, and stops.
+fn fail(serial: &serial::Com1, start: &str, (text, value): (&str, Option<frames::Value>)) -> ! {
+    serial.write_str(start);
+    serial.write_str(text);
+    match value {
+        Some(frames::Value::Count(count)) => {
+            serial.write_str(" ");
+            serial.write_str(entry::decimal(count, &mut [0; 20]));
+        }
+        Some(frames::Value::Address(at)) => {
+            serial.write_str(" ");
+            serial.write_hex(at);
+        }
+        None => {}
+    }
+    serial.write_str("\n");
+    stop_failed()
+}
+
+/// Sets up the frame tracker and prints `BISMUTH KERNEL FRAMES ...`; on a
 /// failure prints its error line and stops.
 fn free_memory(
     read: &bismuth_handoff::Handoff,
     physical: &physical::Physical,
     serial: &serial::Com1,
 ) -> Memory {
-    let fail = |start: &str, (text, value): (&str, Option<frames::Value>)| -> ! {
-        serial.write_str(start);
-        serial.write_str(text);
-        match value {
-            Some(frames::Value::Count(count)) => {
-                serial.write_str(" ");
-                serial.write_str(entry::decimal(count, &mut [0; 20]));
-            }
-            Some(frames::Value::Address(at)) => {
-                serial.write_str(" ");
-                serial.write_hex(at);
-            }
-            None => {}
-        }
-        serial.write_str("\n");
-        stop_failed()
-    };
-    let mut memory = match track_frames(read, physical) {
+    let memory = match track_frames(read, physical) {
         Ok(memory) => memory,
-        Err(error) => fail(FRAMES_ERROR, frames::reason(error)),
+        Err(error) => fail(serial, FRAMES_ERROR, frames::reason(error)),
     };
     let counts = memory.tracker.counts();
     let mut digits = [0; 20];
@@ -344,6 +372,13 @@ fn free_memory(
     serial.write_str(" bitmap=");
     serial.write_hex(memory.plan.block);
     serial.write_str("\n");
+    memory
+}
+
+/// Runs the leak test and prints `BISMUTH KERNEL LEAK TEST ...`; on a
+/// failure prints its error line and stops.
+fn leak_test(memory: &mut Memory, physical: &physical::Physical, serial: &serial::Com1) {
+    let mut digits = [0; 20];
     let mut lent = LeakMemory {
         physical,
         regions: memory.regions,
@@ -365,9 +400,231 @@ fn free_memory(
             serial.write_str(entry::decimal(leak.recount.free, &mut digits));
             serial.write_str("\n");
         }
-        Err(error) => fail(LEAK_ERROR, frames::leak_reason(error)),
+        Err(error) => fail(serial, LEAK_ERROR, frames::leak_reason(error)),
     }
-    memory
+}
+
+/// The tracker's block, which no table is ever lent from.
+fn block(memory: &Memory) -> core::ops::Range<u64> {
+    let end = memory.plan.block + memory.plan.block_pages * bismuth_handoff::PAGE_SIZE;
+    memory.plan.block..end
+}
+
+/// Prints a line `space` built and a newline.
+fn print_line(serial: &serial::Com1, line: &acpi::Line) {
+    serial.write_str(line.as_str());
+    serial.write_str("\n");
+}
+
+/// Builds the kernel's own top-level table, switches to it and checks it,
+/// and prints `BISMUTH KERNEL ADDRESS SPACE ...`; returns the table's
+/// physical address. On a failure prints its error line and stops.
+fn own_tables(memory: &mut Memory, physical: &physical::Physical, serial: &serial::Com1) -> u64 {
+    match switch(memory, physical) {
+        Ok(switched) => {
+            print_line(serial, &space::switch_line(&switched));
+            switched.root
+        }
+        Err(error) => {
+            print_line(serial, &space::switch_error_line(error));
+            stop_failed()
+        }
+    }
+}
+
+/// The switch itself (`docs/kernel.md`, "The kernel's own address
+/// tables"): what to keep of the boot stage's top-level table, the points
+/// to look up and that each needed one lies under a kept entry, the
+/// lookups before, the new table in a frame from the tracker, the switch,
+/// then CR3, the lookups again, and the new table's entries.
+fn switch(
+    memory: &mut Memory,
+    physical: &physical::Physical,
+) -> Result<space::Switched, space::SpaceError> {
+    use space::SpaceError;
+    let old = cpu::cr3() & cpu::CR3_ADDRESS;
+    let kept = space::kept(physical.base(), old, |index| {
+        // SAFETY: `old` is the top-level table in CR3, which the proof of
+        // the map showed is read through the map.
+        unsafe { physical.read_entry(old, index) }.ok()
+    })?;
+    let (gdt, idt) = cpu::descriptor_bases();
+    let (tss, interrupt_stacks) = takeover::fault_path();
+    let points = space::points(&space::Needed {
+        code: kernel_main as extern "sysv64" fn(u64, u64, u64) -> ! as usize as u64,
+        gdt,
+        idt,
+        tss,
+        interrupt_stacks,
+        map_base: physical.base(),
+        reach: physical.reach(),
+        block: memory.plan.block,
+    });
+    space::check_needed(&points)?;
+    let before = lookups(physical, old, &points)?;
+    space::check_before(&points, &before)?;
+    let block = block(memory);
+    // SAFETY: the regions are the kernel's copy and the map was proved;
+    // `block` is the tracker's. Used only to take the kernel's top-level
+    // table and write it, before it is in use.
+    let mut tables = unsafe {
+        physical::OwnTables::new(
+            physical,
+            &mut memory.tracker,
+            memory.regions.regions(),
+            block,
+        )
+    };
+    let root = tables.allocate_frame().ok_or(SpaceError::NoFrame)?;
+    // Frames come out of the tracker as the last user left them: the
+    // whole table is written, the two kept entries and zeros.
+    for (index, entry) in (0u64..).zip(tables.table(root).iter_mut()) {
+        *entry = space::root_entry(&kept, index);
+    }
+    if let Some(at) = tables.refused {
+        return Err(SpaceError::NotLent(at));
+    }
+    let frames = tables.taken;
+    // SAFETY: `root` is a frame of the kernel's, 4 KiB-aligned, holding the
+    // boot stage's own entries 256 and 511 and nothing else, so every
+    // address under them leads where it did: the code running, the stack,
+    // the hand-off window and the map. `check_needed` found the descriptor
+    // tables, the task state segment and the emergency stacks under them;
+    // the serial port is reached through I/O ports, not memory.
+    unsafe { cpu::switch_tables(root) };
+    let cr3 = cpu::cr3() & cpu::CR3_ADDRESS;
+    if cr3 != root {
+        return Err(SpaceError::NotInCr3(cr3));
+    }
+    let after = lookups(physical, root, &points)?;
+    space::check_after(&points, &before, &after)?;
+    space::check_root(&kept, root, |index| {
+        // SAFETY: `root` is the top-level table in CR3 now, in usable
+        // memory the map covers.
+        unsafe { physical.read_entry(root, index) }.ok()
+    })?;
+    Ok(space::Switched {
+        root,
+        dropped: kept.dropped,
+        checked: space::POINTS as u64,
+        frames,
+    })
+}
+
+/// Looks every point up under `root`, the top-level table in CR3.
+fn lookups(
+    physical: &physical::Physical,
+    root: u64,
+    points: &[space::Point; space::POINTS],
+) -> Result<[space::Found; space::POINTS], space::SpaceError> {
+    // SAFETY: only for `translate` from `root`, the top-level table in CR3:
+    // the boot stage's before the switch, the kernel's after, whose tables
+    // below are the boot stage's and the firmware's, all in memory the map
+    // covers, proved.
+    let mut tables = unsafe { physical::Tables::new(physical) };
+    let mut found = [None; space::POINTS];
+    for (slot, point) in found.iter_mut().zip(points) {
+        *slot = bismuth_paging::translate(&mut tables, root, point.address);
+    }
+    match tables.outside {
+        Some(outside) => Err(space::SpaceError::OutsideMap(outside.physical)),
+        None => Ok(found),
+    }
+}
+
+/// Maps the local interrupt controller at `lapic`, as the ACPI tables give
+/// it, into the device area of the kernel's table `root`, checks the
+/// mapping and reads the controller's version register, and prints
+/// `BISMUTH KERNEL DEVICE ...`. On a failure prints its error line and
+/// stops.
+fn map_lapic(
+    memory: &mut Memory,
+    root: u64,
+    area: &mut space::DeviceArea,
+    physical: &physical::Physical,
+    lapic: u64,
+    serial: &serial::Com1,
+) -> device::Registers {
+    match lapic_device(memory, root, area, physical, lapic) {
+        Ok((registers, report)) => {
+            print_line(serial, &space::device_line(&report));
+            registers
+        }
+        Err(error) => {
+            print_line(serial, &space::device_error_line(error));
+            stop_failed()
+        }
+    }
+}
+
+/// The local interrupt controller's registers: one page, the 4 KiB its
+/// registers take (SDM vol. 3A, "Local APIC Register Address Map").
+const LAPIC_BYTES: u64 = 4096;
+
+/// The work of [`map_lapic`]: the page attribute table's entry 3 must be
+/// uncached; the mapping; each page looked up uncached, writable and not
+/// executable where it was mapped to; the version register read.
+fn lapic_device(
+    memory: &mut Memory,
+    root: u64,
+    area: &mut space::DeviceArea,
+    physical: &physical::Physical,
+    lapic: u64,
+) -> Result<(device::Registers, space::DeviceReport), space::DeviceError> {
+    let pat = cpu::pat();
+    space::check_pat(pat)?;
+    let block = block(memory);
+    // SAFETY: the regions are the kernel's copy and the map was proved;
+    // `block` is the tracker's. Used only by `device::map` to map into
+    // `root`, the kernel's own top-level table, under the device area's
+    // entry.
+    let mut tables = unsafe {
+        physical::OwnTables::new(
+            physical,
+            &mut memory.tracker,
+            memory.regions.regions(),
+            block,
+        )
+    };
+    let registers = device::map(
+        &mut tables,
+        root,
+        area,
+        memory.regions.regions(),
+        physical.reach(),
+        lapic,
+        LAPIC_BYTES,
+    )?;
+    let frames = tables.taken;
+    let planned = *registers.planned();
+    // SAFETY: only for `translate_caching` from `root`, the top-level table
+    // in CR3, whose tables are the kernel's and the boot stage's, in
+    // memory the map covers.
+    let mut reader = unsafe { physical::Tables::new(physical) };
+    for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
+        let found =
+            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start + offset);
+        if reader.outside.is_some() {
+            return Err(space::DeviceError::NotAsMapped(
+                planned.virtual_start + offset,
+            ));
+        }
+        space::check_mapped(&planned, offset, found)?;
+    }
+    // SAFETY: offset 0x30 of the local interrupt controller is its version
+    // register, 32 bits, read-only, and reading it changes nothing (SDM
+    // vol. 3A, "Local APIC Version Register"); nothing else in the kernel
+    // drives the controller yet.
+    let register = unsafe { registers.read_u32(bismuth_apic::local::VERSION as u64) }?;
+    let report = space::DeviceReport {
+        physical: lapic,
+        address: registers.address(),
+        register,
+        pat,
+        frames,
+        in_use: memory.tracker.counts().in_use,
+    };
+    Ok((registers, report))
 }
 
 /// Plans the frame tracker from the hand-off's regions, lends the block

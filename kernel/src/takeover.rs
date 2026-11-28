@@ -109,6 +109,23 @@ impl From<Error> for Failure {
     }
 }
 
+/// The address of the task state segment and an address in each of the
+/// three emergency stacks (the last eight bytes, where the processor's
+/// first push lands): what the fault path touches besides the tables the
+/// processor names itself (`cpu::descriptor_bases`) and the kernel's code,
+/// for the check before the kernel switches to its own address tables.
+pub fn fault_path() -> (u64, [u64; 3]) {
+    let top = |stack: &HandedOver<Stack>| stack.address() + STACK_BYTES as u64 - 8;
+    (
+        TSS.address(),
+        [
+            top(&DOUBLE_FAULT_STACK),
+            top(&NMI_STACK),
+            top(&MACHINE_CHECK_STACK),
+        ],
+    )
+}
+
 /// Takes the processor over and prints `BISMUTH KERNEL TABLES OK`, or
 /// prints what went wrong and stops through the kernel's failure path.
 pub fn run() {
