@@ -27,6 +27,8 @@ unsafe attributes in elf/src/place/tests.rs: 0
 unsafe attributes in elf/src/tests.rs: 0
 unsafe attributes in frames/src/lib.rs: 0
 unsafe attributes in frames/src/tests.rs: 0
+unsafe attributes in gpt/src/lib.rs: 0
+unsafe attributes in gpt/src/tests.rs: 0
 unsafe attributes in handoff/src/lib.rs: 0
 unsafe attributes in handoff/src/tests.rs: 0
 unsafe attributes in kernel/src/cpu.rs: 2
@@ -71,6 +73,8 @@ unsafe blocks in elf/src/place/tests.rs: 0
 unsafe blocks in elf/src/tests.rs: 0
 unsafe blocks in frames/src/lib.rs: 0
 unsafe blocks in frames/src/tests.rs: 0
+unsafe blocks in gpt/src/lib.rs: 0
+unsafe blocks in gpt/src/tests.rs: 0
 unsafe blocks in handoff/src/lib.rs: 0
 unsafe blocks in handoff/src/tests.rs: 0
 unsafe blocks in kernel/src/cpu.rs: 5
@@ -115,6 +119,8 @@ unsafe extern blocks in elf/src/place/tests.rs: 0
 unsafe extern blocks in elf/src/tests.rs: 0
 unsafe extern blocks in frames/src/lib.rs: 0
 unsafe extern blocks in frames/src/tests.rs: 0
+unsafe extern blocks in gpt/src/lib.rs: 0
+unsafe extern blocks in gpt/src/tests.rs: 0
 unsafe extern blocks in handoff/src/lib.rs: 0
 unsafe extern blocks in handoff/src/tests.rs: 0
 unsafe extern blocks in kernel/src/cpu.rs: 0
@@ -159,6 +165,8 @@ unsafe fn declarations in elf/src/place/tests.rs: 0
 unsafe fn declarations in elf/src/tests.rs: 0
 unsafe fn declarations in frames/src/lib.rs: 0
 unsafe fn declarations in frames/src/tests.rs: 0
+unsafe fn declarations in gpt/src/lib.rs: 0
+unsafe fn declarations in gpt/src/tests.rs: 0
 unsafe fn declarations in handoff/src/lib.rs: 0
 unsafe fn declarations in handoff/src/tests.rs: 0
 unsafe fn declarations in kernel/src/cpu.rs: 1
@@ -203,6 +211,8 @@ unsafe impls in elf/src/place/tests.rs: 0
 unsafe impls in elf/src/tests.rs: 0
 unsafe impls in frames/src/lib.rs: 0
 unsafe impls in frames/src/tests.rs: 0
+unsafe impls in gpt/src/lib.rs: 0
+unsafe impls in gpt/src/tests.rs: 0
 unsafe impls in handoff/src/lib.rs: 0
 unsafe impls in handoff/src/tests.rs: 0
 unsafe impls in kernel/src/cpu.rs: 0
