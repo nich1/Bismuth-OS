@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Twenty-five scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Twenty-six scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
