@@ -89,6 +89,16 @@ fn table_commands(document: &str) -> Vec<&str> {
     commands
 }
 
+/// A document's command table as it is written: the line starting
+/// `| Command |` and every line after it that starts with `|`.
+fn command_table(document: &str) -> Vec<&str> {
+    document
+        .lines()
+        .skip_while(|line| !line.starts_with("| Command |"))
+        .take_while(|line| line.starts_with('|'))
+        .collect()
+}
+
 /// What differs between the usage text and a document's command table.
 fn table_problems(usage: &str, document: &str) -> Vec<String> {
     let listed = usage_commands(usage);
@@ -115,6 +125,40 @@ fn every_command_table_matches_the_usage_text() {
         problems.is_empty(),
         "the command tables do not match the usage text in xtask/src/main.rs:\n  {}",
         problems.join("\n  ")
+    );
+}
+
+#[test]
+fn every_document_with_a_command_table_is_checked() {
+    let root = crate::root();
+    let files = crate::map_rows::repository_files(&root).expect("the repository lists");
+    let with_table: Vec<&str> = files
+        .iter()
+        .filter(|file| file.ends_with(".md"))
+        .filter(|file| match std::fs::read_to_string(root.join(file)) {
+            Ok(text) => text.lines().any(|line| line.starts_with("| Command |")),
+            // Other tests write and remove files of their own meanwhile.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => panic!("{file}: {error}"),
+        })
+        .map(String::as_str)
+        .collect();
+    let checked: Vec<&str> = DOCUMENTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(with_table, checked, "found, then checked");
+}
+
+#[test]
+fn the_command_tables_are_the_same_word_for_word() {
+    let (first, text) = DOCUMENTS[0];
+    let table = command_table(text);
+    assert!(table.len() > 2, "{first} has no command table");
+    for (name, other) in &DOCUMENTS[1..] {
+        assert_eq!(command_table(other), table, "{name}, then {first}");
+    }
+    let document = "x\n| Command | What |\n|---|---|\n| `a` | b |\n\n| Part | Where |\n";
+    assert_eq!(
+        command_table(document),
+        ["| Command | What |", "|---|---|", "| `a` | b |"]
     );
 }
 

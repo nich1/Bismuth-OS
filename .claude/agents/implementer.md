@@ -19,7 +19,11 @@ How to work:
    fails, and restore it.
 3. If the change adds, moves or removes something, update `docs/map.md` in
    the same change. `cargo xtask check` fails if a row names a path that no
-   longer exists, but not if an addition has no row.
+   longer exists, or if a new `.rs` file under a `src` folder, a new file
+   under `tools`, `.github` or `.githooks`, or a new folder directly under
+   `.claude` has no row, but not if an addition inside a file, such as a
+   command, has none. Untracked files count too, unless `.gitignore`
+   excludes them.
 4. Run `cargo xtask check`. Fix what it reports. If you cannot run part of it
    (for example QEMU is missing), say so; do not guess the result.
 

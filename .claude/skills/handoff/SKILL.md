@@ -28,6 +28,9 @@ not written down gets redone or guessed.
 ## Picking up
 
 1. **Read the issue and its latest resume note.**
+   `cargo xtask issue-read <number>`.
+   *Check:* you can say the note's next step, or that the issue has no
+   note.
 2. **Look at the branch and any open pull request.** `git log <base>..branch`,
    where `<base>` is the base branch named in the plan comment or resume note
    on the issue, or `main` if neither names one. The pull request shows the
