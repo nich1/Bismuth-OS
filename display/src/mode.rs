@@ -6,11 +6,25 @@
 //! little-endian 32-bit fields, 36 bytes, in this order: `Version`,
 //! `HorizontalResolution`, `VerticalResolution`, `PixelFormat`, the four
 //! masks of `PixelInformation` (`RedMask`, `GreenMask`, `BlueMask`,
-//! `ReservedMask`) and `PixelsPerScanLine`. Every pixel of a mode with a
-//! frame buffer is 32 bits, a line starts `4 * PixelsPerScanLine` bytes
-//! after the one above it, and the pixels past the visible width are
-//! padding that is not shown. The frame buffer holds
-//! `PixelsPerScanLine * VerticalResolution * 4` bytes.
+//! `ReservedMask`) and `PixelsPerScanLine`.
+//!
+//! # The size of a pixel
+//!
+//! The specification states that a pixel is 32 bits in the two 8-bit
+//! formats, `PixelRedGreenBlueReserved8BitPerColor` (0) and
+//! `PixelBlueGreenRedReserved8BitPerColor` (1). For `PixelBitMask` (2) it
+//! gives four 32-bit masks and does not state the size of a pixel; firmware
+//! is known to work it out from the highest bit the masks use, so masks
+//! that use only the low 16 or 24 bits may mean 2- or 3-byte pixels. This
+//! library does not guess: it accepts a bit-mask mode only when the four
+//! masks, the reserved one included, cover all 32 bits between them, so
+//! that a pixel is four bytes whichever way it is read, and refuses the
+//! rest ([`Error::PixelSizeUnclear`]).
+//!
+//! So every mode the library accepts has 32-bit pixels: a line starts
+//! `4 * PixelsPerScanLine` bytes after the one above it, the pixels past
+//! the visible width are padding that is not shown, and the frame buffer
+//! holds `PixelsPerScanLine * VerticalResolution * 4` bytes.
 //!
 //! # Colours in a bit-mask mode
 //!
@@ -19,8 +33,7 @@
 //! and intensity grows with the masked value; an 8-bit value `v` becomes
 //! `v * (2^n - 1) / 255` rounded to the nearest whole number (halves up),
 //! so 0 is always 0, 255 always fills the mask, and every width in between
-//! is scaled evenly. Bits of the reserved mask, and bits in no mask, are
-//! written as zero. A mask that is not one run of bits is refused
+//! is scaled evenly. Bits of the reserved mask are written as zero. A mask that is not one run of bits is refused
 //! ([`Error::MaskNotContiguous`]): the specification does not rule it out,
 //! but gives no meaning to a gap in a channel's bits.
 
@@ -29,7 +42,7 @@ use crate::Error;
 /// The size of `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION` in bytes.
 pub const MODE_INFORMATION_SIZE: usize = 36;
 
-/// The size of one pixel in every mode with a frame buffer.
+/// The size of one pixel in every mode the library accepts.
 pub const BYTES_PER_PIXEL: u32 = 4;
 
 /// The values of `EFI_GRAPHICS_PIXEL_FORMAT` (UEFI 2.10, 12.9.2).
@@ -123,8 +136,9 @@ impl ModeInformation {
     ///
     /// Refuses, in this order: a format with no frame buffer or past the
     /// defined ones; in bit-mask format, an empty red, green or blue mask,
-    /// masks that share a bit, and a red, green or blue mask that is not
-    /// one run of bits; a width or height of zero; fewer pixels per scan
+    /// masks that share a bit, a red, green or blue mask that is not one
+    /// run of bits, and masks that do not between them cover all 32 bits;
+    /// a width or height of zero; fewer pixels per scan
     /// line than the width; a size that does not fit in 64 bits or in a
     /// `usize`; and a frame buffer shorter than
     /// `PixelsPerScanLine * VerticalResolution * 4` bytes. A longer frame
@@ -183,11 +197,15 @@ impl ModeInformation {
         {
             return Err(Error::OverlappingMasks);
         }
-        Ok(PixelFormat::BitMask {
+        let format = PixelFormat::BitMask {
             red: Channel::from_mask(red)?,
             green: Channel::from_mask(green)?,
             blue: Channel::from_mask(blue)?,
-        })
+        };
+        if red | green | blue | reserved != u32::MAX {
+            return Err(Error::PixelSizeUnclear);
+        }
+        Ok(format)
     }
 }
 

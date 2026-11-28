@@ -15,13 +15,21 @@
 //! - rows 0 and 1 are empty, so lines of text stay apart;
 //! - capitals, digits and the ascenders of `b d f h k l` start at row
 //!   [`CAP_TOP`]; the lowercase body starts at row [`X_HEIGHT_TOP`];
-//! - every shape sits on row [`BASELINE`], the last row of a capital;
-//! - the descenders of `g j p q y`, and the tails of `, ;` and the
-//!   brackets, go below it, no lower than row 15;
+//! - row [`BASELINE`] is the last row of a capital; every shape but the
+//!   space has ink on it except `" # ' * + - < = > ^ ~` and the
+//!   backquote, which end above it, and `_`, which lies below it;
+//! - only these go below it, no lower than row 15: the descenders of
+//!   `g j p q y`, the tails of `, ;`, the brackets `( ) [ ] { }`, the
+//!   slashes `/ \`, the bar `|` and the underscore `_`;
 //! - column 0 is empty, so neighbouring cells never touch, except for `_`,
 //!   which fills its row so that underscores join;
-//! - strokes are one pixel wide, except the 2 by 2 dots of `! . , : ; ?`
-//!   and the dot inside `0`, which tells it from `O`.
+//! - strokes are one pixel thick, but some joins and points are two
+//!   pixels wide, among them the apexes of `A` and `^`, the crossing of
+//!   `x`, the head of `1` and the top of `l`; the only 2 by 2 squares of
+//!   ink are the dots of `! . , : ; ?` and `%`, the centres of `M` and
+//!   `W`, the corners where `N`'s diagonal meets its stems, the points of
+//!   `V v { }`, and the 2 by 3 crossing of `X` and dot inside `0`, which
+//!   tells it from `O`.
 
 use crate::glyphs::SHEET;
 
@@ -37,7 +45,7 @@ pub const CAP_TOP: u32 = 2;
 /// The row the lowercase body starts at.
 pub const X_HEIGHT_TOP: u32 = 6;
 
-/// The last row of a capital: the baseline every shape sits on.
+/// The last row of a capital: the baseline letters and digits stand on.
 pub const BASELINE: u32 = 12;
 
 /// The first character the font has a shape for, the space.

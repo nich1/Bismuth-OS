@@ -85,6 +85,13 @@ pub enum Error {
     /// bits. The specification does not promise a run; this library does
     /// not draw into such a mode.
     MaskNotContiguous,
+    /// A bit-mask mode whose four masks, the reserved one included, do not
+    /// between them cover all 32 bits, so the size of a pixel cannot be
+    /// told from them. The specification states 32 bits a pixel only for
+    /// the two 8-bit formats; with masks that use, say, only the low 16 or
+    /// 24 bits a pixel may be 2 or 3 bytes, and drawing four bytes a pixel
+    /// would land at the wrong places.
+    PixelSizeUnclear,
     /// The frame buffer's size does not fit in 64 bits or in the machine's
     /// address width.
     Overflow,

@@ -107,13 +107,15 @@ const NO_MASKS: [u32; 4] = [0; 4];
 const MASKS_XRGB: [u32; 4] = [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000];
 /// Red in bits 0 to 7, green 8 to 15, blue 16 to 23.
 const MASKS_XBGR: [u32; 4] = [0x0000_00FF, 0x0000_FF00, 0x00FF_0000, 0xFF00_0000];
-/// Five bits of red at the top of the low half, six of green, five of blue.
-const MASKS_565: [u32; 4] = [0xF800, 0x07E0, 0x001F, 0];
+/// Five bits of red at the top of the low half, six of green, five of blue,
+/// the high half reserved. (The library accepts a bit-mask mode only when
+/// the four masks cover all 32 bits.)
+const MASKS_565: [u32; 4] = [0xF800, 0x07E0, 0x001F, 0xFFFF_0000];
 /// Ten bits each, red highest, the top two bits reserved.
 const MASKS_101010: [u32; 4] = [0x3FF0_0000, 0x000F_FC00, 0x0000_03FF, 0xC000_0000];
 /// Narrow, uneven channels: three bits of red, three of green, five of
-/// blue, and bits in no mask at all.
-const MASKS_ODD: [u32; 4] = [0x0000_0007, 0x0000_0038, 0x0000_07C0, 0];
+/// blue, and the 21 bits above them reserved.
+const MASKS_ODD: [u32; 4] = [0x0000_0007, 0x0000_0038, 0x0000_07C0, 0xFFFF_F800];
 
 /// Every format the random tests draw in.
 const FORMATS: [(u32, [u32; 4]); 7] = [
@@ -284,8 +286,15 @@ fn every_refusal_has_its_reason() {
         with(&|m| m.reserved_mask = 0x0001_0001),
         Err(Error::OverlappingMasks)
     );
-    // A reserved mask with gaps is fine: it is never written.
-    assert!(with(&|m| m.reserved_mask = 0x0101_0000).is_ok());
+    // A reserved mask with gaps is fine: it is never written. Here red
+    // fills the gap, eight bits at 16.
+    assert!(
+        with(&|m| {
+            m.red_mask = 0x00FF_0000;
+            m.reserved_mask = 0xFF00_F800;
+        })
+        .is_ok()
+    );
     // A gap in a red, green or blue mask.
     assert_eq!(
         with(&|m| m.red_mask = 0xD800),
@@ -300,8 +309,23 @@ fn every_refusal_has_its_reason() {
         Err(Error::MaskNotContiguous)
     );
     assert_eq!(
-        with(&|m| m.blue_mask = 0x8000_0001),
+        with(&|m| {
+            m.blue_mask = 0x8000_0001;
+            m.reserved_mask = 0x7FFF_0000;
+        }),
         Err(Error::MaskNotContiguous)
+    );
+    // Masks that leave a bit uncovered: the red mask one bit narrower.
+    assert_eq!(with(&|m| m.red_mask = 0xF000), Err(Error::PixelSizeUnclear));
+    // The order: a gap in a mask is reported before the bits it leaves
+    // uncovered (0xD800 above leaves bit 13 in no mask), and uncovered bits
+    // before a zero size.
+    assert_eq!(
+        with(&|m| {
+            m.reserved_mask = 0;
+            m.horizontal_resolution = 0;
+        }),
+        Err(Error::PixelSizeUnclear)
     );
     // 4 * (2^32 - 1) * (2^32 - 1) bytes does not fit in 64 bits.
     assert_eq!(
@@ -320,6 +344,39 @@ fn every_refusal_has_its_reason() {
     assert_eq!(big.size() as u64, 4 * u64::from(u32::MAX) * (1 << 30));
     assert_eq!(big.line_bytes() as u64, 4 * u64::from(u32::MAX));
     assert_eq!(good.layout(59), Err(Error::BufferTooSmall));
+}
+
+#[test]
+fn bit_mask_modes_need_masks_that_cover_32_bits() {
+    // UEFI 2.10, 12.9.2 gives a bit-mask pixel four 32-bit masks but not a
+    // size, so a mode is accepted only when the masks leave no bit out.
+    let mode = |masks: [u32; 4]| info(2, 2, 2, MASK, masks).layout(u64::MAX);
+    // 16 bits: 5-6-5 with no reserved mask, as a 2-byte pixel would have.
+    assert_eq!(
+        mode([0xF800, 0x07E0, 0x001F, 0]),
+        Err(Error::PixelSizeUnclear)
+    );
+    // 24 bits: 8-8-8 with no reserved mask, as a 3-byte pixel would have.
+    assert_eq!(
+        mode([0xFF_0000, 0xFF00, 0xFF, 0]),
+        Err(Error::PixelSizeUnclear)
+    );
+    // 31 bits: 10-10-10 with one reserved bit, at the top or not.
+    assert_eq!(
+        mode([0x3FF0_0000, 0x000F_FC00, 0x3FF, 0x4000_0000]),
+        Err(Error::PixelSizeUnclear)
+    );
+    assert_eq!(
+        mode([0x3FF0_0000, 0x000F_FC00, 0x3FF, 0x8000_0000]),
+        Err(Error::PixelSizeUnclear)
+    );
+    // 32 bits with a reserved mask, and with none.
+    assert!(mode(MASKS_101010).is_ok());
+    assert!(mode(MASKS_565).is_ok());
+    assert!(mode([0xFFC0_0000, 0x003F_F800, 0x7FF, 0]).is_ok());
+    assert!(mode([0xFFFF_FFFC, 0x2, 0x1, 0]).is_ok());
+    // An accepted mode is four bytes a pixel.
+    assert_eq!(mode(MASKS_565).unwrap().line_bytes(), 8);
 }
 
 #[test]
@@ -454,8 +511,9 @@ fn bit_mask_channels_scale_eight_bits_to_their_width() {
     // Every value, every width: the exact rounded scale, monotonic.
     for width in 1..=30u32 {
         let mask = u32::MAX >> (32 - width);
+        let reserved = !(mask << 2 | 0x3);
         let PixelFormat::BitMask { red, .. } =
-            layout(1, 1, 1, MASK, [mask << 2, 0x2, 0x1, 0]).format()
+            layout(1, 1, 1, MASK, [mask << 2, 0x2, 0x1, reserved]).format()
         else {
             panic!("not a bit-mask format");
         };
@@ -561,6 +619,32 @@ fn fills_are_clipped_at_every_edge() {
     }
 }
 
+/// Without the clipping of the lines a fill or a glyph visits to the
+/// surface's height, these run for about 2^32 lines and still draw the
+/// right pixels; the time limit makes that a failure instead of a hang.
+#[test]
+fn huge_fills_and_glyphs_visit_only_the_visible_lines() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let layout = layout(4, 4, 4, RGB, NO_MASKS);
+        let mut bytes = vec![0u8; layout.size()];
+        let mut surface = Surface::new(&mut bytes, layout).unwrap();
+        let (ink, paper) = (Colour::rgb(1, 2, 3), Colour::rgb(4, 5, 6));
+        let all = Rect {
+            x: 0,
+            y: 0,
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        surface.fill(all, ink);
+        surface.draw_glyph(0, 0, font::glyph('A'), u32::MAX, ink, paper);
+        done.send(surface.pixel(3, 3)).unwrap();
+    });
+    let pixel = finished.recv_timeout(std::time::Duration::from_secs(10));
+    // Row 0 of every glyph is empty, so a scale this large paints paper.
+    assert_eq!(pixel, Ok(Some(0x0006_0504)));
+}
+
 #[test]
 fn a_glyph_is_drawn_bit_for_bit_and_scaled() {
     let layout = layout(20, 40, 21, BGR, NO_MASKS);
@@ -591,7 +675,7 @@ fn a_glyph_is_drawn_bit_for_bit_and_scaled() {
 fn scrolling_moves_lines_up_within_the_area() {
     // Six lines of four pixels, each pixel its own value, scrolled in the
     // area of columns 1 to 2 and lines 1 to 4.
-    let layout = layout(4, 6, 5, MASK, [0xFF_0000, 0xFF00, 0xFF, 0]);
+    let layout = layout(4, 6, 5, MASK, MASKS_XRGB);
     let mut bytes = vec![0x77u8; layout.size()];
     let mut surface = Surface::new(&mut bytes, layout).unwrap();
     for y in 0..6 {
