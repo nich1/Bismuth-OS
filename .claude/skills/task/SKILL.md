@@ -54,9 +54,11 @@ one holds.
    checks the map's rows for accuracy and plain wording.
    *Check:* the last line of `cargo xtask check` is `check passed`, and its
    output has a line starting `check: map: ok`. For the map it catches a
-   row naming a path that does not exist, and a source file, tool or
-   workflow file with no row, but not an addition inside a file, such as a
-   command or a feature, so check those by eye.
+   row naming a path that does not exist, and, with no row, a `.rs` file
+   under a `src` folder, a file under `tools`, `.github` or `.githooks`, or
+   a folder directly under `.claude`, tracked or untracked but not ignored. It does
+   not catch an addition inside a file, such as a command or a feature, so
+   check those by eye.
 
 8. **Open the pull request.** Use the `open-pr` skill. If step 6 opened a
    draft, do not open another: push the commits made since then with

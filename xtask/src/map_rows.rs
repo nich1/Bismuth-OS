@@ -1,57 +1,91 @@
 //! The feature map's rule for additions: which files `docs/map.md` must
 //! name, so that a file added without a row fails `cargo xtask check`.
 //!
-//! The map must name, in a code span:
+//! The files looked at are those the next commit would see: the ones git
+//! tracks that still exist, and the untracked ones it does not ignore (see
+//! [`repository_files`]). Of those, the map must name, in a code span:
 //!
-//! - every Rust file under a top-level folder's `src/`, the source of each
+//! - every `.rs` file under a top-level folder's `src/`, the source of each
 //!   package;
 //! - every file under `tools/`, `.github/` and `.githooks/`;
-//! - every folder directly under `.claude/`, whose files are many and alike
-//!   (one row for the role definitions, one for the procedures).
+//! - every folder directly under `.claude/` that holds files, whose files
+//!   are many and alike (one row for the role definitions, one for the
+//!   procedures).
 //!
-//! Everything else is left to the reader: files at the top level, test data
-//! under a package's `tests/`, the documents in `docs/`, and anything inside
-//! a file, such as a new function, command or feature of a package.
+//! Everything else is left to the reader: files at the top level, other
+//! files under a package's `src/`, test data under a package's `tests/`, the
+//! documents in `docs/`, nested repositories, and anything inside a file,
+//! such as a new function, command or feature of a package.
 
-use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use crate::Result;
 
-/// Every file under `root`, as a path relative to it with `/` between
-/// names, sorted. `target` and `.git` at the top are skipped.
+/// The files of the repository whose top folder is `root`, as paths
+/// relative to it with `/` between names, sorted: those git tracks that
+/// still exist on disk, and the untracked ones it does not ignore, as
+/// `git ls-files --cached --others --exclude-standard` lists them. A nested
+/// repository or worktree comes out as one entry ending in `/`.
+///
+/// Fails if git cannot be started, or `root` is not the top of a repository.
 pub fn repository_files(root: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    walk(root, "", &mut files)?;
+    let top = git_output(root, &["rev-parse", "--show-cdup"])?;
+    if !top.trim().is_empty() {
+        return Err(format!(
+            "{} is not the top of a git repository",
+            root.display()
+        ));
+    }
+    let listing = git_output(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    let mut files: Vec<String> = listing
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        // A file deleted but not yet removed from git's index: the map's
+        // existence check refuses a row for it, so none is asked for.
+        .filter(|path| root.join(path).exists())
+        .map(str::to_string)
+        .collect();
     files.sort();
+    files.dedup();
     Ok(files)
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut Vec<String>) -> Result<()> {
-    let entries =
-        fs::read_dir(dir).map_err(|error| format!("could not list {}: {error}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| format!("could not list {}: {error}", dir.display()))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if prefix.is_empty() && (name == "target" || name == ".git") {
-            continue;
-        }
-        let path = format!("{prefix}{name}");
-        let kind = entry
-            .file_type()
-            .map_err(|error| format!("could not inspect {path}: {error}"))?;
-        if kind.is_dir() {
-            walk(&entry.path(), &format!("{path}/"), files)?;
-        } else {
-            files.push(path);
-        }
+/// Runs git in `dir` and returns what it printed, or why it failed.
+fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .map_err(|error| format!("could not start git to list the files: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    Ok(())
+    String::from_utf8(output.stdout)
+        .map_err(|_| format!("git {} printed a non-UTF-8 path", args[0]))
 }
 
 /// The path the map must name for the file `path`, if it must name one: the
-/// file itself, or for a file under `.claude/`, its folder there.
+/// file itself, or for a file under `.claude/`, its folder there. A folder
+/// entry, which is how git lists a nested repository, needs none.
 fn needed_row(path: &str) -> Option<&str> {
+    if path.ends_with('/') {
+        return None;
+    }
     let mut parts = path.splitn(3, '/');
     let (top, second, rest) = (parts.next()?, parts.next(), parts.next());
     match (top, second, rest) {
@@ -124,6 +158,81 @@ mod tests {
             unnamed(&files, &["boot/src", "tools"]),
             ["boot/src/main.rs", "tools/a.sh"]
         );
+    }
+
+    #[test]
+    fn a_nested_repository_is_not_reported() {
+        // How git lists a nested repository or worktree: one folder entry.
+        let files = strings(&["wt/", ".claude/worktrees/", "tools/sub/", "a/src/"]);
+        assert_eq!(unnamed(&files, &[]), Vec::<String>::new());
+    }
+
+    /// Runs git in `dir`, failing the test if it fails.
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git starts");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    fn write(dir: &std::path::Path, path: &str) {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().expect("has a folder")).expect("folder made");
+        std::fs::write(path, "\n").expect("written");
+    }
+
+    /// A folder removed when dropped, so a failing test leaves nothing behind.
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_repository_is_listed_as_the_next_commit_would_see_it() {
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("bismuth-map-rows-{}", std::process::id())));
+        let dir = &scratch.0;
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).expect("folder made");
+        git(dir, &["init", "-q", "."]);
+        std::fs::write(dir.join(".gitignore"), "/target\n/.claude/worktrees/\n").expect("written");
+        write(dir, "a/src/kept.rs");
+        write(dir, "a/src/gone.rs");
+        git(dir, &["add", "."]);
+        // Tracked but deleted on disk: the existence check would refuse a
+        // row for it, so no row is asked for.
+        std::fs::remove_file(dir.join("a/src/gone.rs")).expect("removed");
+        // Untracked and not ignored: the next commit would pick it up.
+        write(dir, "tools/new.sh");
+        // Ignored: build output and the coding tool's worktrees.
+        write(dir, "target/debug/build/x/src/y.rs");
+        write(dir, ".claude/worktrees/agent-x/README.md");
+        // A nested repository: a single folder entry.
+        write(dir, "wt/src/x.rs");
+        git(&dir.join("wt"), &["init", "-q", "."]);
+
+        let files = repository_files(dir).expect("lists");
+        assert_eq!(
+            files,
+            [".gitignore", "a/src/kept.rs", "tools/new.sh", "wt/"]
+        );
+        assert_eq!(unnamed(&files, &["a/src/kept.rs"]), ["tools/new.sh"]);
+
+        // Not the top of a repository: refused, not an empty list.
+        let error = repository_files(&dir.join("a")).expect_err("a subfolder is refused");
+        assert!(
+            error.contains("is not the top of a git repository"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(dir.join(".git")).expect("removed");
+        std::fs::remove_dir_all(dir.join("wt/.git")).expect("removed");
+        let error = repository_files(dir).expect_err("a folder outside a repository is refused");
+        assert!(error.contains("git"), "{error}");
     }
 
     #[test]
