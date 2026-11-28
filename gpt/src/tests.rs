@@ -1508,7 +1508,7 @@ fn primary_naming_270() -> Image {
 
 #[test]
 fn looks_in_the_last_block_when_the_copy_the_primary_names_is_unusable() {
-    // UEFI 2.10, 5.3.2: the backup header "must be located in the last
+    // UEFI 2.10, 5.3.1: the backup header "must be located in the last
     // LBA of the device". With the primary's array damaged and nothing
     // usable in block 270, the backup in block 299 is read and used.
     let mut image = primary_naming_270();

@@ -26,18 +26,20 @@
 //!   a hybrid one: 5.2.3, table 5.3, says they must be zero, and only
 //!   whether each is empty, a type or a size of zero, is looked at;
 //! - where the entry array sits relative to the usable range, beyond not
-//!   overlapping it: 5.3.2 puts the primary's array after its header and
+//!   overlapping it: 5.3.1 puts the primary's array after its header and
 //!   before the range, and the backup's after the range and before its
 //!   header;
-//! - the 16,384 bytes 5.3.2 says must be reserved for the entry array: a
+//! - the 16,384 bytes 5.3.1 says must be reserved for the entry array: a
 //!   smaller array is read.
 //!
 //! The cost is linear in the bytes handed over except for the overlap
 //! check in [`check_entries`], which compares every used entry with every
 //! earlier one and re-reads those earlier entries from the array on each
-//! pass: n(n - 1)/2 comparisons for n used entries. Measured in a release
-//! build with every entry used, 128 entries took 28 µs, 1,024 took
-//! 0.55 ms, 8,192 (a 1 MiB array) 26 ms and 16,384 (2 MiB) 117 ms. A
+//! pass: n(n - 1)/2 comparisons for n used entries. Measured once in a
+//! release build with every entry used, 128 entries took 28 µs, 1,024
+//! took 0.55 ms, 8,192 (a 1 MiB array) 26 ms and 16,384 (2 MiB) 117 ms;
+//! a second measurement on a busy machine took about three times as
+//! long. A
 //! [`Reader`]'s limit on the array's size is what bounds it; see
 //! [`Reader::new`].
 //!
@@ -95,7 +97,7 @@ pub enum Error {
     Misplaced,
     /// A header whose other copy is outside the disk, in its own block or
     /// in block 0, or a backup header whose other copy is not block 1 (an
-    /// inference: UEFI 2.10, 5.3.2, says only that the backup's fields
+    /// inference: UEFI 2.10, 5.3.1, says only that the backup's fields
     /// "would be reversed").
     Alternate,
     /// A usable range that ends before it starts, reaches outside the disk
@@ -597,7 +599,7 @@ impl Header {
     ///   zero, is the checksum;
     /// - MyLBA is `at`;
     /// - AlternateLBA is on the disk and is neither 0 nor `at`, and is 1 for
-    ///   a backup header (5.3.2 does not say this outright, only that the
+    ///   a backup header (5.3.1 does not say this outright, only that the
     ///   backup's fields are the primary's reversed; 1 is inferred from
     ///   that);
     /// - the usable range starts no later than it ends, is on the disk and
@@ -658,7 +660,7 @@ impl Header {
             return Err(Error::Misplaced);
         }
         let other = self.alternate_lba;
-        // A backup's AlternateLBA must be 1: inferred from 5.3.2 saying the
+        // A backup's AlternateLBA must be 1: inferred from 5.3.1 saying the
         // backup's fields are the primary's reversed, not stated there.
         let backup = at != 1;
         if other >= disk.blocks() || other == 0 || other == at || (backup && other != 1) {
@@ -956,9 +958,10 @@ pub fn partitions<'a>(header: &Header, array: &'a [u8]) -> Partitions<'a> {
 /// with n at most the array's length over 128. Each used entry starts a
 /// pass that reads the array again from its first entry up to that one,
 /// decoding every earlier entry, used or not, so the bytes read grow with
-/// the square of the array's length too. Measured in a release build with
-/// every entry used: 128 entries 28 µs, 1,024 entries 0.55 ms, 8,192
-/// entries (a 1 MiB array) 26 ms, 16,384 entries (2 MiB) 117 ms. Nothing
+/// the square of the array's length too. Measured once in a release build
+/// with every entry used: 128 entries 28 µs, 1,024 entries 0.55 ms, 8,192
+/// entries (a 1 MiB array) 26 ms, 16,384 entries (2 MiB) 117 ms; about
+/// three times as long on a busy machine. Nothing
 /// here limits the array's size, which is what the header says; a caller
 /// should bound it first ([`Header::entry_bytes`]), as a [`Reader`] does
 /// with its limit: 16 KiB holds the usual 128 entries, and about 1 MiB is
@@ -1099,8 +1102,9 @@ enum Stage {
 /// it on a disk grown after the table was written. If the primary header
 /// is damaged, or the copy where it says cannot be used (its header or its
 /// array fails) and that is not the last block, the last block is tried,
-/// header and array: 5.3.2 says the backup header must be in the last
-/// block, and that software must look there when the primary is corrupt.
+/// header and array: 5.3.1 says the backup header must be in the last
+/// block, and 5.3.2 that software must look there when the primary is
+/// corrupt.
 /// The primary is used if it is sound, the backup if not.
 ///
 /// The backup's array is checked before the primary's so that, when the
@@ -1127,9 +1131,10 @@ impl Reader {
     /// 16384 holds the usual array of 128 entries of 128 bytes.
     ///
     /// The limit also bounds the time [`check_entries`] takes, which grows
-    /// with the square of the array's size: measured in a release build
-    /// with every entry used, a 16 KiB array took 28 µs, 128 KiB 0.55 ms,
-    /// 1 MiB 26 ms and 2 MiB 117 ms, and one reading checks at most four
+    /// with the square of the array's size: measured once in a release
+    /// build with every entry used, a 16 KiB array took 28 µs, 128 KiB
+    /// 0.55 ms, 1 MiB 26 ms and 2 MiB 117 ms (about three times as long
+    /// on a busy machine), and one reading checks at most four
     /// arrays (see [`Reader`]). Use 16384 unless the disks to be read need more, and
     /// not much more than 1 MiB (1048576).
     #[must_use]
