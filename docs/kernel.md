@@ -7,7 +7,8 @@ so that from then on a fault in the kernel is reported by the kernel. This
 explains what those tables are, how they are loaded, what happens when the
 processor takes a fault, how the kernel reaches physical memory and proves
 the map it does that through, how it reads the ACPI tables through it,
-and what the fault scenarios in the boot test show.
+how it tracks its free memory and tests that for leaks, and what the
+fault scenarios in the boot test show.
 
 ## The three tables
 
@@ -216,9 +217,11 @@ kernel where a physical address becomes one it can use: the map's base
 plus the address, for a range that lies wholly inside the reach. An
 address outside it is refused with an error, never a panic. Its `unsafe`
 is a few small functions, each with its contract: read an entry of an
-address table, copy a whole table, read and write eight bytes, and lend a
-range of bytes in place (for the ACPI tables, below), all through the
-map, and make the table reader `translate` walks with; a block
+address table, copy a whole table, read and write eight bytes, lend a
+range of bytes in place (for the ACPI tables, below), and lend words of
+usable memory to be written (for the frame tracker's bitmap and the
+frames it hands out, below), all through the map, and make the table
+reader `translate` walks with; a block
 inside the reach that holds no memory is not mapped, and the function that
 turns an address into a usable one does not know which those are, so the
 callers vouch for what they touch.
@@ -311,8 +314,9 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-11,280 bytes (10,720 before the ACPI reading added its locals to
-`kernel_main`); the test allows up to 24,576, so a
+11,424 bytes (10,720 before the ACPI reading added its locals to
+`kernel_main`, 11,280 before the free memory it keeps there, below);
+the test allows up to 24,576, so a
 change that makes it much deeper fails there while 40 KiB of the stack are
 still free. (The write test once kept its 4 KiB of saved words in an array
 moved by value, copied several times without optimisation: 63,784 bytes,
@@ -443,6 +447,174 @@ leaves out or does not cover, such as reserved memory, or in memory of
 another kind; today that is a clean error line naming the table and its
 address, and giving such memory a mapping of its own, or accepting other
 kinds, is a later task.
+
+## Free memory
+
+Once it has read the ACPI tables, the kernel takes stock of the memory it
+may hand out, with the `bismuth-frames` tracker (`frames/src/lib.rs`),
+which keeps two bits per 4 KiB frame in a bitmap it is lent. What goes to
+the tracker, where its bitmap goes and what the counts must be are decided
+in `kernel/src/frames.rs`, which has no hardware code and is tested
+through `xtask` on the region lists of real 256 MiB and 5 GiB boots and on
+awkward ones; `track_frames`, `free_memory` and `LeakMemory` in
+`kernel/src/main.rs` lend it the memory through the map.
+
+**What the tracker is given.** Only memory the hand-off lists as usable:
+conventional memory the firmware gave up. Never boot-services memory (the
+firmware's lower address tables and its interrupt table live there while
+the kernel still runs on the boot stage's tables), never loader memory
+(the hand-off window, the saved memory map and the builder's working
+space among it), and never the kernel's own, firmware runtime, ACPI,
+device, persistent or reserved memory. Ranges come from the regions,
+never from the map's 2 MiB blocks, which can hold bytes that are not
+memory. The tracker covers the frames from the first one it is given to
+the end of the last; the gaps between regions are covered but never made
+usable, so they are never handed out.
+
+**What is held back.** All usable memory below 1 MiB. That keeps frame 0
+out, and the low pages starting the other processors will need: their
+start-up code must sit on a page below 1 MiB. QEMU's firmware lists 0 to
+0xA0000 as usable, so 160 pages are held back on both machines, and 159
+with two processors, where the firmware keeps one low page for starting
+the second itself; the `held=` figure on the line says how many. 640 KiB
+is far more than
+starting the processors needs, but it is 0.24% of the smallest machine
+the boot test runs, and the rule is the simplest that keeps frame 0 and
+the start-up page out.
+
+**The block.** The tracker's bitmap and the kernel's copy of the regions
+share one block of whole pages in usable memory: first the copy, three
+words per region (its start, its pages and its kind's number), then the
+bitmap, two words per 64 frames covered. The block goes at the start of
+the first usable range at or above 1 MiB, in address order, that holds it
+whole; neighbouring usable regions are not joined to hold it (the boot
+stage's builder merges them anyway). Its frames are given to the tracker
+alone first and allocated, so they are in use from the start and no
+allocation can hand them out; then the rest of that range and every other
+range are added. With 256 MiB the block takes 5 pages at 1 MiB, with
+5 GiB 113 (the tracker covers 7 GiB less 1 MiB, the 2 GiB hole below
+4 GiB and smaller reserved pieces among it, about 2.05 GiB that is not
+usable). If no range holds it, the kernel
+prints `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the
+regions and the bitmap, pages: <n>` and stops.
+
+**The copy of the regions.** The hand-off window is loader memory, which
+will be reused one day, so the kernel copies the regions into the block
+and from then on reads only the copy. At most 256 regions are copied; a
+hand-off listing more is refused with `the hand-off lists more regions
+than the kernel copies (256): <n>`, never cut short. QEMU's machines list
+40 to 43 (41 with 256 MiB and 40 with 5 GiB for this kernel), and the
+boot test allows from 16 to 256. The copy costs no static and no stack:
+it lies in the block, 24 bytes a region.
+
+**Where the tracker lives.** In a value `kernel_main` keeps (`Memory`,
+with the copy and the plan, about 150 bytes), which lives as long as the
+kernel because that function never returns. Later steps, such as the
+kernel building its own address tables, borrow it mutably to allocate.
+Nothing large is on the stack: the bitmap and the copy are in the block.
+It adds its size to the frame of `kernel_main`, so to the `stack=`
+figure (11,280 to 11,424 bytes). When an interrupt handler needs to
+allocate, the value moves into one static behind a lock; that moves a
+small value and changes nothing else.
+
+**How the memory is lent.** `Physical::usable_words` lends words through
+the map to be written, for as long as the caller says, after holding them
+to the regions it is given: the address must start a page, every byte
+lie inside the reach and in regions listed as usable, which may be
+several neighbouring ones (`physical::not_usable`); a range that strays
+into a gap or any other kind is refused before anything is touched.
+Usable memory is covered by the map, so the proof found every block that
+holds it mapped. Its contract is exclusive use: memory the tracker has
+not handed to anyone else, or has handed to the caller, which nothing
+else in the kernel touches and no other slice from it covers. The block
+is lent once, for good; the leak test's frames are lent one at a time,
+only inside what the tracker covers and never inside the block.
+
+**The line.** `BISMUTH KERNEL FRAMES covered=<n> held=<n> usable=<n>
+free=<n> in-use=<n> bitmap=<address>`: frames the tracker covers, the
+usable pages held back below 1 MiB, the frames given to the tracker, free,
+in use (the block), and where the block is. With 256 MiB:
+
+`BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 in-use=5 bitmap=0x0000000000100000`
+
+and with 5 GiB `covered=1834752 held=160 usable=1297627 free=1297514
+in-use=113`. Before printing it the kernel checks the running counts are
+the ones the plan worked out and that a recount of the bitmap agrees.
+The boot test holds `usable` to the boot stage's usable pages of the same
+boot less the `held` figure, and the leak test's figures to these.
+
+**What one allocation costs.** The tracker searches up from the lowest
+group of 64 frames that may hold a free one, one word per group
+(`frames/src/lib.rs`, "Cost"). With 5 GiB it covers 1,834,752 frames,
+28,668 groups: a run of allocations costs about one word each, but with
+memory nearly full and frees and allocations in turn, one allocation can
+examine up to 28,668 words, the whole bitmap's free words. With 256 MiB
+that is 1,014.
+
+**The leak test.** Right after the line, the kernel allocates 2048 frames,
+more than the first range above 1 MiB holds on QEMU's machines, so the
+allocations cross the gaps between regions. It writes each whole frame
+through the map: in its first word the address of the frame allocated
+before it, in the rest a pattern of its address and the word's index.
+Then from the last back to the first it reads every word back and frees
+the frame. A frame that is not real memory does not read back; two
+addresses that reach the same memory read back as the later one; a
+frame handed out twice is refused when it is freed the second time. The counts with the frames allocated
+must be the ones before less 2048 free and 2048 more in use, and after,
+running and recounted from the bitmap, exactly the ones before. It
+prints:
+
+`BISMUTH KERNEL LEAK TEST frames=2048 before=52442 during=50394 after=52442 in-use=5 recount=52442`
+
+with the free frames before, with the frames allocated, after and
+recounted, and the frames in use after, which the boot test holds to the
+`FRAMES` line. It runs on every boot rather than in a scenario of its
+own: its cost does not grow with memory (2048 frames whatever the
+machine), it needs no kernel file of its own, it runs on both machines in
+each of the four scenarios that end normally, and the tracker is the
+newest code there is. It leaves every count as it found it; the frames it
+wrote are free memory, nobody's. When the kernel has real work to do on a
+boot, it can move behind a test feature.
+
+**What it costs a boot.** Setting up the tracker and the leak test
+together made a 256 MiB boot of the debug kernel under QEMU without
+acceleration about 0.4 s longer (1.5 s to 1.9 s) and a 5 GiB one about
+2 s longer (about 2 s to 4.1 s), on the development machine. What grows
+with memory is the setup: the tracker clears the bitmap and adds each
+range a frame at a time, twice over, 1.3 million frames with 5 GiB. The
+two parts were not timed apart.
+
+**The proof's page.** The proof of the map writes to the last page of the
+highest usable region and puts back what was there, before the tracker
+exists. The tracker is built after, so the two cannot disagree: when the
+tracker hands that page out, the proof is long over.
+
+**When it goes wrong.** Each way is its own line and stops the kernel
+with its failure code. `BISMUTH KERNEL FRAMES ERROR: ` and: `the hand-off
+lists more regions than the kernel copies (256): <n>`, `the regions are
+out of order at <address>`, `no usable memory at or above 1 MiB`, `no
+usable range holds the copy of the regions and the bitmap, pages: <n>`,
+`the block is not usable memory at <address>` (the lend refused it), `the
+tracker refused the range at <address>`, `the block's frame was not
+handed out at <address>`, `the counts are not the ones expected`, `the
+recount differs from the counts`. `BISMUTH KERNEL LEAK TEST ERROR: ` and:
+`no free frame after <n>`, `a frame may not be written at <address>`, `a
+frame did not read back at <address>`, `freeing a frame was refused at
+<address>`, `the frames do not link back at <address>`, `the counts with
+the frames allocated are wrong`, `the counts after freeing differ from
+before`, `the recount differs from the counts`. The `frames-no-room`
+scenario shows one: its kernel cuts every usable region to 4 pages before
+planning, so no range holds the 5-page block.
+
+**What is not compared.** The boot stage's `usable=` and the kernel's
+`MEMORY` line already agree on the usable pages, the one kind the tracker
+uses, and the `FRAMES` line is held to them too. Other kinds are not
+compared between the boot stage and the kernel: the boot stage prints no
+total for them, and its setting aside turns loader pages into the
+kernel's, so those two totals differ by design. A dropped firmware
+descriptor of another kind would still go unnoticed. The hand-off
+window's length is the same constant in both (`HANDOFF_PAGES` in
+`elf/src/place.rs`), so it cannot drift.
 
 ## The fault scenarios
 

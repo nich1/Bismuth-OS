@@ -18,11 +18,14 @@
 //! The address arithmetic has no hardware code, so `xtask` also compiles
 //! this file on the development machine (with `#[path]`) and runs the tests
 //! at the bottom. The `unsafe` functions read and write through the map.
+//! The one that lends words to be written, [`Physical::usable_words`],
+//! lends only memory the hand-off lists as usable, held to the regions by
+//! [`not_usable`] first, which is tested here too.
 
 // `xtask` tests only the arithmetic; the reads and writes run in the kernel.
 #![cfg_attr(test, allow(dead_code))]
 
-use bismuth_handoff::PhysicalMap;
+use bismuth_handoff::{Kind, PhysicalMap, Region};
 use bismuth_paging::PhysicalMemory;
 
 /// A physical address the map does not reach.
@@ -166,6 +169,86 @@ impl Physical {
         unsafe { (address as *mut u64).write_volatile(value) }
         Ok(())
     }
+
+    /// The `words` eight-byte words from physical address `physical`, in
+    /// place through the map, lent to be written for the lifetime the
+    /// caller chooses: how the kernel keeps the frame tracker's bitmap and
+    /// writes a frame it allocated, with no heap. Refused with [`Lend`],
+    /// before anything is touched, unless `physical` starts a page and every
+    /// byte lies inside the reach and in regions `regions` lists as usable
+    /// (see [`not_usable`]).
+    ///
+    /// # Safety
+    ///
+    /// `regions` must be the hand-off's regions, or the kernel's copy of
+    /// them, and the map must have been proved (`prove_map`), so that every
+    /// 2 MiB block holding usable memory is mapped writable. For as long as
+    /// the slice lives the words must be the caller's alone: memory the
+    /// frame tracker has not handed to anyone else, or has handed to the
+    /// caller, which nothing else in the kernel reads or writes and no
+    /// other slice from this function covers.
+    pub unsafe fn usable_words<'m>(
+        &self,
+        regions: impl Iterator<Item = Region>,
+        physical: u64,
+        words: u64,
+    ) -> Result<&'m mut [u64], Lend> {
+        if !physical.is_multiple_of(4096) {
+            return Err(Lend::Unaligned(physical));
+        }
+        let length = words.checked_mul(8).ok_or(Lend::Outside(physical))?;
+        let address = self
+            .address(physical, length)
+            .map_err(|outside| Lend::Outside(outside.physical))?;
+        if let Some(at) = not_usable(regions, physical, physical + length) {
+            return Err(Lend::NotUsable(at));
+        }
+        let words = usize::try_from(words).map_err(|_| Lend::Outside(physical))?;
+        // SAFETY: `address` is the map's address of the range, inside the
+        // reach (just checked) and so inside the map, whose end fits in 64
+        // bits: not null, aligned for `u64` (a page), and at most the reach
+        // long, far below `isize::MAX`. Every byte is usable memory (just
+        // checked), so by the contract it is mapped writable through the
+        // proved map, and the caller's alone while the slice lives. Usable
+        // memory was given up by the firmware and holds no Rust value, and
+        // any bits are a valid `u64`.
+        Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u64, words) })
+    }
+}
+
+/// Why [`Physical::usable_words`] refused to lend memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lend {
+    /// The address does not start a page.
+    Unaligned(u64),
+    /// The range is empty, or reaches past the map's reach, from this
+    /// address.
+    Outside(u64),
+    /// The byte at this address is not in a region listed as usable.
+    NotUsable(u64),
+}
+
+/// The first byte from `start` up to `end` that is not in a region
+/// `regions` lists as usable, or `None` if all are: a range may span
+/// neighbouring usable regions, but a gap between regions, or a region of
+/// any other kind, stops it. The regions are sorted and do not overlap, as
+/// the hand-off's reader guarantees.
+pub fn not_usable(regions: impl Iterator<Item = Region>, start: u64, end: u64) -> Option<u64> {
+    // The first byte not yet found in usable memory.
+    let mut next = start;
+    for region in regions {
+        if next >= end {
+            break;
+        }
+        if region.end() <= next {
+            continue;
+        }
+        if region.start > next || region.kind != Kind::Usable {
+            return Some(next);
+        }
+        next = region.end();
+    }
+    (next < end).then_some(next)
 }
 
 /// The address tables in use, read through the map for
@@ -301,6 +384,84 @@ mod tests {
             // refuses it without making a slice.
             let read = unsafe { physical.bytes(at, length) };
             assert_eq!(read, Err(Outside { physical: at }), "{at:#x} {length}");
+        }
+    }
+
+    fn region(start: u64, pages: u64, kind: Kind) -> Region {
+        Region { start, pages, kind }
+    }
+
+    /// Usable memory from 1 MiB for 16 pages, touching usable memory for
+    /// 16 more, boot-services memory, a gap, then usable memory again.
+    fn listed() -> [Region; 4] {
+        [
+            region(0x10_0000, 16, Kind::Usable),
+            region(0x11_0000, 16, Kind::Usable),
+            region(0x12_0000, 16, Kind::BootServices),
+            region(0x14_0000, 16, Kind::Usable),
+        ]
+    }
+
+    #[test]
+    fn a_range_must_lie_wholly_in_usable_regions() {
+        let regions = listed();
+        let check = |start, end| not_usable(regions.iter().copied(), start, end);
+        // Inside one region, ending at its end, across two touching ones.
+        assert_eq!(check(0x10_0000, 0x10_1000), None);
+        assert_eq!(check(0x10_8000, 0x11_0000), None);
+        assert_eq!(check(0x10_f000, 0x11_1000), None);
+        assert_eq!(check(0x10_0000, 0x12_0000), None);
+        assert_eq!(check(0x14_0000, 0x15_0000), None);
+        // Into boot-services memory, across it, into the gap, past the
+        // last region, before the first.
+        assert_eq!(check(0x11_f000, 0x12_0008), Some(0x12_0000));
+        assert_eq!(check(0x12_0000, 0x12_1000), Some(0x12_0000));
+        assert_eq!(check(0x11_0000, 0x14_1000), Some(0x12_0000));
+        assert_eq!(check(0x13_0000, 0x13_1000), Some(0x13_0000));
+        assert_eq!(check(0x14_f000, 0x15_0001), Some(0x15_0000));
+        assert_eq!(check(0x0F_F000, 0x10_1000), Some(0x0F_F000));
+        // No regions at all.
+        assert_eq!(not_usable([].into_iter(), 0x1000, 0x2000), Some(0x1000));
+        // Every other kind is refused.
+        for kind in [
+            Kind::Kernel,
+            Kind::Loader,
+            Kind::FirmwareRuntime,
+            Kind::AcpiReclaimable,
+            Kind::AcpiPreserved,
+            Kind::Device,
+            Kind::Persistent,
+            Kind::Reserved,
+        ] {
+            let regions = [region(0x10_0000, 1, kind)];
+            assert_eq!(
+                not_usable(regions.into_iter(), 0x10_0000, 0x10_0008),
+                Some(0x10_0000),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn words_are_lent_only_from_usable_memory_inside_the_reach() {
+        // Only refusals can be shown on the development machine, as for
+        // `bytes`; each returns before the slice is made.
+        let physical = map(2 << 20);
+        let regions = listed();
+        for (at, words, refusal) in [
+            (0x10_0008, 1, Lend::Unaligned(0x10_0008)),
+            (0x10_0000, 0, Lend::Outside(0x10_0000)),
+            (0x10_0000, u64::MAX, Lend::Outside(0x10_0000)),
+            (0x20_0000, 512, Lend::Outside(0x20_0000)),
+            (0x1F_F000, 1024, Lend::Outside(0x1F_F000)),
+            (0x11_f000, 513, Lend::NotUsable(0x12_0000)),
+            (0x13_0000, 512, Lend::NotUsable(0x13_0000)),
+            (0x0, 512, Lend::NotUsable(0x0)),
+        ] {
+            // SAFETY: every case is refused before the slice is made.
+            let lent: Result<&'static mut [u64], Lend> =
+                unsafe { physical.usable_words(regions.iter().copied(), at, words) };
+            assert_eq!(lent.map(|_| ()), Err(refusal), "{at:#x} {words}");
         }
     }
 }
