@@ -731,7 +731,8 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// also records the number in `named` under `name` if the whole line
 /// matches; `[=<name>]` matches only the number recorded under `name`, and
 /// `[=<name>+<n>]` only that number plus `n`; `[hex]` matches `0x` and
-/// lowercase hexadecimal digits.
+/// every lowercase hexadecimal digit that follows, so it cannot be
+/// followed directly by text that starts with such a digit.
 /// Everything else must be the same.
 fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool {
     if let Some(start) = expected.strip_suffix(BIT) {

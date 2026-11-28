@@ -349,8 +349,10 @@ ACPI reclaimable or ACPI preserved, wholly, inside the map's reach
 cross pages and 2 MiB blocks, but every byte must be in one. Those kinds
 are covered by the map, and the proof found every block that holds
 covered memory mapped, so no read can fault. A range that leaves ACPI
-memory is refused before anything is read, with what its first byte
-outside lies in: past the reach; in a 2 MiB block that holds no covered
+memory is refused before anything is read. The reach is checked first,
+so a range that ends past it is refused as past the reach whatever its
+earlier bytes lie in; otherwise the refusal says what the range's first
+byte outside ACPI memory lies in: in a 2 MiB block that holds no covered
 memory, which the map leaves out and which would fault; in memory the map
 does not cover in a block it maps for the covered memory it also holds
 (reserved memory, a device's registers, or bytes not listed at all, such
@@ -369,9 +371,11 @@ reading lasts, which needs no heap and none of the 64 KiB stack however
 long the table is (the MADT grows with the number of processors). Its
 contract is that the bytes are mapped and that nothing writes them while
 the slice lives; memory the hand-off lists as ACPI reclaimable or ACPI
-preserved meets it today, since nothing in the kernel writes those kinds
-and the firmware changes nothing there but the FACS, which the kernel
-does not read. No reference into the map outlives the reading.
+preserved meets it today for the tables read here: nothing in the kernel
+writes those kinds, and although the firmware does write some ACPI
+preserved memory while the system runs, of the tables it rewrites only
+the FACS, which the kernel does not read. No reference into the map
+outlives the reading.
 
 **The order.** The hand-off's root pointer; the XSDT if the root pointer
 names one (revision 2 or more and a non-zero address), else the RSDT, and
@@ -388,9 +392,10 @@ pic=<0 or 1>`, under QEMU with one processor:
 `BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
-  entries (type 9), for processors whose ID does not fit the older entry
-  (255 and up), that are enabled and whose ID no local APIC entry has,
-  since firmware may list a processor in both forms.
+  entries (type 9) that are enabled and whose ID no local APIC entry
+  has, whatever the ID, since firmware may list a processor in both
+  forms. Firmware uses the x2APIC entry for IDs of 255 and up, which do
+  not fit the older entry.
 - `more`: entries not enabled but "online capable", which can be brought
   online while the system runs. The flag means something only from MADT
   revision 5 and only when "enabled" is clear, so below revision 5 this

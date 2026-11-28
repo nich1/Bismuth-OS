@@ -273,9 +273,11 @@ impl acpi::Memory for AcpiMemory<'_> {
         // hand-off lists as ACPI reclaimable or ACPI preserved, inside the
         // reach. Those kinds are covered by the map, and the kernel's proof
         // found every block that holds covered memory mapped, so every byte
-        // is mapped and readable. Nothing in the kernel writes those kinds,
-        // and the firmware changes nothing there but the FACS, which is
-        // never asked for: the slice stays as it is while it lives.
+        // is mapped and readable. Nothing in the kernel writes those kinds.
+        // The firmware does write some ACPI preserved memory while the
+        // system runs, but not the tables read here: of the tables only
+        // the FACS is rewritten, and it is never asked for. So the slice
+        // stays as it is while it lives.
         unsafe { self.physical.bytes(at, length) }.map_err(|_| acpi::Refusal::OutsideReach)
     }
 }

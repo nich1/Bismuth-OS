@@ -112,9 +112,11 @@ pub enum AcpiError {
 
 /// Whether the `length` bytes from physical address `at` may be read: all
 /// inside `reach`, and all in regions `handoff` lists as ACPI reclaimable
-/// or ACPI preserved, which may be several neighbouring ones. Otherwise
-/// what the first byte that is not in such a region lies in. The regions
-/// are sorted and do not overlap, as the reader guarantees.
+/// or ACPI preserved, which may be several neighbouring ones. The reach is
+/// checked first: a range that ends past it is refused as past the reach
+/// whatever its earlier bytes lie in. Otherwise the refusal says what the
+/// first byte that is not in such a region lies in. The regions are
+/// sorted and do not overlap, as the reader guarantees.
 pub fn allowed(handoff: &Handoff, reach: u64, at: u64, length: u64) -> Result<(), Refusal> {
     let end = at
         .checked_add(length)

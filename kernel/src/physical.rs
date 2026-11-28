@@ -137,8 +137,10 @@ impl Physical {
     /// the hand-off lists wholly as ACPI reclaimable or ACPI preserved
     /// meets both today: those kinds are covered, so every block that
     /// holds them is mapped, and nothing in the kernel writes them. The
-    /// firmware changes nothing there but the FACS, which the kernel does
-    /// not read.
+    /// firmware does write some ACPI preserved memory while the system
+    /// runs; a caller must lend only bytes it does not write, which holds
+    /// for every ACPI table but the FACS, and the kernel does not read
+    /// that one.
     pub unsafe fn bytes(&self, physical: u64, length: u64) -> Result<&[u8], Outside> {
         let address = self.address(physical, length)?;
         let length = usize::try_from(length).map_err(|_| Outside { physical })?;

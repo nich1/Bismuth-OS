@@ -723,8 +723,10 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    names the number, and a later expected line's `[=usable]` must then be
    the same number, and `[=usable+70]` that number plus 70: that is how
    the kernel's counts are held to the boot stage's. `[hex]` matches `0x`
-   and any lowercase hexadecimal digits, for an address the test cannot
-   know. Anything else fails, and the captured output is shown.
+   and every lowercase hexadecimal digit that follows, for an address the
+   test cannot know; it cannot be followed directly by text that starts
+   with such a digit. Anything else fails, and the captured output is
+   shown.
    If the firmware reports a processor exception (a line starting `!!!!
    X64 Exception Type`), for example because the kernel faulted, the test
    stops QEMU at once rather than wait for the time limit, since the
