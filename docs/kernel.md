@@ -5,7 +5,9 @@ The boot stage jumps to the kernel with the firmware's tables still loaded
 does after checking its entry state is replace them with tables of its own,
 so that from then on a fault in the kernel is reported by the kernel. This
 explains what those tables are, how they are loaded, what happens when the
-processor takes a fault, and what the fault scenarios in the boot test show.
+processor takes a fault, how the kernel reaches physical memory and proves
+the map it does that through, and what the fault scenarios in the boot
+test show.
 
 ## The three tables
 
@@ -204,17 +206,137 @@ read-only scenario below would pass there even without the kernel's
 write; on a machine whose firmware leaves it clear, the write is what
 makes the read-only pages refuse the kernel.
 
+## The map of physical memory
+
+The boot stage maps all the physical memory the kernel may use at a fixed
+place in the kernel's half (`docs/boot.md`, "The map of physical memory"),
+and the hand-off structure says where it starts and how far it reaches
+(`docs/handoff.md`). `kernel/src/physical.rs` is the only place in the
+kernel where a physical address becomes one it can use: the map's base
+plus the address, for a range that lies wholly inside the reach. An
+address outside it is refused with an error, never a panic. Its `unsafe`
+is a few small functions, each with its contract: read an entry of an
+address table, copy a whole table, and read and write eight bytes, all
+through the map, and make the table reader `translate` walks with; a block
+inside the reach that holds no memory is not mapped, and the function that
+turns an address into a usable one does not know which those are, so the
+callers vouch for what they touch.
+
+**The kernel's own proof.** Once it has read the hand-off structure, the
+kernel checks the map from its side (`prove_map` in `kernel/src/main.rs`,
+with the logic in `kernel/src/proof.rs`, which has no hardware code and is
+tested through `xtask`). It does not rely on the boot stage's own check of
+the map: it holds the map to the hand-off's regions itself.
+
+1. It prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=<base>` with the
+   base the hand-off states, before its first read through the map.
+2. It reads CR3 and, with the `paging` library's `translate`, over a
+   reader that copies each table out through the map and never hands out
+   a frame, looks up the map's address of the top-level table's own frame
+   from the table read through the map. It must lead back to that frame;
+   otherwise the table read is not the one the processor uses (the base is
+   not where the map is), and the kernel refuses with `the top-level
+   table read through the map is not the processor's at <frame>`.
+3. It walks every entry under the map's top-level entry (`check_map`),
+   reading single entries through the map. The map must start at a
+   top-level entry and fit in it, and the reach must be the end of the
+   2 MiB block that holds the end of the covered memory the hand-off
+   lists. The top-level and directory-pointer entries on the way must
+   reference a table, allow writes and carry no bit the boot stage does
+   not set but the accessed bit. Then one directory at a time it marks the
+   blocks of that gigabyte that a region of a covered kind touches, in a
+   64-byte bitmap, and compares each of the directory's 512 entries with
+   it: a marked block must be mapped and an unmarked one must not, each
+   mapped one as a 2 MiB page leading to its own physical address,
+   writable, not executable, with no other bit but the accessed and dirty
+   bits the processor sets; nothing at or past the reach may be mapped.
+   The regions come from the final memory map and the map from an earlier
+   reading, so a covered block that is not mapped is refused. A 1 GiB page
+   or a table where a 2 MiB page should be is refused too. The 2 MiB
+   blocks and the tables it found go on the kernel's line.
+4. The address of its own code (`kernel_main`, which the entry stub calls)
+   must lead to memory the hand-off lists as the kernel's, run but not
+   written.
+5. It writes a pattern to every eight bytes of a free page, the last page
+   of the highest usable region, through the map, reads it all back, and
+   puts back and reads back what was there. Usable memory is conventional
+   memory the firmware gave up; boot-services memory is never chosen,
+   since the firmware's lower tables and interrupt table still live there,
+   and neither is page 0.
+
+Then it prints `BISMUTH KERNEL PHYSICAL MAP blocks=<n> tables=<n>
+reach=<n>MiB frame=<page> stack=<bytes>`, which the boot test holds to the
+boot stage's line of the same boot: under QEMU with 256 MiB `blocks=128
+tables=2 reach=256MiB frame=65093`, with 5 GiB `blocks=2560 tables=6
+reach=7168MiB frame=1835007`, a page just below 7 GiB. Anything wrong
+prints `BISMUTH KERNEL PHYSICAL MAP ERROR:` and the reason, and stops with
+the kernel's failure code. The walk takes about as long as the earlier
+count and search for a block that holds no memory together took, or less:
+on the development machine under QEMU without acceleration, with 5 GiB,
+two measurements gave about 23 million and about 40 million processor
+time-stamp ticks, against about 80 million measured once for the earlier
+code. The search for a block that holds no memory now runs only in the
+`fault-read-hole` kernel.
+
+**A map that is not at the stated base.** The kernel has no way yet to
+recover from a fault, so if nothing is mapped at the base the hand-off
+states, its first read through the map, in step 2, raises a page fault,
+and the boot log ends with the `CHECKING` line and the kernel's own
+report, `BISMUTH KERNEL FAULT vector=14 #PF error=0x0 ...` with `cr2` an
+address inside the map as the hand-off states it. The `moved-physical-map`
+scenario shows that, with the base moved by 512 GiB to top-level entry
+257. What decides between a refusal and a fault is whether the address
+the kernel reads the top-level table at is mapped: with the base moved by
+2 MiB it is, and the kernel refuses at step 2, because what it read is not
+the processor's table; with the base moved by 1 GiB on the 5 GiB machine
+it is not, and the kernel faults.
+
+**A corrupt map can fault too.** The walk reads each directory at the
+address its directory-pointer entry names before it knows that address is
+mapped: it refuses an address past the reach, but an entry that names a
+table in a block below the reach that holds no memory makes the read
+fault. The lookups the kernel makes with the `paging` library read tables
+the same way and have the same gap. Such a map can only come from a fault
+in the boot stage; the kernel checking a table's address against the
+hand-off's regions before reading it is left for later.
+
+**How deep the stack goes.** The kernel's stack is 64 KiB. Before the
+proof the kernel fills the stack below its stack pointer with a marker
+(`cpu::mark_stack`, a `rep stosq`), and after it finds the lowest word
+that no longer holds the marker (`cpu::stack_used`, a `repe scasq`): the
+`stack=` figure is how many bytes below the stack's top that is. Nothing
+live can be below the stack pointer when it is filled: the kernel's target
+has no red zone, interrupts are off, and the non-maskable interrupt and
+the machine check have stacks of their own. In the debug kernel the boot
+test runs the proof uses 10,720 bytes; the test allows up to 24,576, so a
+change that makes it much deeper fails there while 40 KiB of the stack are
+still free. (The write test once kept its 4 KiB of saved words in an array
+moved by value, copied several times without optimisation: 63,784 bytes,
+less than 2 KiB from the guard page.) The tables `translate` reads are
+copied 4 KiB at a time onto the stack; the walk reads single entries and
+keeps one 64-byte bitmap.
+
+**A known weakness.** The kernel's read-only code and data are reachable
+through the map at their physical addresses, and there they are writable.
+`CR0.WP` and the read-only mapping at the kernel's own addresses do not
+protect them from a write through the map. Leaving them out needs smaller
+pages around the kernel and is a later hardening task.
+
 ## The fault scenarios
 
 The boot test builds one more kernel file per deliberate fault, each with
 one of the kernel's `fault-*` features (`kernel/src/deliberate.rs`). Each
 boots like the normal kernel up to `BISMUTH KERNEL TABLES OK` and then,
 on its own tables, reads the hand-off structure and prints its `MEMORY`
-line (`docs/boot.md`), then makes its fault, and must print the kernel's own `FAULT` line, never `BISMUTH
+line (`docs/boot.md`), proves the map of physical memory and prints its
+line, then makes its fault, and must print the kernel's own `FAULT` line, never `BISMUTH
 KERNEL OK`, and exit with 67. The line's vector, name and error code must be
 exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
 same kernel file. "Code", "read-only" and "writable" are the kernel's
-segments of those permissions; "stack" is the kernel's 64 KiB stack.
+segments of those permissions; "stack" is the kernel's 64 KiB stack;
+"the map" is the 512 GiB from `0xFFFF_8000_0000_0000`. All run with
+256 MiB but the last, which runs with 5 GiB, since only then does QEMU
+have a 2 MiB block inside the reach that holds no memory.
 
 | Scenario | What the kernel does | Expected | RIP in | RSP in | CR2 in |
 |---|---|---|---|---|---|
@@ -225,6 +347,8 @@ segments of those permissions; "stack" is the kernel's 64 KiB stack.
 | `fault-guard-page` | reads the guard page below its stack | `vector=14 #PF error=0x0` | code | stack | guard page |
 | `fault-stack-overflow` | calls itself until the stack runs out | `vector=8 #DF error=0x0` | not checked | guard page or the stack's lowest page | - |
 | `fault-last-vector` | raises vector 255 with `int 255` | `vector=255 interrupt error=0x0` | code | stack | - |
+| `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the map | stack | the map |
+| `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | the map |
 
 **What they prove.** That the kernel's tables are in use, not the
 firmware's: the line is the kernel's and no firmware banner appears. That
@@ -239,11 +363,14 @@ The overflow shows a fault on a broken stack is still reported, on the
 double fault's own stack: it arrives as a double fault, not a page fault,
 because the page fault cannot be delivered on the overflowed stack (its
 RSP is in the guard page or just above it, and the manual leaves its RIP
-undefined, so it is not checked). The last one shows the table covers all
-256 vectors: with one entry fewer, `int 255` raises a general-protection
-fault instead.
+undefined, so it is not checked). `fault-last-vector` shows the table
+covers all 256 vectors: with one entry fewer, `int 255` raises a
+general-protection fault instead. The last two show the processor holds
+the map of physical memory to what the boot stage built: its pages do not
+run (0x11, at an address in the map), and a block it leaves out is really
+missing (0x0, a read).
 
-**What they do not prove.** Only these seven vectors are raised; the other
+**What they do not prove.** Only these vectors are raised; the other
 stubs are checked only through the shared mask and the table's test. The
 non-maskable interrupt and machine check stacks are set up but never used.
 Nothing returns from a handler, so nothing shows that a handler could. The
@@ -261,9 +388,14 @@ volume 2A, "LGDT/LIDT—Load Global/Interrupt Descriptor Table Register",
 "LTR—Load Task Register", "LEA—Load Effective Address" and the entries
 for `DIV` and `INT n`; volume 2B, "MOV—Move", "MOV—Move to/from Control
 Registers", "RET—Return From Procedure", "STR—Store Task Register" and
-the entries for `PUSH` and `UD2`. The frame, error codes and interrupt stacks are volume
+the entries for `PUSH` and `UD2`, and "STOS/STOSB/STOSW/STOSD/STOSQ—Store
+String", "SCAS/SCASB/SCASW/SCASD—Scan String" and
+"REP/REPE/REPZ/REPNE/REPNZ—Repeat String Operation Prefix" for the stack
+measurement. The frame, error codes and interrupt stacks are volume
 3A, chapter "Interrupt and Exception Handling", sections "64-Bit Mode
 Stack Frame", "Error Code", "Interrupt Stack Table" and "Exception and
 Interrupt Reference" (its entries for the double fault and the page fault
-give the error codes above). `CR0.WP` and CR2 are volume 3A, chapter
-"System Architecture Overview", section "Control Registers".
+give the error codes above). `CR0.WP`, CR2 and CR3 are volume 3A, chapter
+"System Architecture Overview", section "Control Registers"; the address
+of the top-level table in CR3 and the entry layouts the map's count reads
+are volume 3A, chapter 4, "4-Level Paging and 5-Level Paging".

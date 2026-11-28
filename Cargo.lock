@@ -49,6 +49,7 @@ dependencies = [
  "bismuth-descriptors",
  "bismuth-elf",
  "bismuth-handoff",
+ "bismuth-paging",
 ]
 
 [[package]]

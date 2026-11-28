@@ -73,6 +73,9 @@ pub enum HandoffError {
     Elsewhere(u64),
     /// The reader refused the bytes.
     Read(ReadError),
+    /// The structure is version 1.0, which has no physical map; the kernel
+    /// needs one.
+    NoPhysicalMap,
 }
 
 /// Checks the address the boot stage passed: in the top half, on a page,
@@ -98,6 +101,7 @@ pub fn handoff_reason(error: HandoffError) -> (&'static str, Option<u64>) {
         HandoffError::Unaligned(at) => ("address not on a page:", Some(at)),
         HandoffError::Elsewhere(at) => ("address not the hand-off window:", Some(at)),
         HandoffError::Read(error) => (read_reason(error), None),
+        HandoffError::NoPhysicalMap => ("version 1.0 has no physical map", None),
     }
 }
 
@@ -111,6 +115,8 @@ fn read_reason(error: ReadError) -> &'static str {
         ReadError::RegionsPastLength => "the regions run past its length",
         ReadError::BadRegion { .. } => "a region is unaligned, empty or past 2^52",
         ReadError::NotSorted { .. } => "the regions are out of order or overlap",
+        ReadError::BadPhysicalMap => "the physical map's fields are bad",
+        ReadError::MemoryPastMap { .. } => "a region reaches past the physical map",
     }
 }
 
@@ -245,6 +251,9 @@ mod tests {
             HandoffError::Read(ReadError::RegionsPastLength),
             HandoffError::Read(ReadError::BadRegion { index: 0 }),
             HandoffError::Read(ReadError::NotSorted { index: 1 }),
+            HandoffError::Read(ReadError::BadPhysicalMap),
+            HandoffError::Read(ReadError::MemoryPastMap { index: 2 }),
+            HandoffError::NoPhysicalMap,
         ];
         let mut texts: Vec<_> = errors.map(|error| handoff_reason(error).0).to_vec();
         texts.sort();

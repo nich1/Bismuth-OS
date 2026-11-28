@@ -59,6 +59,12 @@ agreement.
   `0xFFFF_FFFF_8000_0000`. The boot stage then needs no relocation code.
   Loading the kernel at a different address on each boot is left for later
   and would bring that code back. (2026-11-27)
+- **The kernel reaches physical memory through a permanent map.** All of
+  the machine's memory is always visible at a fixed place in the kernel's
+  half, so reaching a physical address is one addition. Mapping memory only
+  while it is used would limit what a kernel bug can touch, but costs speed
+  and puts intricate code at the kernel's foundation. The map can be
+  hardened later by leaving sensitive memory out of it. (2026-11-28)
 
 ## Hardware
 

@@ -30,8 +30,13 @@ const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const NO_EXECUTE: u64 = 1 << 63;
 const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+/// Page size, bit 7 of a directory entry.
+const PAGE_SIZE_BIT: u64 = 1 << 7;
+/// The address of a 2 MiB page in a directory entry: bits 51:21.
+const LARGE_ADDRESS: u64 = 0x000F_FFFF_FFE0_0000;
 
 const PAGE: u64 = 0x1000;
+const LARGE: u64 = 0x20_0000;
 const READ: Permissions = Permissions {
     write: false,
     execute: false,
@@ -131,6 +136,24 @@ fn walk(memory: &Memory, address: u64) -> Found {
                 "a non-present entry for {address:#x} is not empty"
             );
             return Found::Unmapped;
+        }
+        if level == 2 && entry & PAGE_SIZE_BIT != 0 {
+            // A 2 MiB page (SDM vol. 3A ch. 4, the table "Format of a
+            // Page-Directory Entry that Maps a 2-MByte Page"): present, the
+            // page-size bit, maybe writable and no-execute, and nothing
+            // else: bit 12 (PAT) and bits 20:13 (reserved) clear.
+            assert_eq!(
+                entry & !(LARGE_ADDRESS | WRITABLE | NO_EXECUTE),
+                PRESENT | PAGE_SIZE_BIT,
+                "2 MiB page entry {entry:#x} for {address:#x}"
+            );
+            let permissions = Permissions {
+                write: entry & WRITABLE != 0,
+                execute: entry & NO_EXECUTE == 0,
+            };
+            // The 4 KiB page inside it: the low 9 bits of the page number.
+            let inside = page_number % 512 * PAGE;
+            return Found::Page((entry & LARGE_ADDRESS) + inside, permissions);
         }
         if level < 3 {
             // Present and writable, with no no-execute, user or page-size bit.
@@ -484,6 +507,277 @@ fn running_out_part_way_keeps_the_pages_before() {
     assert_eq!(walk(&memory, 0x20_0000), Found::Unmapped);
 }
 
+// ---------------------------------------------------------------------------
+// 2 MiB pages.
+
+/// Maps `blocks` 2 MiB pages and expects it to work.
+fn map_blocks(
+    memory: &mut Memory,
+    virtual_start: u64,
+    physical_start: u64,
+    blocks: u64,
+    permissions: Permissions,
+) {
+    let root = memory.root();
+    assert_eq!(
+        map_large(
+            memory,
+            root,
+            virtual_start,
+            physical_start,
+            blocks * LARGE,
+            permissions
+        ),
+        Ok(()),
+        "mapping 2 MiB pages at {virtual_start:#x}"
+    );
+}
+
+/// Maps 2 MiB pages with the given arguments into fresh tables, expecting
+/// an error, and checks that nothing was touched.
+fn refused_large(virtual_start: u64, physical_start: u64, length: u64) -> Error {
+    let mut memory = Memory::new(100);
+    let root = memory.root();
+    let result = map_large(
+        &mut memory,
+        root,
+        virtual_start,
+        physical_start,
+        length,
+        READ_WRITE,
+    );
+    assert_eq!(memory.taken(), 0, "a refused mapping took frames");
+    assert_eq!(
+        memory.frames[0], [0; 512],
+        "a refused mapping wrote an entry"
+    );
+    result.expect_err("the mapping is refused")
+}
+
+#[test]
+fn large_page_entries_are_the_ones_worked_out_by_hand() {
+    // Physical 5 GiB at the start of the kernel's half plus 5 GiB, as the
+    // boot stage's map of physical memory puts it. Top-level index 256;
+    // directory-pointer index 5 (5 GiB / 1 GiB); directory indices 0 and 1
+    // (5 GiB is a multiple of 1 GiB, so the first 2 MiB of its gigabyte).
+    let virtual_start = 0xFFFF_8001_4000_0000;
+    for (permissions, flags) in [
+        (READ, PRESENT | NO_EXECUTE),
+        (READ_WRITE, PRESENT | WRITABLE | NO_EXECUTE),
+        (READ_EXECUTE, PRESENT),
+        (ALL, PRESENT | WRITABLE),
+    ] {
+        let mut memory = Memory::new(100);
+        map_blocks(&mut memory, virtual_start, 0x1_4000_0000, 2, permissions);
+        // A directory-pointer table and a directory, nothing more.
+        assert_eq!(memory.taken(), 2);
+        assert_eq!(memory.frames[0][256], (BASE + PAGE) | PRESENT | WRITABLE);
+        assert_eq!(memory.frames[1][5], (BASE + 2 * PAGE) | PRESENT | WRITABLE);
+        // Bit 7 is the page size; the address is bits 51:21.
+        assert_eq!(memory.frames[2][0], 0x1_4000_0000 | 1 << 7 | flags);
+        assert_eq!(memory.frames[2][1], 0x1_4020_0000 | 1 << 7 | flags);
+        for frame in &memory.frames {
+            assert_eq!(
+                frame.iter().filter(|&&entry| entry != 0).count(),
+                1 + usize::from(frame == &memory.frames[2])
+            );
+        }
+        // Every 4 KiB inside them, by the separate walk, and nothing beside.
+        assert_mapped(&memory, virtual_start, 0x1_4000_0000, 1024, permissions);
+    }
+}
+
+#[test]
+fn translates_inside_a_large_page() {
+    let mut memory = Memory::new(100);
+    let start = 0xFFFF_8000_0020_0000;
+    map_blocks(&mut memory, start, 0x60_0000, 2, READ_WRITE);
+    let root = memory.root();
+    for (offset, physical) in [
+        (0, 0x60_0000),
+        (0x1F_FFFF, 0x7F_FFFF),
+        (0x20_0000, 0x80_0000),
+        (0x3F_FFFF, 0x9F_FFFF),
+    ] {
+        assert_eq!(
+            translate(&mut memory, root, start + offset),
+            Some((physical, READ_WRITE)),
+            "{offset:#x}"
+        );
+    }
+    assert_eq!(translate(&mut memory, root, start - 1), None);
+    assert_eq!(translate(&mut memory, root, start + 0x40_0000), None);
+}
+
+#[test]
+fn large_pages_cross_table_boundaries() {
+    // The last 2 MiB of one gigabyte and the first of the next: two
+    // directories. The last 2 MiB of the low half's first 512 GiB and the
+    // first of the next: two directory-pointer tables too.
+    for (start, tables) in [(0x3FE0_0000, 3), (0x7F_FFE0_0000, 4)] {
+        let mut memory = Memory::new(100);
+        map_blocks(&mut memory, start, 0x1000_0000, 2, READ);
+        assert_eq!(memory.taken(), tables, "{start:#x}");
+        assert_mapped(&memory, start, 0x1000_0000, 1024, READ);
+    }
+}
+
+#[test]
+fn maps_the_last_physical_large_page() {
+    let last = (1 << 52) - LARGE;
+    let mut memory = Memory::new(100);
+    map_blocks(&mut memory, 0xFFFF_FFFF_FFE0_0000, last, 1, READ);
+    assert_mapped(&memory, 0xFFFF_FFFF_FFE0_0000, last, 512, READ);
+}
+
+#[test]
+fn large_pages_refuse_arguments_not_on_2_mib() {
+    // Each on a 4 KiB page but not on 2 MiB, or a length of whole 4 KiB
+    // pages that is not whole 2 MiB pages: refused, never rounded.
+    assert_eq!(refused_large(0x1000, 0, LARGE), Error::Unaligned);
+    assert_eq!(refused_large(0x10_0000, 0, LARGE), Error::Unaligned);
+    assert_eq!(refused_large(0, 0x1000, LARGE), Error::Unaligned);
+    assert_eq!(refused_large(0, 0x30_1000, LARGE), Error::Unaligned);
+    assert_eq!(refused_large(0, 0, PAGE), Error::Unaligned);
+    assert_eq!(refused_large(0, 0, LARGE + PAGE), Error::Unaligned);
+    assert_eq!(refused_large(0x1, 0, LARGE), Error::Unaligned);
+}
+
+#[test]
+fn large_pages_refuse_an_empty_range() {
+    assert_eq!(refused_large(0, 0, 0), Error::Empty);
+}
+
+#[test]
+fn large_pages_refuse_ranges_outside_the_canonical_halves() {
+    assert_eq!(
+        refused_large(0x0000_8000_0000_0000, 0, LARGE),
+        Error::NonCanonical
+    );
+    assert_eq!(
+        refused_large(0xFFFF_7FFF_FFE0_0000, 0, LARGE),
+        Error::NonCanonical
+    );
+    // Off the top of the low half, and off the top of the high half.
+    assert_eq!(
+        refused_large(0x0000_7FFF_FFE0_0000, 0, 2 * LARGE),
+        Error::NonCanonical
+    );
+    assert_eq!(
+        refused_large(0xFFFF_FFFF_FFE0_0000, 0, 2 * LARGE),
+        Error::NonCanonical
+    );
+    // Both ends canonical, in different halves.
+    assert_eq!(
+        refused_large(0, 0, 0xFFFF_8000_0020_0000),
+        Error::NonCanonical
+    );
+}
+
+#[test]
+fn large_pages_refuse_physical_addresses_beyond_52_bits() {
+    assert_eq!(refused_large(0, 1 << 52, LARGE), Error::PhysicalTooLarge);
+    assert_eq!(
+        refused_large(0, (1 << 52) - LARGE, 2 * LARGE),
+        Error::PhysicalTooLarge
+    );
+    assert_eq!(
+        refused_large(0, 0xFFFF_FFFF_FFE0_0000, 2 * LARGE),
+        Error::PhysicalTooLarge
+    );
+}
+
+#[test]
+fn a_large_page_is_refused_over_a_present_directory_entry() {
+    let mut memory = Memory::new(100);
+    let root = memory.root();
+    // A 4 KiB page in the second 2 MiB: its directory entry points to a
+    // table, which holds nothing else.
+    map_pages(&mut memory, 0x21_0000, 0x5000, 1, READ);
+    assert_eq!(
+        map_large(&mut memory, root, 0x20_0000, 0x80_0000, LARGE, READ),
+        Err(Error::TableInTheWay(0x20_0000))
+    );
+    // The same with the table emptied: still a table.
+    memory.frames[3][16] = 0;
+    assert_eq!(
+        map_large(&mut memory, root, 0x20_0000, 0x80_0000, LARGE, READ),
+        Err(Error::TableInTheWay(0x20_0000))
+    );
+    // A 2 MiB page over a 2 MiB page.
+    map_blocks(&mut memory, 0x60_0000, 0x80_0000, 1, READ);
+    assert_eq!(
+        map_large(&mut memory, root, 0x60_0000, 0xA0_0000, LARGE, ALL),
+        Err(Error::AlreadyMapped(0x60_0000))
+    );
+    // A range from the first 2 MiB stops at the table: the first is mapped,
+    // the third is left alone.
+    assert_eq!(
+        map_large(&mut memory, root, 0, 0xC0_0000, 3 * LARGE, READ_WRITE),
+        Err(Error::TableInTheWay(0x20_0000))
+    );
+    assert_mapped(&memory, 0, 0xC0_0000, 512, READ_WRITE);
+    assert_eq!(walk(&memory, 0x40_0000), Found::Unmapped);
+    assert_eq!(walk(&memory, 0x60_0000), Found::Page(0x80_0000, READ));
+    assert_eq!(memory.taken(), 3);
+}
+
+#[test]
+fn a_large_page_is_refused_under_a_1_gib_page() {
+    let mut memory = Memory::new(100);
+    map_blocks(&mut memory, 0, 0, 1, READ);
+    // Frame 1 is the directory-pointer table: make the second 1 GiB a page.
+    memory.frames[1][1] = 0x4000_0000 | 1 << 7 | WRITABLE | PRESENT;
+    let root = memory.root();
+    assert_eq!(
+        map_large(&mut memory, root, 0x4020_0000, 0, LARGE, READ),
+        Err(Error::LargePage(0x4020_0000))
+    );
+    assert_eq!(memory.taken(), 2);
+}
+
+#[test]
+fn a_4_kib_page_is_refused_inside_a_large_page() {
+    let mut memory = Memory::new(100);
+    map_blocks(&mut memory, 0x20_0000, 0x40_0000, 1, READ);
+    let root = memory.root();
+    for page in [0x20_0000, 0x21_0000, 0x3F_F000] {
+        assert_eq!(
+            map(&mut memory, root, page, 0x1000, PAGE, READ),
+            Err(Error::LargePage(page))
+        );
+    }
+    // No last-level table was made for it.
+    assert_eq!(memory.taken(), 2);
+}
+
+#[test]
+fn large_pages_stop_when_frames_run_out() {
+    // One frame: the directory-pointer table, which stays linked in.
+    let mut memory = Memory::new(1);
+    let root = memory.root();
+    assert_eq!(
+        map_large(&mut memory, root, 0, 0, LARGE, READ),
+        Err(Error::OutOfFrames)
+    );
+    assert_eq!(memory.taken(), 1);
+    assert_eq!(memory.frames[1], [0; 512]);
+    assert_eq!(walk(&memory, 0), Found::Unmapped);
+    memory.left = 1;
+    map_blocks(&mut memory, 0, 0, 1, READ);
+    assert_eq!(memory.taken(), 2);
+    // Part way: the second 2 MiB is in the next gigabyte and needs a
+    // directory of its own.
+    let mut memory = Memory::new(2);
+    let root = memory.root();
+    assert_eq!(
+        map_large(&mut memory, root, 0x3FE0_0000, 0, 2 * LARGE, READ),
+        Err(Error::OutOfFrames)
+    );
+    assert_eq!(walk(&memory, 0x3FE0_0000), Found::Page(0, READ));
+    assert_eq!(walk(&memory, 0x4000_0000), Found::Unmapped);
+}
+
 /// A tiny xorshift generator (Marsaglia, 2003) so the randomised test is the
 /// same on every run without a dependency.
 struct Random(u64);
@@ -503,14 +797,92 @@ impl Random {
 
 /// What the tables should hold, kept without any tables.
 struct Model {
+    /// Every mapped 4 KiB page, those inside 2 MiB pages among them.
     pages: BTreeMap<u64, (u64, Permissions)>,
     /// The tables below the top that exist, as (level, the address bits
     /// above the part that table covers).
     tables: BTreeSet<(u8, u64)>,
+    /// The virtual address of every 2 MiB page.
+    large: BTreeSet<u64>,
     frames_left: u64,
 }
 
+/// Whether the range is canonical and in one half, in 128 bits where
+/// nothing overflows.
+fn model_canonical(start: u64, length: u64) -> bool {
+    let last = u128::from(start) + u128::from(length) - 1;
+    let canonical = |a: u128| {
+        a < 0x0000_8000_0000_0000 || (0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF).contains(&a)
+    };
+    let same_half = (u128::from(start) >= 0xFFFF_8000_0000_0000) == (last >= 0xFFFF_8000_0000_0000);
+    canonical(u128::from(start)) && canonical(last) && same_half
+}
+
 impl Model {
+    /// Takes the table at `level` for `low` (the address below bit 48) if
+    /// it does not exist yet.
+    fn table(&mut self, level: u8, low: u64) -> Result<(), Error> {
+        let covers: u64 = match level {
+            1 => 1 << 39,
+            2 => 1 << 30,
+            _ => 1 << 21,
+        };
+        if !self.tables.contains(&(level, low / covers)) {
+            if self.frames_left == 0 {
+                return Err(Error::OutOfFrames);
+            }
+            self.frames_left -= 1;
+            self.tables.insert((level, low / covers));
+        }
+        Ok(())
+    }
+
+    /// Applies a 2 MiB mapping the way the library's documentation
+    /// describes it, and returns what the library should return.
+    fn map_large(
+        &mut self,
+        start: u64,
+        physical: u64,
+        length: u64,
+        permissions: Permissions,
+    ) -> Result<(), Error> {
+        if !start.is_multiple_of(LARGE)
+            || !physical.is_multiple_of(LARGE)
+            || !length.is_multiple_of(LARGE)
+        {
+            return Err(Error::Unaligned);
+        }
+        if length == 0 {
+            return Err(Error::Empty);
+        }
+        if !model_canonical(start, length) {
+            return Err(Error::NonCanonical);
+        }
+        if u128::from(physical) + u128::from(length) > 1 << 52 {
+            return Err(Error::PhysicalTooLarge);
+        }
+        for i in 0..length / LARGE {
+            let block = start + i * LARGE;
+            let low = block % (1 << 48);
+            self.table(1, low)?;
+            self.table(2, low)?;
+            if self.large.contains(&block) {
+                return Err(Error::AlreadyMapped(block));
+            }
+            if self.tables.contains(&(3, low / LARGE)) {
+                return Err(Error::TableInTheWay(block));
+            }
+            self.large.insert(block);
+            for page in 0..512 {
+                self.pages.insert(
+                    block + page * PAGE,
+                    (physical + i * LARGE + page * PAGE, permissions),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Applies a mapping the way the library's documentation describes it,
     /// and returns what the library should return.
     fn map(
@@ -529,15 +901,7 @@ impl Model {
         if length == 0 {
             return Err(Error::Empty);
         }
-        // In 128 bits nothing overflows.
-        let last = u128::from(start) + u128::from(length) - 1;
-        let canonical = |a: u128| {
-            a < 0x0000_8000_0000_0000
-                || (0xFFFF_8000_0000_0000..=0xFFFF_FFFF_FFFF_FFFF).contains(&a)
-        };
-        let same_half =
-            (u128::from(start) >= 0xFFFF_8000_0000_0000) == (last >= 0xFFFF_8000_0000_0000);
-        if !canonical(u128::from(start)) || !canonical(last) || !same_half {
+        if !model_canonical(start, length) {
             return Err(Error::NonCanonical);
         }
         if u128::from(physical) + u128::from(length) > 1 << 52 {
@@ -545,18 +909,17 @@ impl Model {
         }
         for i in 0..length / PAGE {
             let page = start + i * PAGE;
+            // Inside a 2 MiB page the tables above it exist, so the walk
+            // reaches its directory entry without taking frames.
+            if self.large.contains(&(page & !(LARGE - 1))) {
+                return Err(Error::LargePage(page));
+            }
             if self.pages.contains_key(&page) {
                 return Err(Error::AlreadyMapped(page));
             }
             let low = page % (1 << 48);
-            for (level, covers) in [(1, 1 << 39), (2, 1 << 30), (3, 1 << 21)] {
-                if !self.tables.contains(&(level, low / covers)) {
-                    if self.frames_left == 0 {
-                        return Err(Error::OutOfFrames);
-                    }
-                    self.frames_left -= 1;
-                    self.tables.insert((level, low / covers));
-                }
+            for level in 1..=3 {
+                self.table(level, low)?;
             }
             self.pages.insert(page, (physical + i * PAGE, permissions));
         }
@@ -598,9 +961,17 @@ fn random_mappings_match_the_model() {
         let mut model = Model {
             pages: BTreeMap::new(),
             tables: BTreeSet::new(),
+            large: BTreeSet::new(),
             frames_left: frames,
         };
         for _ in 0..100 {
+            // One mapping in three is of 2 MiB pages, near the same edges,
+            // so the two kinds meet in the same directories.
+            if random.below(3) == 0 {
+                let name = random_large(&mut random, &bases, &mut memory, &mut model);
+                *outcomes.entry(name).or_default() += 1;
+                continue;
+            }
             let mut start = match random.below(8) {
                 0 => random.next() & !0xFFF,
                 _ => bases[random.below(bases.len() as u64) as usize]
@@ -634,17 +1005,7 @@ fn random_mappings_match_the_model() {
                 "map({start:#x}, {physical:#x}, {length:#x}, {permissions:?})"
             );
             assert_eq!(memory.taken(), model.tables.len());
-            let name = match actual {
-                Ok(()) => "mapped",
-                Err(Error::Unaligned) => "unaligned",
-                Err(Error::Empty) => "empty",
-                Err(Error::NonCanonical) => "non-canonical",
-                Err(Error::PhysicalTooLarge) => "physical too large",
-                Err(Error::AlreadyMapped(_)) => "already mapped",
-                Err(Error::LargePage(_)) => "large page",
-                Err(Error::OutOfFrames) => "out of frames",
-            };
-            *outcomes.entry(name).or_default() += 1;
+            *outcomes.entry(outcome(actual)).or_default() += 1;
 
             // The pages of the range and one on each side, where they can be
             // walked.
@@ -664,8 +1025,9 @@ fn random_mappings_match_the_model() {
             assert_translates_as_walked(&mut memory, page);
         }
     }
-    // Every outcome but a large page, which `map` never creates, must be
-    // common, or the test explores too little.
+    // Every outcome of either kind of mapping must be common, or the test
+    // explores too little: all but a table in the way, which only 2 MiB
+    // pages meet, and a 1 GiB page on the way, which nothing writes.
     for name in [
         "mapped",
         "unaligned",
@@ -673,10 +1035,106 @@ fn random_mappings_match_the_model() {
         "non-canonical",
         "physical too large",
         "already mapped",
+        "large page",
         "out of frames",
+        "large mapped",
+        "large unaligned",
+        "large empty",
+        "large non-canonical",
+        "large physical too large",
+        "large already mapped",
+        "large table in the way",
+        "large out of frames",
     ] {
         let count = outcomes.get(name).copied().unwrap_or(0);
-        assert!(count >= 20, "{outcomes:?}");
+        assert!(count >= 20, "{name}: {outcomes:?}");
+    }
+}
+
+/// The name of a result, for counting outcomes.
+fn outcome(result: Result<(), Error>) -> &'static str {
+    match result {
+        Ok(()) => "mapped",
+        Err(Error::Unaligned) => "unaligned",
+        Err(Error::Empty) => "empty",
+        Err(Error::NonCanonical) => "non-canonical",
+        Err(Error::PhysicalTooLarge) => "physical too large",
+        Err(Error::AlreadyMapped(_)) => "already mapped",
+        Err(Error::LargePage(_)) => "large page",
+        Err(Error::TableInTheWay(_)) => "table in the way",
+        Err(Error::OutOfFrames) => "out of frames",
+    }
+}
+
+/// One random 2 MiB mapping, against the model, with the first and last
+/// page of every 2 MiB it covers and the pages on each side checked by
+/// [`walk`]. Returns the outcome's name.
+fn random_large(
+    random: &mut Random,
+    bases: &[u64],
+    memory: &mut Memory,
+    model: &mut Model,
+) -> &'static str {
+    let mut start = match random.below(8) {
+        0 => random.next() & !(LARGE - 1),
+        _ => (bases[random.below(bases.len() as u64) as usize] & !(LARGE - 1))
+            .wrapping_add(random.below(4) * LARGE),
+    };
+    let mut length = match random.below(16) {
+        0 => random.next() & !(LARGE - 1),
+        _ => random.below(4) * LARGE,
+    };
+    let mut physical = match random.below(10) {
+        0 => random.next() & !(LARGE - 1),
+        1 => (1 << 52) - random.below(4) * LARGE,
+        _ => random.below(1 << 31) * LARGE,
+    };
+    // Off 2 MiB, but often still on 4 KiB, which must be refused too.
+    let off = |random: &mut Random| match random.below(2) {
+        0 => (1 + random.below(511)) * PAGE,
+        _ => 1 + random.below(LARGE - 1),
+    };
+    match random.below(16) {
+        0 => start = start.wrapping_add(off(random)),
+        1 => length = length.wrapping_add(off(random)),
+        2 => physical = physical.wrapping_add(off(random)),
+        _ => {}
+    }
+    let permissions = Permissions {
+        write: random.below(2) == 0,
+        execute: random.below(2) == 0,
+    };
+    let expected = model.map_large(start, physical, length, permissions);
+    let root = memory.root();
+    let actual = map_large(memory, root, start, physical, length, permissions);
+    assert_eq!(
+        actual, expected,
+        "map_large({start:#x}, {physical:#x}, {length:#x}, {permissions:?})"
+    );
+    assert_eq!(memory.taken(), model.tables.len());
+    if length <= 4 * LARGE && start.is_multiple_of(PAGE) && length.is_multiple_of(PAGE) {
+        let mut pages = vec![start.wrapping_sub(PAGE), start.wrapping_add(length)];
+        for i in 0..length / LARGE {
+            let block = start.wrapping_add(i * LARGE);
+            pages.extend([block, block.wrapping_add(LARGE - PAGE)]);
+        }
+        for page in pages {
+            if canonical(page) {
+                assert_eq!(walk(memory, page), model.expected(page), "{page:#x}");
+                assert_translates_as_walked(memory, page);
+            }
+        }
+    }
+    match outcome(actual) {
+        "mapped" => "large mapped",
+        "unaligned" => "large unaligned",
+        "empty" => "large empty",
+        "non-canonical" => "large non-canonical",
+        "physical too large" => "large physical too large",
+        "already mapped" => "large already mapped",
+        "large page" => "large under a large page",
+        "table in the way" => "large table in the way",
+        _ => "large out of frames",
     }
 }
 

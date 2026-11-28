@@ -1,7 +1,8 @@
 //! The hand-off structure: what the boot stage tells the kernel about the
-//! machine, in a layout of Bismuth's own. Today it holds one thing, the
-//! memory map: which ranges of physical memory exist and what each may be
-//! used for. `docs/handoff.md` explains it.
+//! machine, in a layout of Bismuth's own. Today it holds two things: the
+//! memory map, which ranges of physical memory exist and what each may be
+//! used for, and since version 1.1 where the kernel's map of all physical
+//! memory starts and how far it reaches. `docs/handoff.md` explains it.
 //!
 //! The structure is a run of bytes with every field at a stated offset,
 //! little-endian, so that the boot stage and the kernel agree on it without
@@ -48,13 +49,23 @@ pub const PHYSICAL_LIMIT: u64 = 1 << 52;
 pub const MARKER: [u8; 8] = *b"BISMHAND";
 /// The version this library writes and the only major version it reads.
 pub const MAJOR: u16 = 1;
-/// The minor version this library writes. Any minor version is read.
-pub const MINOR: u16 = 0;
-/// The size of the header this library writes; a newer minor version may
-/// state a larger one.
+/// The minor version this library writes when it is given the physical map,
+/// and the newest whose fields it reads. Any minor version is read; without
+/// a map the builder writes version 1.0.
+pub const MINOR: u16 = 1;
+/// The size of the version 1.0 header, the least the reader accepts.
 pub const HEADER_SIZE: usize = 24;
+/// The size of the version 1.1 header, which adds the physical map's
+/// fields; a newer minor version may state a larger one.
+pub const MAP_HEADER_SIZE: usize = 40;
 /// The size of one region entry.
 pub const REGION_SIZE: usize = 24;
+/// What the physical map's base and reach are multiples of: 2 MiB, the size
+/// of the pages it is made of.
+pub const MAP_ALIGN: u64 = 0x20_0000;
+/// The lowest address of the top half of the address range, where the
+/// physical map must start.
+pub const UPPER_HALF: u64 = 0xFFFF_8000_0000_0000;
 
 const PAGE_MASK: u64 = PAGE_SIZE.wrapping_sub(1);
 
@@ -64,6 +75,35 @@ const AT_MINOR: usize = 10;
 const AT_LENGTH: usize = 12;
 const AT_HEADER_SIZE: usize = 16;
 const AT_COUNT: usize = 20;
+// Version 1.1.
+const AT_MAP_BASE: usize = 24;
+const AT_MAP_REACH: usize = 32;
+
+/// Where the kernel finds all of physical memory: physical address `p`
+/// below `reach` is at virtual address `base + p`. Not every 2 MiB below
+/// `reach` need be mapped: one that holds no memory may be left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalMap {
+    /// The virtual address of physical address 0.
+    pub base: u64,
+    /// How many bytes of physical addresses, from 0, the map covers.
+    pub reach: u64,
+}
+
+impl PhysicalMap {
+    /// Whether the fields keep the rules: `base` in the top half and on
+    /// [`MAP_ALIGN`], `reach` a non-zero multiple of it, and `base + reach`
+    /// below 2^64, so that the whole map lies in the top half. The top half
+    /// is 2^47 bytes, so that also keeps `reach` far below
+    /// [`PHYSICAL_LIMIT`].
+    pub fn is_valid(&self) -> bool {
+        self.base >= UPPER_HALF
+            && self.base.is_multiple_of(MAP_ALIGN)
+            && self.reach > 0
+            && self.reach.is_multiple_of(MAP_ALIGN)
+            && self.base.checked_add(self.reach).is_some()
+    }
+}
 // Region entry field offsets. Bytes 20 to 23 are written as zero and not
 // read.
 const AT_START: usize = 0;
@@ -124,6 +164,29 @@ impl Kind {
             8 => Kind::Device,
             9 => Kind::Persistent,
             _ => Kind::Reserved,
+        }
+    }
+
+    /// Whether the kernel's map of physical memory covers this kind. Covered
+    /// does not mean the kernel may change it: firmware runtime and ACPI
+    /// preserved memory are covered and must never be touched. Not a
+    /// device's registers, not
+    /// persistent memory (a storage-like device that gets a mapping of its
+    /// own), and not reserved memory, which is not to be touched: reserved
+    /// stands for unusable memory, processor firmware, memory not yet
+    /// accepted and every type Bismuth does not know. The one rule for the
+    /// boot stage that builds the map and for the builder and reader that
+    /// hold the memory map to its reach.
+    pub fn in_physical_map(self) -> bool {
+        match self {
+            Kind::Usable
+            | Kind::Kernel
+            | Kind::BootServices
+            | Kind::Loader
+            | Kind::FirmwareRuntime
+            | Kind::AcpiReclaimable
+            | Kind::AcpiPreserved => true,
+            Kind::Device | Kind::Persistent | Kind::Reserved => false,
         }
     }
 
@@ -233,6 +296,15 @@ pub enum BuildError {
         /// How many bytes it needs.
         needed: usize,
     },
+    /// The physical map's fields break a rule of [`PhysicalMap::is_valid`].
+    BadPhysicalMap,
+    /// Memory the physical map covers ([`Kind::in_physical_map`]), in the
+    /// region starting here, reaches
+    /// past the physical map.
+    MemoryPastMap {
+        /// The region's physical start.
+        start: u64,
+    },
 }
 
 /// Collects the memory map in space the caller lends it, then writes the
@@ -243,13 +315,30 @@ pub enum BuildError {
 pub struct Builder<'a> {
     space: &'a mut [Region],
     count: usize,
+    physical_map: Option<PhysicalMap>,
 }
 
 impl<'a> Builder<'a> {
     /// A builder holding at most `space.len()` regions before merging. What
     /// `space` holds does not matter.
     pub fn new(space: &'a mut [Region]) -> Self {
-        Builder { space, count: 0 }
+        Builder {
+            space,
+            count: 0,
+            physical_map: None,
+        }
+    }
+
+    /// Records where the kernel's map of physical memory is, so that the
+    /// structure is written as version 1.1 with it. Refused, changing
+    /// nothing, unless the fields keep the rules of
+    /// [`PhysicalMap::is_valid`].
+    pub fn set_physical_map(&mut self, map: PhysicalMap) -> Result<(), BuildError> {
+        if !map.is_valid() {
+            return Err(BuildError::BadPhysicalMap);
+        }
+        self.physical_map = Some(map);
+        Ok(())
     }
 
     fn regions(&self) -> &[Region] {
@@ -377,18 +466,32 @@ impl<'a> Builder<'a> {
     }
 
     /// Writes the structure at the start of `out`, regions sorted by address
-    /// with neighbours of the same kind merged, and returns its length.
-    /// Bytes of `out` past that length are left as they were.
+    /// with neighbours of the same kind merged, and returns its length:
+    /// version 1.1 with the physical map if one was set, version 1.0
+    /// without. Bytes of `out` past that length are left as they were, and
+    /// a refusal writes nothing. With a map, a region of a kind the map covers
+    /// that ends past its reach is refused, as the reader would.
     pub fn write(&mut self, out: &mut [u8]) -> Result<usize, BuildError> {
         self.normalise();
         let regions = self.regions();
+        if let Some(map) = self.physical_map
+            && let Some(past) = regions
+                .iter()
+                .find(|region| region.kind.in_physical_map() && region.end() > map.reach)
+        {
+            return Err(BuildError::MemoryPastMap { start: past.start });
+        }
+        let (minor, header_size) = match self.physical_map {
+            Some(_) => (MINOR, MAP_HEADER_SIZE),
+            None => (0, HEADER_SIZE),
+        };
         // The count and the length must fit their 32-bit fields.
         let (count, length) = u32::try_from(regions.len())
             .ok()
             .and_then(|count| {
                 let length = u64::from(count)
                     .checked_mul(REGION_SIZE as u64)?
-                    .checked_add(HEADER_SIZE as u64)?;
+                    .checked_add(header_size as u64)?;
                 Some((count, u32::try_from(length).ok()?))
             })
             .ok_or(BuildError::Full)?;
@@ -398,14 +501,18 @@ impl<'a> Builder<'a> {
             .get_mut(..needed)
             .ok_or(BuildError::OutputTooSmall { needed })?;
         let (header, table) = out
-            .split_at_mut_checked(HEADER_SIZE)
+            .split_at_mut_checked(header_size)
             .ok_or(BuildError::OutputTooSmall { needed })?;
         put(header, 0, &MARKER);
         put(header, AT_MAJOR, &MAJOR.to_le_bytes());
-        put(header, AT_MINOR, &MINOR.to_le_bytes());
+        put(header, AT_MINOR, &minor.to_le_bytes());
         put(header, AT_LENGTH, &length.to_le_bytes());
-        put(header, AT_HEADER_SIZE, &(HEADER_SIZE as u32).to_le_bytes());
+        put(header, AT_HEADER_SIZE, &(header_size as u32).to_le_bytes());
         put(header, AT_COUNT, &count.to_le_bytes());
+        if let Some(map) = self.physical_map {
+            put(header, AT_MAP_BASE, &map.base.to_le_bytes());
+            put(header, AT_MAP_REACH, &map.reach.to_le_bytes());
+        }
         let (entries, _) = table.as_chunks_mut::<REGION_SIZE>();
         for (entry, region) in entries.iter_mut().zip(regions) {
             put(entry, AT_START, &region.start.to_le_bytes());
@@ -478,6 +585,15 @@ pub enum ReadError {
         /// Its position in the list.
         index: u32,
     },
+    /// Version 1.1 or later: the physical map's fields break a rule of
+    /// [`PhysicalMap::is_valid`].
+    BadPhysicalMap,
+    /// Version 1.1 or later: a region of a kind the map covers ends past the
+    /// physical map's reach.
+    MemoryPastMap {
+        /// Its position in the list.
+        index: u32,
+    },
 }
 
 /// A checked hand-off structure.
@@ -485,13 +601,18 @@ pub enum ReadError {
 pub struct Handoff<'a> {
     /// The region entries, inside the bytes given to [`Handoff::read`].
     table: &'a [[u8; REGION_SIZE]],
+    /// The physical map, from version 1.1 on.
+    physical_map: Option<PhysicalMap>,
 }
 
 impl<'a> Handoff<'a> {
     /// Checks `bytes` and returns a view of the structure at their start.
     /// Bytes past its stated length are not read. A newer minor version is
     /// read like this one: what it added lies past the fields this library
-    /// knows, inside the stated sizes, and is skipped.
+    /// knows, inside the stated sizes, and is skipped. Version 1.0 has no
+    /// physical map; from 1.1 on the header must hold its fields, which
+    /// must keep the rules, and every region of a kind it covers must lie inside
+    /// its reach.
     pub fn read(bytes: &'a [u8]) -> Result<Self, ReadError> {
         let header = bytes
             .first_chunk::<HEADER_SIZE>()
@@ -509,10 +630,29 @@ impl<'a> Handoff<'a> {
         if length > bytes.len() {
             return Err(ReadError::LengthPastEnd);
         }
+        let minor = u16::from_le_bytes(get(header, AT_MINOR));
+        let least = if minor >= 1 {
+            MAP_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        };
         let header_size = get_u32(header, AT_HEADER_SIZE) as usize;
-        if header_size < HEADER_SIZE || header_size > length {
+        if header_size < least || header_size > length {
             return Err(ReadError::BadHeaderSize);
         }
+        // Inside the header, which lies inside the bytes: checked above.
+        let physical_map = if minor >= 1 {
+            let map = PhysicalMap {
+                base: get_u64(bytes, AT_MAP_BASE),
+                reach: get_u64(bytes, AT_MAP_REACH),
+            };
+            if !map.is_valid() {
+                return Err(ReadError::BadPhysicalMap);
+            }
+            Some(map)
+        } else {
+            None
+        };
         let count = get_u32(header, AT_COUNT) as usize;
         let table_end = count
             .checked_mul(REGION_SIZE)
@@ -534,9 +674,24 @@ impl<'a> Handoff<'a> {
             if region.start < previous_end {
                 return Err(ReadError::NotSorted { index });
             }
+            if let Some(map) = physical_map
+                && region.kind.in_physical_map()
+                && end > map.reach
+            {
+                return Err(ReadError::MemoryPastMap { index });
+            }
             previous_end = end;
         }
-        Ok(Handoff { table })
+        Ok(Handoff {
+            table,
+            physical_map,
+        })
+    }
+
+    /// Where the kernel's map of physical memory is, from version 1.1 on;
+    /// `None` for version 1.0.
+    pub fn physical_map(&self) -> Option<PhysicalMap> {
+        self.physical_map
     }
 
     /// The regions, sorted by address and not overlapping.

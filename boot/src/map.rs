@@ -5,8 +5,11 @@
 //! them while boot services still run, and proves the kernel is there by
 //! walking the tables in use and reading every byte back through the
 //! kernel addresses, that the stack is there with its guard page missing,
-//! and that the window is there, read-only. Safe code over `cpu` and
-//! `memory`.
+//! and that the window is there, read-only. The same tables hold the map of
+//! all physical memory (`physical`), sized from the memory map before the
+//! frames are taken, built from it read again just before the switch, and
+//! checked after it, by its own code, and by reading the kernel's pages
+//! through it. Safe code over `cpu` and `memory`.
 
 use bismuth_elf::Flags;
 use bismuth_elf::place::{
@@ -18,6 +21,7 @@ use bismuth_paging::{self as paging, PAGE_SIZE, Permissions, PhysicalMemory};
 use crate::cpu;
 use crate::load::Kernel;
 use crate::memory::{self, Frames};
+use crate::physical::{self, Extent, PhysicalFailure};
 use crate::report::{MapFailure, PlaceFailure};
 use crate::uefi::BootServices;
 
@@ -55,13 +59,32 @@ pub struct Placed {
     pub write_protect: bool,
     /// The physical address of the stack's first page.
     pub stack: u64,
-    /// The physical address of the block of table frames, which has
-    /// `TABLE_FRAMES` pages.
+    /// The physical address of the block of table frames.
     pub tables: u64,
+    /// How many frames the block has: `TABLE_FRAMES` for the kernel's
+    /// addresses and those the map of physical memory takes.
+    pub table_frames: u64,
     /// The hand-off structure's pages, cleared, at their physical address
     /// (the firmware's mappings keep that), which the tables also map
     /// read-only at `HANDOFF_ADDRESS`.
     pub handoff: &'static mut [u8],
+    /// What the map of physical memory holds, as checked.
+    pub physical: Physical,
+}
+
+/// The map of physical memory, as the check found it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Physical {
+    /// Where physical address 0 appears.
+    pub base: u64,
+    /// How many bytes of physical addresses it covers, from 0.
+    pub reach: u64,
+    /// How many 2 MiB blocks are mapped.
+    pub blocks: u64,
+    /// How many tables it took.
+    pub tables: u64,
+    /// The kernel's copied pages, read through it.
+    pub sum: u64,
 }
 
 impl Placed {
@@ -80,7 +103,16 @@ pub fn place(boot_services: &BootServices, kernel: &Kernel) -> Result<Placed, Ma
     if !cpu::has_no_execute() {
         return Err(MapFailure::NoExecuteUnsupported);
     }
-    let mut frames = Frames::new(boot_services, TABLE_FRAMES)?;
+    // The map of physical memory needs one directory per gigabyte that
+    // holds memory and one directory-pointer table, taken in the same
+    // block as the kernel's tables. Reading the map allocates its buffer,
+    // and taking the block changes the map again, so it is read once more
+    // below, after the last allocation here.
+    let (memory_map, stride) = boot_services
+        .memory_map_now()
+        .map_err(|status| MapFailure::Physical(PhysicalFailure::NoMap { status }))?;
+    let sized = physical::extent(memory_map, stride).map_err(MapFailure::Physical)?;
+    let mut frames = Frames::new(boot_services, TABLE_FRAMES + sized.tables)?;
     let status = |failure| match failure {
         PlaceFailure::Firmware { status, .. } => Some(status),
         _ => None,
@@ -109,6 +141,7 @@ pub fn place(boot_services: &BootServices, kernel: &Kernel) -> Result<Placed, Ma
     {
         return Err(MapFailure::TopEntryUsed);
     }
+    physical::entry_free(&entries).map_err(MapFailure::Physical)?;
     *frames.table(root) = entries;
 
     let efer = cpu::efer();
@@ -158,29 +191,95 @@ pub fn place(boot_services: &BootServices, kernel: &Kernel) -> Result<Placed, Ma
         HANDOFF,
     )
     .map_err(|error| MapFailure::HandoffMap { error })?;
+    // The memory map as it is after every allocation above; nothing
+    // allocates between here and the check.
+    let (memory_map, stride) = boot_services
+        .memory_map_now()
+        .map_err(|status| MapFailure::Physical(PhysicalFailure::NoMap { status }))?;
+    let extent = physical::extent(memory_map, stride).map_err(MapFailure::Physical)?;
+    if extent.tables > sized.tables {
+        return Err(MapFailure::Physical(PhysicalFailure::Grew {
+            taken: sized.tables,
+            needed: extent.tables,
+        }));
+    }
+    let before = frames.used();
+    physical::build(&mut frames, root, memory_map, stride, extent.reach)
+        .map_err(MapFailure::Physical)?;
+    let taken = frames.used() - before;
     // SAFETY: `root` is a 4 KiB-aligned frame below 2^52 (`Frames::new`).
     // It holds the firmware's 512 top-level entries, so everything mapped
     // before, this program and the firmware among it, translates as
-    // before. Entry 511 was empty and now leads only to new tables, in
-    // frames of their own, mapping the kernel's pages, which nothing runs
-    // from. The frames are loader data, never freed. From here on the boot
-    // stage does not write them; the processor sets accessed and dirty
+    // before. Entries 511 and 256 were empty and now lead only to new
+    // tables, in frames of their own: 511 maps the kernel's pages, which
+    // nothing runs from, and 256 maps physical memory again, at other
+    // addresses, not executable, which nothing uses before the check
+    // below. The frames are loader data, never freed. From here on the
+    // boot stage does not write them; the processor sets accessed and dirty
     // bits, and a firmware service may edit tables it finds through CR3:
     // the lower tables it shares with the firmware's own, and the new
     // top-level table. Relied on: such edits keep the firmware's own
     // mappings valid, as they must for the firmware's tables, and leave
-    // entry 511, which the firmware did not use, alone. The walk below
-    // checks the kernel's and the stack's mappings after any such edits.
-    // The stack's pages and the hand-off pages are like the segments':
-    // loader data, never freed, mapped only under entry 511 (besides the
-    // firmware's own mapping of all memory), and not used by anything yet.
+    // entries 511 and 256, which the firmware did not use, alone. The walks
+    // below check the kernel's, the stack's and the map's mappings after
+    // any such edits. The stack's pages and the hand-off pages are like the
+    // segments': loader data, never freed, mapped under entry 511 and in
+    // the map (besides the firmware's own mapping of all memory), and not
+    // used by anything yet.
     unsafe { cpu::set_cr3(firmware & !cpu::CR3_ADDRESS | root) }
     let mut placed = check(&mut frames, kernel, handoff)?;
     check_stack(&mut frames, stack)?;
     check_handoff(&mut frames, handoff_physical)?;
+    placed.physical = check_physical(&mut frames, kernel, memory_map, stride, extent, taken)?;
     placed.stack = stack;
     placed.tables = frames.root();
+    placed.table_frames = frames.count();
     Ok(placed)
+}
+
+/// Checks the map of physical memory in the tables in use against the
+/// memory map it was built from (`physical::check`, written apart from the
+/// code that built it), then reads every page of the kernel's copy through
+/// the map: their sum must be the copy's.
+fn check_physical(
+    frames: &mut Frames,
+    kernel: &Kernel,
+    memory_map: &[u8],
+    stride: usize,
+    extent: Extent,
+    taken: u64,
+) -> Result<Physical, MapFailure> {
+    let live = cpu::cr3() & cpu::CR3_ADDRESS;
+    let blocks = physical::check(memory_map, stride, extent, taken, |address| {
+        paging::translate(frames, live, address)
+    })
+    .map_err(MapFailure::Physical)?;
+    let mut sum = Fnv1a::new();
+    for (segment, loaded) in kernel.segments().enumerate() {
+        // SAFETY: the segment's pages were allocated before the memory map
+        // was read the second time, so they lie in a descriptor it lists,
+        // and the check just found the first and last byte of every 2 MiB
+        // of every such descriptor mapped through the map to itself,
+        // readable, under the tables in CR3, which the boot stage does not
+        // change before it stops; and it found no frame taken for a
+        // last-level table, so each of those 2 MiB is one 2 MiB page, and
+        // every byte between those two reaches itself too. The pages were
+        // copied and read back already, and nothing writes them.
+        let bytes = unsafe { memory::through_map(loaded.physical, loaded.pages) }
+            .ok_or(MapFailure::Physical(PhysicalFailure::ReadBack { segment }))?;
+        sum.add(bytes);
+    }
+    let (copied, read) = (kernel.sum(), sum.value());
+    if read != copied {
+        return Err(MapFailure::Physical(PhysicalFailure::Sum { copied, read }));
+    }
+    Ok(Physical {
+        base: physical::BASE,
+        reach: extent.reach,
+        blocks,
+        tables: taken,
+        sum: read,
+    })
 }
 
 /// Walks the tables in use for every page of the hand-off window, whose
@@ -254,7 +353,9 @@ fn check(
         write_protect: cpu::cr0() & cpu::CR0_WP != 0,
         stack: 0,
         tables: 0,
+        table_frames: 0,
         handoff,
+        physical: Physical::default(),
     };
     let mut sum = Fnv1a::new();
     for ((segment, loaded), slot) in kernel.segments().enumerate().zip(&mut placed.permissions) {
