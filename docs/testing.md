@@ -114,8 +114,10 @@ the check's own steps names the rule it runs (map, footprint, kernel file,
 reproducible kernel file, boot test). One test holds each rule to the part
 of the rule table it calls, and another holds each entry of the real table
 to the function it must be, compared by address so the slow ones do not
-run. That `check` passes what it reads of `BISMUTH_REQUIRE_QEMU` on to the
-step runner is one line no unit test reaches.
+run. Two lines in `check()` no unit test reaches: the one that passes what
+it reads of `BISMUTH_REQUIRE_QEMU` on to the step runner, and the one that
+makes each step runnable with the real rule table. A different table there
+would pass every unit test.
 
 A panic in `check` or `test` stops the QEMU process that is running before
 the program ends. With `panic = "abort"` nothing is dropped on a panic, so
