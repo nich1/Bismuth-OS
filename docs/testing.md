@@ -122,8 +122,8 @@ The report is sorted `key: value` lines. Today it holds:
   `unsafe attributes in <file>`, `unsafe extern blocks in <file>` and
   `unsafe impls in <file>`: for each Rust file under `boot/src`,
   `kernel/src`, `acpi/src`, `apic/src`, `descriptors/src`, `elf/src`,
-  `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`, `paging/src` and
-  `pci/src`,
+  `frames/src`, `gpt/src`, `handoff/src`, `nvme/src`, `paging/src`,
+  `pci/src` and `timers/src`,
   how many `unsafe { ... }` blocks, `unsafe fn` declarations, `#[unsafe(...)]`
   attributes (such as `#[unsafe(no_mangle)]` and `#[unsafe(naked)]`),
   `unsafe extern` blocks and `unsafe impl`s it contains. `unsafe` marks code

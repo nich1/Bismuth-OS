@@ -48,6 +48,12 @@ unsafe attributes in paging/src/lib.rs: 0
 unsafe attributes in paging/src/tests.rs: 0
 unsafe attributes in pci/src/lib.rs: 0
 unsafe attributes in pci/src/tests.rs: 0
+unsafe attributes in timers/src/hpet.rs: 0
+unsafe attributes in timers/src/lib.rs: 0
+unsafe attributes in timers/src/pit.rs: 0
+unsafe attributes in timers/src/rate.rs: 0
+unsafe attributes in timers/src/tests.rs: 0
+unsafe attributes in timers/src/tsc.rs: 0
 unsafe blocks in acpi/src/lib.rs: 0
 unsafe blocks in acpi/src/tests.rs: 0
 unsafe blocks in apic/src/lib.rs: 0
@@ -94,6 +100,12 @@ unsafe blocks in paging/src/lib.rs: 0
 unsafe blocks in paging/src/tests.rs: 0
 unsafe blocks in pci/src/lib.rs: 0
 unsafe blocks in pci/src/tests.rs: 0
+unsafe blocks in timers/src/hpet.rs: 0
+unsafe blocks in timers/src/lib.rs: 0
+unsafe blocks in timers/src/pit.rs: 0
+unsafe blocks in timers/src/rate.rs: 0
+unsafe blocks in timers/src/tests.rs: 0
+unsafe blocks in timers/src/tsc.rs: 0
 unsafe extern blocks in acpi/src/lib.rs: 0
 unsafe extern blocks in acpi/src/tests.rs: 0
 unsafe extern blocks in apic/src/lib.rs: 0
@@ -140,6 +152,12 @@ unsafe extern blocks in paging/src/lib.rs: 0
 unsafe extern blocks in paging/src/tests.rs: 0
 unsafe extern blocks in pci/src/lib.rs: 0
 unsafe extern blocks in pci/src/tests.rs: 0
+unsafe extern blocks in timers/src/hpet.rs: 0
+unsafe extern blocks in timers/src/lib.rs: 0
+unsafe extern blocks in timers/src/pit.rs: 0
+unsafe extern blocks in timers/src/rate.rs: 0
+unsafe extern blocks in timers/src/tests.rs: 0
+unsafe extern blocks in timers/src/tsc.rs: 0
 unsafe fn declarations in acpi/src/lib.rs: 0
 unsafe fn declarations in acpi/src/tests.rs: 0
 unsafe fn declarations in apic/src/lib.rs: 0
@@ -186,6 +204,12 @@ unsafe fn declarations in paging/src/lib.rs: 0
 unsafe fn declarations in paging/src/tests.rs: 0
 unsafe fn declarations in pci/src/lib.rs: 0
 unsafe fn declarations in pci/src/tests.rs: 0
+unsafe fn declarations in timers/src/hpet.rs: 0
+unsafe fn declarations in timers/src/lib.rs: 0
+unsafe fn declarations in timers/src/pit.rs: 0
+unsafe fn declarations in timers/src/rate.rs: 0
+unsafe fn declarations in timers/src/tests.rs: 0
+unsafe fn declarations in timers/src/tsc.rs: 0
 unsafe impls in acpi/src/lib.rs: 0
 unsafe impls in acpi/src/tests.rs: 0
 unsafe impls in apic/src/lib.rs: 0
@@ -232,3 +256,9 @@ unsafe impls in paging/src/lib.rs: 0
 unsafe impls in paging/src/tests.rs: 0
 unsafe impls in pci/src/lib.rs: 0
 unsafe impls in pci/src/tests.rs: 0
+unsafe impls in timers/src/hpet.rs: 0
+unsafe impls in timers/src/lib.rs: 0
+unsafe impls in timers/src/pit.rs: 0
+unsafe impls in timers/src/rate.rs: 0
+unsafe impls in timers/src/tests.rs: 0
+unsafe impls in timers/src/tsc.rs: 0

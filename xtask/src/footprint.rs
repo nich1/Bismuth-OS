@@ -27,6 +27,7 @@ const SOURCES: &[&str] = &[
     "nvme/src",
     "paging/src",
     "pci/src",
+    "timers/src",
 ];
 
 /// How many `unsafe` items one Rust source file contains.
@@ -719,6 +720,7 @@ unsafe extern {}",
         tree.write("nvme/src/lib.rs", "unsafe impl Send for N {}");
         tree.write("paging/src/lib.rs", "fn g() { unsafe { h() } }");
         tree.write("pci/src/lib.rs", "unsafe fn p() { unsafe { q() } }");
+        tree.write("timers/src/lib.rs", "#[unsafe(no_mangle)]\nfn t() {}");
         tree.write(
             "Cargo.lock",
             "[[package]]\nname = \"outside\"\nsource = \"registry+https://example.com\"\n",
@@ -849,6 +851,13 @@ unsafe extern {}",
                         ..UnsafeCounts::default()
                     }
                 ),
+                (
+                    "timers/src/lib.rs".to_owned(),
+                    UnsafeCounts {
+                        attributes: 1,
+                        ..UnsafeCounts::default()
+                    }
+                ),
             ]
         );
     }
@@ -906,6 +915,7 @@ unsafe extern {}",
         tree.write("nvme/src/lib.rs", "fn h() {}");
         tree.write("paging/src/lib.rs", "fn d() {}");
         tree.write("pci/src/lib.rs", "fn g() {}");
+        tree.write("timers/src/lib.rs", "fn t() {}");
         let image = tree.0.join("image.efi");
         let kernel = tree.0.join("kernel.elf");
 
@@ -1000,6 +1010,7 @@ unsafe extern {}",
         tree.write("nvme/src/lib.rs", "");
         tree.write("paging/src/lib.rs", "");
         tree.write("pci/src/lib.rs", "");
+        tree.write("timers/src/lib.rs", "");
         fs::write(tree.0.join("boot/src/main.rs"), [0xFF]).expect("file is written");
         let error = measure(
             &tree.0,
