@@ -2,7 +2,9 @@
 //! here, in `port`, `serial` and `handoff`, in `load`, `takeover`,
 //! `vectors` and `deliberate`, which take the processor's tables over from
 //! the firmware, in `physical`, which reads and writes through the map of
-//! physical memory, and in `main`'s calls to it for the proof of the map.
+//! physical memory and lends the kernel's own address tables, in `device`,
+//! which reads a device's registers, and in `main`'s calls to them for the
+//! proof of the map and the switch to the kernel's own tables.
 
 use core::arch::{asm, naked_asm};
 
@@ -104,6 +106,103 @@ pub fn cr3() -> u64 {
 
 /// The bits of CR3 that hold the top-level table's physical address: 51:12.
 pub const CR3_ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// `CR4.PGE`, bit 7: global pages are enabled (SDM vol. 3A, "Control
+/// Registers").
+const CR4_PGE: u64 = 1 << 7;
+
+/// Makes the top-level table at physical address `root` the one the
+/// processor uses, then empties every translation it has cached, global
+/// ones among them.
+///
+/// The write to CR3 is SDM vol. 3A ch. 4, "Operations that Invalidate TLBs
+/// and Paging-Structure Caches": it empties the cached translations of the
+/// current PCID except global ones. The boot stage writes no global page
+/// (the `paging` library never sets bit 8), but the firmware's own entries
+/// in the lower half may, if it turned `CR4.PGE` on; the same section says
+/// a write to CR4 that changes `PGE` empties every cached translation,
+/// global ones and every PCID's included. So `PGE` is flipped and put back:
+/// two such writes, whatever it was. CR3 is written with the address alone:
+/// write-through and cache-disable clear, so the top-level table is read
+/// write-back, and PCID 0 should `CR4.PCIDE` be on.
+///
+/// # Safety
+///
+/// `root` must be a 4 KiB-aligned top-level table below 2^52 that maps the
+/// code running, its stack, the descriptor tables, the task state segment
+/// and the emergency stacks at the addresses they have now, and every
+/// address the kernel uses from here on.
+pub unsafe fn switch_tables(root: u64) {
+    // SAFETY: by the contract the new table maps everything the next
+    // instructions use, so the switch changes no address they touch. The
+    // CR4 writes change only `PGE`, which decides only whether global
+    // translations may be kept, and put it back as it was. Not `nomem`: the
+    // tables in use change. Interrupts are off, so no maskable interrupt
+    // runs between the writes; a non-maskable interrupt, a machine check or
+    // a system-management interrupt still can. One that comes after the
+    // CR3 write runs on the new table, which is fine: by the contract it
+    // maps the descriptor tables, the task state segment and the emergency
+    // stacks the first two's handlers use, at the addresses they had. The
+    // system-management handler runs in its own environment and puts CR3
+    // and CR4 back as they were when it returns.
+    unsafe {
+        asm!(
+            "mov cr3, {root}",
+            "mov {cr4}, cr4",
+            "xor {cr4}, {pge}",
+            "mov cr4, {cr4}",
+            "xor {cr4}, {pge}",
+            "mov cr4, {cr4}",
+            root = in(reg) root & CR3_ADDRESS,
+            cr4 = out(reg) _,
+            pge = in(reg) CR4_PGE,
+            options(nostack),
+        );
+    }
+}
+
+/// The bases of the segment table and the interrupt table as the processor
+/// holds them, read with `sgdt` and `sidt` (SDM vol. 2B, "SGDT—Store Global
+/// Descriptor Table Register" and "SIDT—Store Interrupt Descriptor Table
+/// Register": in 64-bit mode two bytes of limit, then eight of base).
+pub fn descriptor_bases() -> (u64, u64) {
+    let mut gdt = [0u8; 10];
+    let mut idt = [0u8; 10];
+    // SAFETY: each instruction writes exactly ten bytes at the address it
+    // is given, the two arrays here, and changes nothing else; both are
+    // allowed in ring 0.
+    unsafe {
+        asm!(
+            "sgdt [{gdt}]",
+            "sidt [{idt}]",
+            gdt = in(reg) gdt.as_mut_ptr(),
+            idt = in(reg) idt.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    let base = |bytes: [u8; 10]| {
+        let [_, _, b0, b1, b2, b3, b4, b5, b6, b7] = bytes;
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    };
+    (base(gdt), base(idt))
+}
+
+/// Reads `IA32_PAT`, MSR 277h, the page attribute table (SDM vol. 3A,
+/// chapter "Memory Cache Control", "IA32_PAT MSR"; the MSR's number is in
+/// vol. 4, "Model-Specific Registers"). `RDMSR` (SDM vol. 2B) puts the high
+/// half in `edx` and the low half in `eax`.
+pub fn pat() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: reading `IA32_PAT` is allowed in ring 0 on every processor
+    // with the page attribute table, which every 64-bit one has (were it
+    // missing, the read raises #GP, which the kernel reports); it changes
+    // nothing.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0x277u32, out("eax") low, out("edx") high,
+            options(nomem, nostack, preserves_flags));
+    }
+    u64::from(high) << 32 | u64::from(low)
+}
 
 /// The selectors in CS, DS, ES, SS, FS, GS and the task register, in that
 /// order. `MOV` from a segment register and `STR` change no flags (SDM vol.
