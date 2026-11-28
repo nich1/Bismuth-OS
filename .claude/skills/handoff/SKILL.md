@@ -28,10 +28,14 @@ not written down gets redone or guessed.
 ## Picking up
 
 1. **Read the issue and its latest resume note.**
+   `cargo xtask issue-read <number>`.
+   *Check:* you can say the note's next step, or that the issue has no
+   note.
 2. **Look at the branch and any open pull request.** `git log <base>..branch`,
    where `<base>` is the base branch named in the plan comment or resume note
-   on the issue, or `main` if neither names one. The pull request always
-   shows `main`, so do not read the base from it. Then the diff, the checks.
+   on the issue, or `main` if neither names one. The pull request shows the
+   base it was opened against, which can have changed since, so do not read
+   the base from it. Then the diff, the checks.
    *Check:* you can say what is done and what is next without rerunning
    finished work.
 3. **Confirm the starting point.** Run `cargo xtask check` on the branch.

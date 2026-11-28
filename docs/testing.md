@@ -43,8 +43,10 @@ Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, or reported
 a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
-waiting for the time limit. All scenarios run even when one fails, and
-each prints its name, time and lines.
+waiting for the time limit. All scenarios run even when one fails. Each
+prints its name and time, and a passing one the lines it matched as the
+boot printed them, so where an expected line has a range or a `?`, the
+value seen is shown.
 
 ## The kernel file
 
@@ -57,6 +59,26 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## What `cargo xtask check` prints
+
+Each step prints one line starting `check: <step>: `, among the tools' own
+output: `ok`, `ok, <note>`, `NOT RUN: <where it looked for QEMU>` or
+`FAILED: <reason>`. Every further line of a reason starts `check: <step>: `
+too. A step that panics has failed, with the reason `panicked: <message>`.
+The last line is the verdict: `check passed` (exit code 0), `check FAILED
+at <step>` (1), or, when only the boot test could not run for lack of QEMU,
+`boot test NOT RUN: QEMU is not installed` (3).
+
+With `BISMUTH_REQUIRE_QEMU` set, a missing QEMU fails the check instead.
+Any value but empty and `0` sets it, `false` among them. The CI workflow
+sets it to `1`.
+
+The unit tests in `xtask/src/check_tests.rs` hold the list of steps to the
+workspace: each package built for the development machine has its unit
+tests and its lints with `--all-targets`, the boot stage and the kernel
+their lints for their own targets with and without `qemu-exit`, and every
+lint step ends with `-D warnings`.
 
 ## Rules
 
