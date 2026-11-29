@@ -815,7 +815,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    target/boot-moved-table), one with `damage-mcfg` (kept in
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
    target/boot-damaged-madt-copy), one more
-   kernel file for each of the kernel's twelve `fault-*` features, which
+   kernel file for each of the kernel's `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses, its NVMe line and its screen line are printed, on the kernel's own address
    table,

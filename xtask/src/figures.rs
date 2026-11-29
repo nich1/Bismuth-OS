@@ -217,8 +217,9 @@ fn moved(before: u64, now: u64) -> String {
 /// Says which figure moved in which scenario, and by how much, between the
 /// stored snapshot `stored` and `measured`, or `None` if `stored` is the
 /// snapshot of `measured`. A value most scenarios share that moved is one
-/// line, and a scenario is named only where its figure did not move with
-/// it. When no figure moved but the text differs anyway (a line edited by
+/// line, and a scenario at that value is named only if its figure did not
+/// move with it; a scenario the snapshot names as differing always gets
+/// its own line. When no figure moved but the text differs anyway (a line edited by
 /// hand other than a figure's), the lines that differ are shown.
 pub fn compare(stored: &str, measured: &Measured) -> Option<String> {
     let now = format(measured);
@@ -270,6 +271,56 @@ pub fn compare(stored: &str, measured: &Measured) -> Option<String> {
         out = crate::footprint::difference(stored, &now)?;
     }
     Some(out)
+}
+
+/// What the boot test does with the stack figures once every scenario has
+/// run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Store this text in [`STORED`].
+    Write(String),
+    /// The figures are the stored ones: nothing to do.
+    Matches,
+    /// Fail the boot test with this message.
+    Fail(String),
+}
+
+/// Decides what follows a run whose scenarios `failed` (by name) and whose
+/// passing scenarios gave `measured`, with `update` if `--update` was
+/// asked for and `stored` the text of [`STORED`] if it exists. Any failed
+/// scenario means nothing is compared or written, with or without
+/// `update`. With `update` the snapshot of `measured` is written, even
+/// when it is the stored one. Without it nothing is ever written: no
+/// stored file fails, saying how to make one, and stored figures that
+/// differ fail, naming each that moved.
+pub fn after_run(
+    failed: &[&str],
+    measured: &Measured,
+    update: bool,
+    stored: Option<&str>,
+) -> Outcome {
+    if !failed.is_empty() {
+        return Outcome::Fail(format!(
+            "boot scenarios failed: {}; the stack figures were neither compared nor stored",
+            failed.join(", ")
+        ));
+    }
+    if update {
+        return Outcome::Write(format(measured));
+    }
+    let Some(stored) = stored else {
+        return Outcome::Fail(format!(
+            "there is no {STORED}: run `cargo xtask test --update` to create it"
+        ));
+    };
+    match compare(stored, measured) {
+        None => Outcome::Matches,
+        Some(difference) => Outcome::Fail(format!(
+            "the stack figures differ from {STORED}:\n{difference}\
+             If the change is intended, run `cargo xtask test --update`, commit {STORED} \
+             and say in the pull request why each figure moved"
+        )),
+    }
 }
 
 /// `n` in words, as the documents write a count: `fifty`, `thirty-eight`.
@@ -327,6 +378,9 @@ fn stated<'t>(text: &'t str, before: &str, after: &str) -> Vec<&'t str> {
 
 /// How a document states the count of scenarios and of table rows.
 const TOTAL_FORM: &str = "\"There are <n> scenarios: the <n> rows of the table\"";
+/// How many words of what follows are quoted when the table's rows are not
+/// stated as a count.
+const FOUND_WORDS: usize = 7;
 /// How a document states the count of fault scenarios.
 const FAULTS_FORM: &str = "\"the <n> fault scenarios\"";
 
@@ -338,7 +392,19 @@ const FAULTS_FORM: &str = "\"the <n> fault scenarios\"";
 /// fault scenarios` wherever it is stated. Line breaks and indentation
 /// count as one space.
 pub fn count_problems(name: &str, text: &str, total: usize, faults: usize) -> Vec<String> {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Words joined by one space, except that a word ending in a letter and
+    // a hyphen was split at a line break and joins the next.
+    let mut joined = String::new();
+    for word in text.split_whitespace() {
+        let split = joined
+            .strip_suffix('-')
+            .is_some_and(|before| before.ends_with(|c: char| c.is_ascii_lowercase()));
+        if !joined.is_empty() && !split {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    let text = joined;
     let mut problems = Vec::new();
     let say = |n: usize| words(n).unwrap_or_else(|| n.to_string());
     let rows = total.saturating_sub(faults);
@@ -356,13 +422,22 @@ pub fn count_problems(name: &str, text: &str, total: usize, faults: usize) -> Ve
             }
             let before = format!("There are {said} scenarios: the ");
             let row_counts = stated(&text, &before, " rows of the table");
-            if row_counts.first().copied() != Some(say(rows).as_str()) {
-                problems.push(format!(
-                    "{name} says the table has {} rows; the boot test runs {rows} ({}) \
+            match row_counts.first() {
+                None => {
+                    let after = text.split_once(&before).map_or("", |(_, after)| after);
+                    let found: Vec<&str> = after.split(' ').take(FOUND_WORDS).collect();
+                    problems.push(format!(
+                        "{name} states no count of the table's rows after \"{before}\" in \
+                         words; it has \"{}\"",
+                        found.join(" ")
+                    ));
+                }
+                Some(&said) if said != say(rows) => problems.push(format!(
+                    "{name} says the table has {said} rows; the boot test runs {rows} ({}) \
                      scenarios besides the fault scenarios",
-                    row_counts.first().unwrap_or(&"no count of"),
                     say(rows)
-                ));
+                )),
+                Some(_) => {}
             }
         }
         _ => problems.push(format!(
@@ -625,6 +700,83 @@ scenario screen-scroll: all
         assert!(compare("", &sample()).is_some());
     }
 
+    /// The figures of `sample` with one moved, so they differ from SAMPLE.
+    fn moved_sample() -> Measured {
+        let mut measured = sample();
+        measured
+            .get_mut("good")
+            .unwrap()
+            .insert("ACPI".into(), 13320);
+        measured
+    }
+
+    #[test]
+    fn a_failed_scenario_means_nothing_is_compared_or_written() {
+        let failed = Outcome::Fail(
+            "boot scenarios failed: no-clock; the stack figures were neither compared nor \
+             stored"
+                .into(),
+        );
+        for update in [false, true] {
+            for stored in [None, Some(SAMPLE)] {
+                for measured in [sample(), moved_sample()] {
+                    assert_eq!(
+                        after_run(&["no-clock"], &measured, update, stored),
+                        failed,
+                        "update {update}, stored {}",
+                        stored.is_some()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            after_run(&["a", "b"], &sample(), true, Some(SAMPLE)),
+            Outcome::Fail(
+                "boot scenarios failed: a, b; the stack figures were neither compared nor \
+                 stored"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn update_with_every_scenario_passed_writes_the_snapshot() {
+        let written = Outcome::Write(SAMPLE.into());
+        assert_eq!(after_run(&[], &sample(), true, None), written);
+        // The stored one unchanged is written all the same.
+        assert_eq!(after_run(&[], &sample(), true, Some(SAMPLE)), written);
+        assert_eq!(after_run(&[], &sample(), true, Some("anything")), written);
+    }
+
+    #[test]
+    fn a_plain_run_never_writes() {
+        assert_eq!(
+            after_run(&[], &sample(), false, Some(SAMPLE)),
+            Outcome::Matches
+        );
+        assert_eq!(
+            after_run(&[], &moved_sample(), false, Some(SAMPLE)),
+            Outcome::Fail(
+                "the stack figures differ from snapshots/stack.txt:\n\
+                 ACPI stack in good: 13304 in snapshots/stack.txt, 13320 now (+16)\n\
+                 If the change is intended, run `cargo xtask test --update`, commit \
+                 snapshots/stack.txt and say in the pull request why each figure moved"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_plain_run_without_a_snapshot_says_to_make_one() {
+        assert_eq!(
+            after_run(&[], &sample(), false, None),
+            Outcome::Fail(
+                "there is no snapshots/stack.txt: run `cargo xtask test --update` to create it"
+                    .into()
+            )
+        );
+    }
+
     #[test]
     fn counts_are_written_in_words() {
         let cases = [
@@ -650,6 +802,29 @@ scenario screen-scroll: all
     #[test]
     fn a_count_that_matches_is_no_problem() {
         assert!(count_problems("doc", STATED, 50, 12).is_empty());
+    }
+
+    #[test]
+    fn a_number_word_split_at_its_hyphen_is_read_whole() {
+        let split = "There are fifty scenarios: the thirty-\n  eight rows of the table, and \
+                     the twelve fault scenarios.";
+        assert!(count_problems("doc", split, 50, 12).is_empty());
+        // A dash between words is not a split number.
+        let dash = format!("{STATED} A list - the fault scenarios.");
+        assert!(count_problems("doc", &dash, 50, 12).is_empty());
+    }
+
+    #[test]
+    fn rows_not_stated_as_a_count_say_what_was_found() {
+        let text = "There are fifty scenarios: the 38 rows of the table, and the twelve fault \
+                    scenarios.";
+        assert_eq!(
+            count_problems("doc", text, 50, 12),
+            [
+                "doc states no count of the table's rows after \"There are fifty scenarios: \
+                 the \" in words; it has \"38 rows of the table, and the\""
+            ]
+        );
     }
 
     #[test]

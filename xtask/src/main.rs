@@ -2996,34 +2996,27 @@ fn test(update: bool) -> Result<()> {
             }
         }
     }
-    if !failed.is_empty() {
-        return Err(format!("boot scenarios failed: {}", failed.join(", ")));
+    if failed.is_empty() {
+        println!("{total} boot scenarios passed");
     }
-    println!("{total} boot scenarios passed");
     let path = root().join(figures::STORED);
-    if update {
-        fs::write(&path, figures::format(&measured))
-            .map_err(|error| format!("could not write {}: {error}", figures::STORED))?;
-        println!("stack figures stored in {}", figures::STORED);
-        return Ok(());
-    }
-    let stored = fs::read_to_string(&path).map_err(|error| {
-        format!(
-            "could not read {}: {error}. Run `cargo xtask test --update` to create it",
-            figures::STORED
-        )
-    })?;
-    match figures::compare(&stored, &measured) {
-        None => {
+    let stored = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("could not read {}: {error}", figures::STORED)),
+    };
+    match figures::after_run(&failed, &measured, update, stored.as_deref()) {
+        figures::Outcome::Write(text) => {
+            fs::write(&path, text)
+                .map_err(|error| format!("could not write {}: {error}", figures::STORED))?;
+            println!("stack figures stored in {}", figures::STORED);
+            Ok(())
+        }
+        figures::Outcome::Matches => {
             println!("stack figures match {}", figures::STORED);
             Ok(())
         }
-        Some(difference) => Err(format!(
-            "the stack figures differ from {stored_path}:\n{difference}\
-             If the change is intended, run `cargo xtask test --update`, commit \
-             {stored_path} and say in the pull request why each figure moved",
-            stored_path = figures::STORED
-        )),
+        figures::Outcome::Fail(message) => Err(message),
     }
 }
 

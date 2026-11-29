@@ -593,7 +593,8 @@ the map), `ACPI` (the reading of the ACPI tables), `TIMER` (from the
 calibration to the last tick, interrupt frames included) and `PCI WALK`
 (the walk of the PCI buses); `docs/kernel.md`, "How deep the stack
 goes", says how. Each includes `kernel_main`'s own frame, so a change to
-what that function keeps moves all four. The boot test holds each to a
+what that function keeps usually moves all four, though not always by
+the same amount. The boot test holds each to a
 bound well above it (`PROOF_STACK_LIMIT`, `ACPI_STACK_LIMIT`,
 `TIMER_STACK_LIMIT` and `WALK_STACK_LIMIT` in `xtask/src/main.rs`), so
 that only a step that grows much deeper fails there.
@@ -602,7 +603,8 @@ The figures are in `snapshots/stack.txt`, which `cargo xtask test
 --update` writes once every scenario has passed. For each figure it
 gives the value most scenarios share, then each scenario whose figure
 differs, by name (the `fault-read-hole` and `screen-scroll` kernels are
-builds of their own, whose `kernel_main` frames differ a little), then
+builds of their own, most likely with a slightly different
+`kernel_main` frame), then
 the deepest, where it was seen and how far it is under its bound; then
 each scenario with the figures it prints (`all`, `none`, or their
 names). A build gives the same figures on every run. A separate file and
@@ -618,8 +620,11 @@ check: boot test: TIMER stack in screen-scroll: <bytes> in snapshots/stack.txt, 
 ```
 
 A value most scenarios share that moved is one line (`ACPI stack, the
-value most scenarios share: ...`), and a scenario is then named only
-where its figure did not move with it; a scenario added or gone, or a
+value most scenarios share: ...`), and a scenario at that value is then
+named only if its figure did not move with it; a scenario the file names
+as differing is always given its own line, moved by the same amount or
+not, so a uniform change prints one line for each of them as well; a
+scenario added or gone, or a
 figure a scenario started or stopped printing, is a line of its own. A
 failure says the stack use changed, not that it is too deep, which is
 what the bounds catch. If the change is intended, run `cargo xtask test

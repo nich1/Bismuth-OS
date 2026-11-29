@@ -91,8 +91,8 @@ files load the same pages (`docs/boot.md`, "The kernel file").
 
 `cargo xtask test` also lays out one disk per boot scenario under
 target/boot-scenarios, each with the boot stage and its own kernel file, or
-none. One of those kernel files is built to panic on entry, twelve more
-each to make one deliberate fault, one to cut its usable regions so
+none. One of those kernel files is built to panic on entry, one more
+for each deliberate fault, one to cut its usable regions so
 the frame tracker's bitmap fits nowhere, one to leave its timer masked, one disk gets a boot stage built
 to damage the hand-off structure (kept in target/boot-damaged), one a
 boot stage built to damage its physical map fields (kept in

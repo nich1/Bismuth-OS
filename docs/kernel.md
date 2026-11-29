@@ -321,10 +321,14 @@ the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof, and so do the `ACPI`, `TIMER` and `PCI WALK`
 figures, measured the same way: whatever `kernel_main` comes to keep
-moves all four by its size. It is the same with 256 MiB and with 5 GiB.
-The `fault-read-hole` and `screen-scroll` kernels are builds of their
-own, whose features change `kernel_main`'s frame a little, so their
-figures differ from the normal kernel's by a few words. Each scenario's
+usually moves all four, by about its size or more in the debug build,
+and not always by the same amount or all of them (keeping the ACPI
+tables moved the proof's figure and the timer's and not the walk's; the
+three records took 3,960 bytes and the figures came down by 3,904). It is the same with 256 MiB and with
+5 GiB. The `fault-read-hole` and `screen-scroll` kernels are builds of
+their own, and their figures differ from the normal kernel's by a few
+words: most likely `kernel_main`'s frame, which their features change;
+that was not looked into further. Each scenario's
 figures are in `snapshots/stack.txt`, which the boot test compares on
 every run (`docs/testing.md`, "Stack figures"). The test allows up to
 24,576 for the proof, so a change that makes it much deeper fails there
