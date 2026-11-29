@@ -129,9 +129,10 @@ pub trait Space {
     /// mapped as device memory, as `space::plan` decides, without mapping
     /// anything.
     fn check(&self, start: u64, length: u64) -> Result<(), DeviceError>;
-    /// Maps the [`BUS_BYTES`] of one bus from physical address `start` as
-    /// device memory, the bus [`Space::read`] reads from then on.
-    fn map_bus(&mut self, start: u64) -> Result<Mapped, DeviceError>;
+    /// Maps the [`BUS_BYTES`] of bus `bus` of `segment`, from physical
+    /// address `start`, as device memory, the bus [`Space::read`] reads from
+    /// then on.
+    fn map_bus(&mut self, segment: u16, bus: u8, start: u64) -> Result<Mapped, DeviceError>;
     /// The 32-bit register `offset` bytes into the bus last mapped.
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError>;
 }
@@ -320,7 +321,7 @@ fn walk_entry<S: Space>(
         let start = entry
             .address(bus, 0, 0)
             .map_err(|_| failed(DeviceError::Wraps(entry.base)))?;
-        let mapped = space.map_bus(start).map_err(failed)?;
+        let mapped = space.map_bus(segment, bus, start).map_err(failed)?;
         let planned = table_frames(mapped.virtual_start, BUS_BYTES);
         if mapped.frames != planned {
             return Err(PciError::Frames {
@@ -483,7 +484,7 @@ fn push_fixed(line: &mut Line, value: u64, digits: u32) -> &mut Line {
 }
 
 /// Adds where a function is, `ssss:bb:dd.f`, the usual notation.
-fn push_location(line: &mut Line, at: Location) -> &mut Line {
+pub fn push_location(line: &mut Line, at: Location) -> &mut Line {
     push_digits(line, at.segment.into(), 4).push(":");
     push_digits(line, at.bus.into(), 2).push(":");
     push_digits(line, at.device.into(), 2).push(".");
@@ -539,25 +540,32 @@ pub fn function_line(function: &Function) -> Line {
     }
     for (slot, bar) in header.bars().into_iter().flatten() {
         line.push(" bar").push_decimal(slot as u64).push("=");
-        match bar {
-            Bar::Io { base } => line.push("io:").push_hex(base.into()),
-            Bar::Memory {
-                base,
-                width,
-                prefetchable,
-            } => {
-                line.push(match width {
-                    Width::Bits32 => "m32",
-                    Width::Bits64 => "m64",
-                    Width::Reserved(1) => "mres1",
-                    Width::Reserved(_) => "mres3",
-                });
-                line.push(if prefetchable { "p:" } else { ":" })
-                    .push_hex(base)
-            }
-        };
+        push_bar(&mut line, bar);
     }
     line
+}
+
+/// Adds an address register as the function lines give it: `io`, `m32` or
+/// `m64`, with `p` for a prefetchable memory one, or `mres1` and `mres3`
+/// for a memory one of a reserved width, then `:` and its address.
+pub fn push_bar(line: &mut Line, bar: Bar) {
+    match bar {
+        Bar::Io { base } => line.push("io:").push_hex(base.into()),
+        Bar::Memory {
+            base,
+            width,
+            prefetchable,
+        } => {
+            line.push(match width {
+                Width::Bits32 => "m32",
+                Width::Bits64 => "m64",
+                Width::Reserved(1) => "mres1",
+                Width::Reserved(_) => "mres3",
+            });
+            line.push(if prefetchable { "p:" } else { ":" })
+                .push_hex(base)
+        }
+    };
 }
 
 /// A function's line ([`function_line`]) and ` skipped: ` with why the
@@ -631,7 +639,7 @@ pub fn walked_line(walked: &Walked, in_use: u64, stack: u64) -> Line {
 pub const NO_MCFG: &str = "BISMUTH KERNEL PCI NO MCFG";
 
 /// Adds a device error's reason and number as `space` words them.
-fn push_device(line: &mut Line, error: DeviceError) {
+pub fn push_device(line: &mut Line, error: DeviceError) {
     let (text, value) = space::device_reason(error);
     line.push(text);
     match value {
@@ -805,6 +813,8 @@ mod tests {
         next: u64,
         bus: Option<u8>,
         mapped: Vec<u8>,
+        /// The segment named with each bus mapped.
+        segments: Vec<u16>,
         /// The functions whose first register was read.
         read: Vec<At>,
         /// Every register read: its bus and its offset in the bus.
@@ -823,6 +833,7 @@ mod tests {
                 next: AFTER_LAPIC,
                 bus: None,
                 mapped: Vec::new(),
+                segments: Vec::new(),
                 read: Vec::new(),
                 reads: Vec::new(),
                 check: Ok(()),
@@ -839,8 +850,10 @@ mod tests {
             self.check
         }
 
-        fn map_bus(&mut self, start: u64) -> Result<Mapped, DeviceError> {
+        fn map_bus(&mut self, segment: u16, at: u8, start: u64) -> Result<Mapped, DeviceError> {
             let bus = u8::try_from((start - self.base) / BUS_BYTES).expect("a bus");
+            assert_eq!(at, bus, "the bus named is the one mapped");
+            self.segments.push(segment);
             assert_eq!(start % BUS_BYTES, self.base % BUS_BYTES);
             assert!(!self.mapped.contains(&bus), "bus {bus} mapped twice");
             if let Some((at, error)) = self.map_fails
@@ -1275,6 +1288,7 @@ mod tests {
         let mut fake = Fake::new(BASE, &headers);
         let (walked, lines) = walk_lines(&mcfg(&[(BASE, 3, 0x40, 0x7F)]), &mut fake);
         assert_eq!(fake.mapped, [0x40]);
+        assert_eq!(fake.segments, [3]);
         // The window checked is the entry's 64 buses, from bus 0x40's MiB.
         assert_eq!(
             *fake.checked.borrow(),
@@ -1291,6 +1305,10 @@ mod tests {
         let mut two = TwoSegments(&mut fake, Fake::new(BASE, &[]));
         let walked = walk(&mcfg, &mut two, |_| {});
         assert_eq!(walked.map(|w| (w.entries, w.buses)), Ok((2, 2)));
+        assert_eq!(
+            (two.0.segments.as_slice(), two.1.segments.as_slice()),
+            (&[0][..], &[1][..])
+        );
     }
 
     /// The fake's space for the first segment, then another for the next.
@@ -1300,12 +1318,12 @@ mod tests {
         fn check(&self, start: u64, length: u64) -> Result<(), DeviceError> {
             self.0.check(start, length)
         }
-        fn map_bus(&mut self, start: u64) -> Result<Mapped, DeviceError> {
+        fn map_bus(&mut self, segment: u16, bus: u8, start: u64) -> Result<Mapped, DeviceError> {
             if self.0.mapped.is_empty() {
-                self.0.map_bus(start)
+                self.0.map_bus(segment, bus, start)
             } else {
                 self.1.next = self.0.next;
-                self.1.map_bus(start)
+                self.1.map_bus(segment, bus, start)
             }
         }
         fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
