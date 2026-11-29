@@ -36,10 +36,13 @@
 //! lenders lend a frame's memory only for its token (`FrameMemory`), or
 //! for a table frame whose token [`TableFrames`] keeps for good; the leak
 //! test's lender also refuses any frame outside what the tracker covers or
-//! in the block, a last check should a token ever be wrong. That holds
-//! only if there is one tracker over the memory: [`build`] is the one way
-//! to make a [`Frames`], and it takes the [`Setup`] that [`setup`] gives
-//! once, guarded by an atomic flag. The token lives here, in the kernel,
+//! in the block ([`lendable`]), a last check should a token ever be wrong.
+//! That holds only if there is one tracker over the memory: [`build`] is
+//! the one way to make a [`Frames`], and it takes the [`Setup`] that
+//! [`setup`] gives once, guarded by an atomic flag. The kernel's record of
+//! table frames lives in a static, lent once ([`table_frames`]); a second
+//! record would start empty, and could never hold a token the first holds,
+//! since tokens are made once. The token lives here, in the kernel,
 //! not in the `bismuth-frames` library: what makes it the frame's only one
 //! is that the kernel has one tracker and lends memory only through it,
 //! which the library cannot know; the library keeps working on addresses
@@ -56,6 +59,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bismuth_frames::{Counts, Error as TrackerError, Tracker, bitmap_words};
 use bismuth_handoff::{Kind, PAGE_SIZE, Region};
 
+use crate::lend::LendOnce;
 use crate::space::Ranges;
 
 /// The most regions the kernel copies out of the hand-off: QEMU's machines
@@ -285,6 +289,17 @@ impl TableFrames {
     }
 }
 
+/// The kernel's record of its table frames, in static memory rather than
+/// in `kernel_main`'s frame. All its bytes are zero, so it costs no bytes
+/// of the kernel's file, only its 264 zeroed bytes of the writable segment.
+static TABLE_FRAMES: LendOnce<TableFrames> = LendOnce::new(TableFrames::new());
+
+/// The kernel's record of its table frames, the first time it is asked
+/// for; `None` every time after.
+pub fn table_frames() -> Option<&'static mut TableFrames> {
+    TABLE_FRAMES.take()
+}
+
 /// Where everything goes, decided from the regions alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
@@ -313,6 +328,17 @@ impl Plan {
     pub fn block_words(&self) -> u64 {
         self.block_pages * (PAGE_SIZE / 8)
     }
+}
+
+/// Whether the leak test's lender may lend the frame at `address`: only
+/// inside what the tracker covers, and never in the block. A last check
+/// should a token ever be wrong, so that a loan is never frame 0 (held
+/// back below [`HELD_BELOW`], so outside what is covered) or the bitmap and
+/// the copy of the regions.
+pub fn lendable(plan: &Plan, address: u64) -> bool {
+    let covered = plan.base..plan.base + plan.covered * PAGE_SIZE;
+    let block = plan.block..plan.block + plan.block_pages * PAGE_SIZE;
+    covered.contains(&address) && !block.contains(&address)
 }
 
 /// The ranges of `regions` that go to the tracker, as a start and a number
@@ -1680,5 +1706,80 @@ mod tests {
         texts.sort();
         texts.dedup();
         assert_eq!(texts.len(), errors.len());
+    }
+
+    /// A plan whose block is not at the start of what is covered, so that
+    /// every edge of both ranges is its own frame: 100 frames covered from
+    /// 1 MiB, the block 5 of them from the eleventh.
+    fn edges() -> Plan {
+        Plan {
+            regions: 1,
+            base: MIB,
+            covered: 100,
+            held: 0,
+            block: MIB + 10 * 4096,
+            block_pages: 5,
+            expected: Counts {
+                covered: 100,
+                usable: 100,
+                free: 95,
+                in_use: 5,
+            },
+        }
+    }
+
+    #[test]
+    fn the_leak_test_lends_only_covered_frames_outside_the_block() {
+        let plan = edges();
+        let last_covered = MIB + 99 * 4096;
+        let last_of_block = MIB + 14 * 4096;
+        for (address, lent) in [
+            // The edges of what is covered: the frame before, the first,
+            // the last, the one after.
+            (MIB - 4096, false),
+            (MIB, true),
+            (last_covered, true),
+            (last_covered + 4096, false),
+            // The edges of the block: the frame before, its first, its
+            // last, the one after.
+            (plan.block - 4096, true),
+            (plan.block, false),
+            (last_of_block, false),
+            (last_of_block + 4096, true),
+            // Far outside: frame 0, and the top of the address range.
+            (0, false),
+            (!0xFFF, false),
+        ] {
+            assert_eq!(lendable(&plan, address), lent, "{address:#x}");
+        }
+    }
+
+    #[test]
+    fn on_qemus_machines_the_first_covered_frame_is_the_blocks() {
+        for list in [small(), large()] {
+            let plan = plan_of(&list).unwrap();
+            assert_eq!(plan.block, plan.base);
+            assert!(!lendable(&plan, plan.base));
+            assert!(lendable(&plan, plan.base + plan.block_pages * 4096));
+            assert!(lendable(&plan, plan.base + (plan.covered - 1) * 4096));
+            assert!(!lendable(&plan, plan.base + plan.covered * 4096));
+        }
+    }
+
+    #[test]
+    fn the_block_is_counted_in_words_for_the_lender() {
+        // What `track_frames` lends and splits: the block's 5 pages, 512
+        // words each, the copy of the 43 regions first, 3 words each.
+        let plan = plan_of(&small()).unwrap();
+        assert_eq!(plan.block_words(), 5 * 512);
+        assert_eq!(plan.region_words(), 43 * 3);
+    }
+
+    #[test]
+    fn the_record_of_table_frames_is_lent_once_and_empty() {
+        let tables = table_frames().expect("the first request");
+        assert_eq!(*tables, TableFrames::new());
+        assert_eq!(tables.runs(), 0);
+        assert!(table_frames().is_none());
     }
 }

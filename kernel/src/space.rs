@@ -30,6 +30,7 @@ use bismuth_handoff::{PAGE_SIZE, Region};
 use bismuth_paging::{Caching, LARGE_PAGE_SIZE, Permissions};
 
 use crate::acpi::Line;
+use crate::lend::LendOnce;
 
 /// What one top-level entry maps: 512 GiB.
 pub const TOP_SPAN: u64 = 1 << 39;
@@ -558,7 +559,8 @@ pub const MAPPINGS: usize = 32;
 /// whole pages, so that no device is mapped twice. Addresses go upward and
 /// are never handed out twice; nothing is ever unmapped. Not `Copy` or
 /// `Clone`: a copy would be a second record, and what was mapped through
-/// one would be missing from the other.
+/// one would be missing from the other. Outside the tests there is one,
+/// the kernel's, lent once by [`device_area`]: nothing else makes one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeviceArea {
     next: u64,
@@ -566,12 +568,19 @@ pub struct DeviceArea {
 }
 
 impl DeviceArea {
-    /// The whole area, nothing handed out or mapped.
-    pub const fn new() -> DeviceArea {
+    /// The whole area, nothing handed out or mapped: what the kernel's one
+    /// starts as. Private, so that outside the tests no other is made.
+    const fn empty() -> DeviceArea {
         DeviceArea {
             next: DEVICE_BASE,
             mapped: Ranges::new(),
         }
+    }
+
+    /// A device area of a test's own, which maps nothing real.
+    #[cfg(test)]
+    pub const fn new() -> DeviceArea {
+        DeviceArea::empty()
     }
 
     /// How many separate physical ranges are recorded as mapped.
@@ -579,6 +588,20 @@ impl DeviceArea {
     pub fn ranges(&self) -> usize {
         self.mapped.entries()
     }
+}
+
+/// The kernel's device area, in static memory rather than in
+/// `kernel_main`'s frame. Its first word is [`DEVICE_BASE`], so its 528
+/// bytes (536 with the flag) are in the kernel's file, not zeroed when it
+/// is loaded.
+static DEVICE_AREA: LendOnce<DeviceArea> = LendOnce::new(DeviceArea::empty());
+
+/// The kernel's device area, the first time it is asked for; `None` every
+/// time after. With the constructor private, this loan is the one device
+/// area there is outside the tests, so every device mapping is recorded in
+/// it, and a page it records is mapped once.
+pub fn device_area() -> Option<&'static mut DeviceArea> {
+    DEVICE_AREA.take()
 }
 
 /// A device range [`plan`] accepted.
@@ -1200,6 +1223,14 @@ mod tests {
             }),
             Err(SpaceError::OutsideMap(new))
         );
+    }
+
+    #[test]
+    fn the_kernels_device_area_is_lent_once_and_whole() {
+        let area = device_area().expect("the first request");
+        assert_eq!(*area, DeviceArea::new());
+        assert_eq!((area.next, area.ranges()), (DEVICE_BASE, 0));
+        assert!(device_area().is_none());
     }
 
     #[test]

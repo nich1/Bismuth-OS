@@ -8,7 +8,8 @@
 //!
 //! Device mappings are never unmapped, and their addresses never reused;
 //! the physical pages each maps are recorded, and no page is mapped twice
-//! (`space::DeviceArea`).
+//! (`space::DeviceArea`, of which the kernel has one, lent once by
+//! `space::device_area`).
 
 use bismuth_handoff::Region;
 use bismuth_paging::Caching;
@@ -114,17 +115,22 @@ impl Registers {
 /// kernel runs (the firmware, whose boot services have ended, among them).
 /// Inside the kernel nothing else maps it, and that needs no promise: the
 /// map of physical memory does not reach it and no other device mapping
-/// covers its pages, since [`map`] refuses both (`space::plan`).
+/// covers its pages, since [`map`] refuses both (`space::plan`) against
+/// the kernel's one device area.
 pub unsafe fn lend_bytes(registers: Registers) -> Option<&'static mut [u8]> {
     let length = usize::try_from(registers.length).ok()?;
     // SAFETY: `map` mapped every page around the `length` bytes from
     // `address`, present, readable, writable and uncached, at addresses of
     // the device area that are handed out once and never unmapped or
     // reused, so the bytes stay mapped for as long as the kernel runs:
-    // `'static`. They are this mapping's alone: the device area records
-    // every physical page it maps, and `map` refused this range if an
-    // earlier mapping covered any of its pages, and refuses any later one
-    // that would; the map of physical memory does not reach them either.
+    // `'static`. They are this mapping's alone: `map` is the one way to a
+    // `Registers` and records every physical page it maps in the device
+    // area it is given, and outside the tests there is one device area,
+    // the kernel's, lent once from its static (`space::device_area`; its
+    // constructor is private), so every mapping made is in that one
+    // record. `map` refused this range if an earlier mapping covered any
+    // of its pages, and refuses any later one that would; the map of
+    // physical memory does not reach them either.
     // The mapping is less than the device area's 512 GiB, far below
     // `isize::MAX`, and does not wrap. `registers` is consumed, so this is
     // the only slice made from it, and by the contract the memory behaves

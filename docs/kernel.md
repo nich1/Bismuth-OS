@@ -320,10 +320,14 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-16,848 bytes, with 256 MiB and with 5 GiB alike, and 16,864 in the
-`fault-read-hole` kernel, a build of its own, since the device area's
-record of what it mapped and the record of the kernel's table frames,
-520 and 264 bytes, joined that frame; before that 16,064, and 16,080 in
+12,944 bytes, with 256 MiB and with 5 GiB alike, and 12,960 in the
+`fault-read-hole` kernel, a build of its own, since the device area, the
+record of the kernel's table frames and what the PCI walk keeps moved
+out of that frame into statics ("Records that live for the whole run");
+before that 16,848, and 16,864 in the `fault-read-hole` kernel, since
+the device area's record of what it mapped and the record of the
+kernel's table frames, 520 and 264 bytes, joined that frame; before that
+16,064, and 16,080 in
 the `fault-read-hole` kernel, since `kernel_main` holds what the
 PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
 before that 12,896 with 256 MiB and with 5 GiB alike, and 12,912 in the
@@ -602,14 +606,17 @@ boot test allows from 16 to 256. The copy costs no static and no stack:
 it lies in the block, 24 bytes a region.
 
 **Where the tracker lives.** In a value `kernel_main` keeps (`Memory`,
-with the copy, the plan and the record of table frames, about 420
-bytes), which lives as long as the kernel because that function never
+with the copy, the plan and a reference to the record of table frames,
+which lives in a static, "Records that live for the whole run"), which
+lives as long as the kernel because that function never
 returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes when it was added; 16,848 now, "The map
-of physical memory"; the record of table frames added 264). When an
+figure (11,280 to 11,424 bytes when it was added; 16,848 with the record
+of table frames inside it, which added 264; 12,944 now that the record
+and the kernel's other two long-lived records are statics, "The map of
+physical memory"). When an
 interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
@@ -700,7 +707,12 @@ A link to a frame further down is followed and skips the frames between;
 the chain then ends with frames left, which is refused the same way. The
 lender (`LeakMemory` in `main.rs`) also refuses any frame outside what
 the tracker covers or in the block (`a frame may not be written at
-...`), a last check should a token ever be wrong. A frame that is not
+...`), a last check should a token ever be wrong. No boot reaches that
+refusal, so the check is a function of its own, `frames::lendable`,
+tested on the development machine at the first and last frame covered
+and the frames either side, and the first and last frame of the block
+and the frames either side; turned off, or moved one frame at any of
+those edges, the tests fail. A frame that is not
 real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
 frame handed out twice is refused when the chain is given it the second
@@ -766,6 +778,112 @@ kernel's, so those two totals differ by design. A dropped firmware
 descriptor of another kind would still go unnoticed. The hand-off
 window's length is the same constant in both (`HANDOFF_PAGES` in
 `elf/src/place.rs`), so it cannot drift.
+
+## Records that live for the whole run
+
+Some of what the kernel builds lives as long as it does: the device area
+with its record of what it mapped ("Device memory"), the record of the
+kernel's table frames ("The kernel's tables in memory", below) and what
+the PCI walk keeps for the drivers ("Reaching a device"). They used to
+be locals of `kernel_main`, which never returns, so they lived long
+enough; but every byte of that function's frame is under every step it
+calls, and the three came to about 3.9 KiB of it, which every `stack=`
+figure carried. They now live in static memory, each in a
+`lend::LendOnce` (`kernel/src/lend.rs`), and `kernel_main`'s frame holds
+a reference to each.
+
+**The place.** A `LendOnce<T>` holds a value and a flag. Its one method,
+`take`, sets the flag with an atomic swap and gives `&mut T` only if the
+flag was clear: the first request gets the value, every later one
+`None`, for as long as the kernel runs; nothing clears the flag or gives
+the loan back. For a static the reference is `&'static mut`. The swap is
+one indivisible read and write, so of all the requests exactly one finds
+the flag clear, whatever runs: a fault or a non-maskable interrupt on
+this processor, or another processor once there are more, gets nothing.
+The file has one `unsafe impl Sync` (sharing the place never shares the
+value, it hands it to one user, so the value must be `Send`) and one
+`unsafe` block (the reference itself, made only after the swap found the
+flag clear), and no hardware code, so `xtask` tests it: the first request
+gets the value stored, a second and a hundredth get nothing, writes
+through the loan reach the value, of sixteen threads asking at once one
+gets it, and neither the place nor the three records' types is `Copy` or
+`Clone` (a test that does not build if one is), so a record cannot be
+copied out of its loan into a second one. The mirror's line and console
+(`kernel/src/mirror.rs`, "The screen") have the same shape, a flag taken
+by a swap and never waited for, but give the flag back after each use;
+its static could become a `LendOnce` lent to the mirror alone, a later
+change. The console's grid (`mirror::GRID`, "The screen") is a static of
+this same shape made by hand, its flag never given back, which could
+move into a `LendOnce` the same way, a later change too.
+
+**The three records.** `space::device_area`, `frames::table_frames` and
+`ecam::kept` each take their record from its private static; `kernel_main`
+asks for all three just after the serial port is set up, before it reads
+the hand-off, and passes the references on as it passed the locals
+before. A second request is not expected anywhere: it prints `BISMUTH
+KERNEL RECORD ERROR: <record> was lent before`, `<record>` being `the
+device area`, `the record of table frames` or `the record of what the
+walk keeps`, and the kernel stops with its failure code (exit code 67
+under the boot test). No boot reaches that line; the second request's
+`None` is tested on the development machine, for the place and for the
+device area and the record of table frames through their own functions.
+
+**What they cost.** A static whose bytes are all zero goes into the
+kernel's zeroed data (`.bss`), which takes pages when the kernel is
+loaded but no bytes of its file; any other goes into its initialised data
+(`.data`), in the file too. The record of table frames (264 bytes, 272
+with its flag) and the walk's record (3,168 bytes, 3,176 with its flag:
+every slot empty, and an empty slot is all zero bytes) are zeroed data.
+The device area is not: its first word, where the next mapping goes,
+starts at the device area's base, `0xFFFF_8080_0000_0000`, so it needs
+that constant, and its 536 bytes with the flag (the 520-byte record of
+mapped ranges and that word) are the kernel's first initialised data.
+Keeping the next address as an offset from the base would make it zero
+too; it was left as it was. The lean kernel file grew by 1,086 bytes,
+from 511,839 to 512,925: 536 of the device area, 320 of code (the
+functions that lend the records and print the error line, less the
+check moved out of the leak test's lender), 168 of read-only data (120
+of them the error line's texts), 8 fewer of padding between segments, and 64 and 6
+for the new section's header and name; its loaded pages from 141 to 142,
+the writable segment's 3,448 more bytes of zeroed data and 536 of
+initialised data taking it into one more page.
+
+**What the stack gained.** In the debug kernel the boot test runs, every
+`stack=` figure came down by 3,904 bytes: the proof's from 16,848 to
+12,944 (16,864 to 12,960 in the `fault-read-hole` kernel), the timer's
+from 15,360 to 15,392 down to 11,456 to 11,488, the walk's from 21,272
+to 17,368 (21,288 to 17,384), with 256 MiB and with 5 GiB alike. The
+three records are 3,960 bytes (528, 264 and 3,168); the 56 the frame
+did not lose are, by the count of what it holds now and not read from
+the compiled code, the references (three locals and one inside
+`Memory`, which shrank by 256 bytes) and the debug build's slots for the
+three answers before they are checked.
+
+**Exactly one device area.** The soundness of `device::lend_bytes`, and
+of every register access, rests on no physical page being mapped twice,
+which the device area's record of what it mapped enforces only if every
+device mapping is recorded in the same one. `DeviceArea`'s constructor
+is now private outside the tests (`DeviceArea::new` exists only under
+`cfg(test)`, for the tests' own areas, the screen's among them), so the
+static's value is the one device area the kernel can have, and
+`device_area` lends it once. A second could be had only by changing
+`space.rs` itself. The other two records need no such guard: a second
+record of table frames or a second walk's record would start empty, and
+the tokens and the bus mappings they keep (`frames::Frame`,
+`device::Registers`) are neither `Copy` nor `Clone` and made once each,
+so no two records can hold the same one; their constructors stay
+public.
+
+**The fault path.** No fault-time code touches any of the three records:
+the fault report (`vectors::report`) writes to the serial port, which
+hands the text to the mirror; the timer's handler touches only atomics
+and the end-of-interrupt register; the panic handler only the serial
+port. None asks for a record, and should one ever do so it would find
+the flag set (the three are taken before anything else can fault but
+the processor's own tables) and get nothing, so it could not reach a
+record that `kernel_main`'s code is in the middle of using. A fault while
+a record is being taken interrupts either before the swap, when nothing
+has been lent, or after it, when the loan is made.
 
 ## The kernel's own address tables
 
@@ -915,7 +1033,8 @@ as `&mut [u64; 512]`, by address. `physical::OwnTables` gives it frames
 from the tracker and lends each table through the map, as words of
 usable memory (`Physical::usable_words`, which refuses anything not
 usable inside the reach), but only a frame the record of the kernel's
-table frames holds (`frames::TableFrames`, kept in `Memory`). A table
+table frames holds (`frames::TableFrames`, a static lent once by
+`frames::table_frames` and reached through `Memory`). A table
 stays in use for as long as the kernel runs, so the record keeps each
 table frame's token for good: `OwnTables` puts the token of every frame
 it takes into the record before the library has the address, and
@@ -989,7 +1108,10 @@ anything is mapped; a range is never mapped and then forgotten. Whole
 pages are recorded, so two devices whose registers share a page cannot
 both be mapped; a driver needing both would share the one mapping.
 `space::commit` records a plan only if it still fits: one made before
-another was committed is refused, changing nothing.
+another was committed is refused, changing nothing. All of this holds
+only if every mapping is recorded in the same area, and there is one:
+the kernel's, lent once by `space::device_area`, its constructor private
+outside the tests ("Records that live for the whole run").
 
 **Uncached.** A 4 KiB page's entry picks its memory type with three
 bits, write-through (PWT, bit 3), cache-disable (PCD, bit 4) and PAT
@@ -1457,7 +1579,7 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=15360`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11456`
 
 the clock, the measured rate after the divisor, how many measurements
 were taken, how many of them were set aside for a wide bracket and
@@ -1480,8 +1602,11 @@ bytes). At its deepest over the boot test's scenarios, 15,472 in the
 `screen-scroll` kernel (112 bytes more than the normal kernel, as on its
 `PHYSICAL MAP` and `PCI WALK` lines, 16,960 and 21,384, so most likely
 `kernel_main`'s frame; not looked into further; 15,392 with
-`fault-interrupts-on`), that leaves 912 bytes under the boot test's
-bound of 16 KiB.
+`fault-interrupts-on`), that left 912 bytes under the boot test's
+bound of 16 KiB. The three records then moved out of that frame into
+statics ("Records that live for the whole run"), and it came down to
+11,456, 11,568 at its deepest in the `screen-scroll` kernel (11,488
+with `fault-interrupts-on`): 4,816 bytes under the bound.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1617,7 +1742,8 @@ handler does not unwind (the kernel aborts on a panic) and touches only
 atomics and the end-of-interrupt register, whose address is stored once,
 before interrupts are turned on, from the controller's checked mapping,
 which is never unmapped. The state it touches is atomic statics; the
-frame tracker and the device area stay in `kernel_main`.
+frame tracker stays in `kernel_main`, and the device area in a static
+lent once to it ("Records that live for the whole run").
 
 **How deep it goes.** The processor's frame, 40 bytes (the processor
 aligns the stack pointer down to 16 bytes first, which can add 8); the
@@ -1627,11 +1753,14 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 15,360 to 15,392 bytes from the stack's top
-over the boot test's scenarios, and 15,472 in the `screen-scroll` kernel
-(14,576 to 14,608, and 14,688 in the `screen-scroll` kernel, before the
-records of device mappings and table frames, 784 bytes, joined
-`kernel_main`'s frame; 11,408 to 11,440 before `kernel_main`
+on the `TIMER` line, from 11,456 to 11,488 bytes from the stack's top
+over the boot test's scenarios, and 11,568 in the `screen-scroll` kernel
+(15,360 to 15,392, and 15,472 in the `screen-scroll` kernel, before the
+device area, the record of table frames and the walk's record, 3,904
+bytes of the frame, moved into statics; 14,576 to 14,608, and 14,688 in
+the `screen-scroll` kernel, before the records of device mappings and
+table frames, 784 bytes, joined `kernel_main`'s frame; 11,408 to 11,440
+before `kernel_main`
 held the walk's record; 10,656 to 10,688 before the ACPI reading
 came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
 752 bytes; 10,400 to 10,432 before the screen's
@@ -1867,7 +1996,7 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=21272`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17368`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
@@ -1893,7 +2022,7 @@ kernel's lines hold 256 (`acpi::Line`).
 lines of 256 bytes, the 256-bit set of buses reached with the last bus
 each may lead to (256 bytes); each function is printed as it is read,
 and what is kept of it, with each bus's mapping, goes into the record
-`kernel_main` holds ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
+lent to `kernel_main` ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
 a bus: `Ecam::map_bus` held both the table builder's reader
 (`physical::OwnTables`) and the lookup's (`physical::Tables`), each with
 a 4 KiB buffer, about 9 KiB of frame, and called the builder's
@@ -1914,7 +2043,9 @@ more, 752 of them `kernel_main`'s larger frame; with the record of what
 the walk keeps in `kernel_main`'s frame too, 20,520, and 20,536 in the
 `fault-read-hole` kernel; with the records of device mappings and table
 frames in that frame as well, 21,272, and 21,288 in the
-`fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+`fault-read-hole` kernel; with all three records moved out of it into
+statics ("Records that live for the whole run"), 17,368, and 17,384 in
+the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
@@ -1986,14 +2117,16 @@ called once from `kernel_main` after the walk and before the screen.
 
 **What the walk keeps.** The walk used to print each function and drop
 each bus's mapping once it moved on. It now keeps, in a record that
-`kernel_main` holds for as long as the kernel runs (`found::Kept`), every
+lives for as long as the kernel runs (`found::Kept`, in a static lent once
+to `kernel_main` by `ecam::kept`: "Records that live for the whole run"), every
 function it found and followed, with where it is, its vendor and device
 IDs and its class, and the mapping (`device::Registers`) of every bus it
 walked, so a driver reaches a function's configuration space again
 through its bus's mapping, without mapping the bus a second time: the
 device area never gives addresses back, and each bus is 1 MiB of it. The
 record needs no heap: it holds the first 64 functions and the first 32
-buses' mappings, about 3.1 KiB in `kernel_main`'s frame. Past either
+buses' mappings, about 3.1 KiB (3,168 bytes), zeroed static data, no
+longer in `kernel_main`'s frame. Past either
 bound the walk goes on as before, printing every function, and what is
 past it is not kept: a function past the 64th is not in the record, and a
 bus mapped past the 32nd is read while the walk is on it and then no
