@@ -2090,7 +2090,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
             DEFAULT_FUNCTIONS[0],
             DEFAULT_FUNCTIONS[1],
             "0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00",
-            "HOST 0000:00:09.0 is another host bridge; the buses it roots are not walked",
+            "HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked",
             DEFAULT_FUNCTIONS[2],
             DEFAULT_FUNCTIONS[3],
             DEFAULT_FUNCTIONS[4],
@@ -3842,7 +3842,7 @@ mod tests {
         );
         assert_eq!(
             host.lines[21],
-            "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; the buses it roots \
+            "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots \
              are not walked"
         );
         assert_eq!(

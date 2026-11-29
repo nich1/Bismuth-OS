@@ -1015,7 +1015,7 @@ does not walk those buses, and says so: for every host bridge (base
 class 06, subclass 00) on an entry's first bus after the first one
 there, it prints, after that function's own line,
 
-`BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; the buses it roots are not walked`
+`BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`
 
 and counts it on the walk's line (`hosts=`). On some machines several
 functions on bus 0 have class 06 00 and root nothing; the line says

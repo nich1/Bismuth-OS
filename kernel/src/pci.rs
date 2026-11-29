@@ -582,11 +582,13 @@ pub fn skipped_line(function: &Function, skip: Skip) -> Line {
     line
 }
 
-/// `BISMUTH KERNEL PCI HOST <ssss:bb:dd.f> is another host bridge; the
-/// buses it roots are not walked` ([`Event::Host`]).
+/// `BISMUTH KERNEL PCI HOST <ssss:bb:dd.f> is another host bridge; any
+/// buses it roots are not walked` ([`Event::Host`]). Some machines have
+/// several such functions that root nothing, so the line does not claim
+/// there are such buses.
 pub fn host_line(at: Location) -> Line {
     let mut line = Line::new("BISMUTH KERNEL PCI HOST ");
-    push_location(&mut line, at).push(" is another host bridge; the buses it roots are not walked");
+    push_location(&mut line, at).push(" is another host bridge; any buses it roots are not walked");
     line
 }
 
@@ -1084,7 +1086,7 @@ mod tests {
             [
                 "BISMUTH KERNEL PCI 0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 \
                  header=0x00",
-                "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; the buses it \
+                "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it \
                  roots are not walked",
             ]
         );
