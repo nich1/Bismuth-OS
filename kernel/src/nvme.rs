@@ -313,10 +313,12 @@ pub enum ResetError {
         limit_ms: u64,
         wrote: bool,
     },
-    /// Ready cleared, but CSTS, `csts`, has fatal status (CFS) set: after
-    /// CC was written (`wrote`), or, with EN found 0 and nothing written,
-    /// as found.
-    Fatal { csts: u32, wrote: bool },
+    /// Ready cleared, but CSTS as the wait last read it, `csts`, has fatal
+    /// status (CFS) set: after CC was written (`wrote`), or, with EN found
+    /// 0 and nothing written, in a controller found disabled or at the end
+    /// of a reset found under way. `found` is CSTS as first read, which
+    /// says which, and whether fatal status was set already.
+    Fatal { csts: u32, found: u32, wrote: bool },
 }
 
 impl From<DeviceError> for ResetError {
@@ -385,6 +387,7 @@ pub fn reset(
     if ControllerStatus::read(last).fatal {
         return Err(ResetError::Fatal {
             csts: last,
+            found: csts,
             wrote: enabled,
         });
     }
@@ -510,10 +513,19 @@ pub fn reset_line(taken: &Taken) -> Line {
     let mut line = Line::new("BISMUTH KERNEL NVME RESET ERROR: ");
     pci::push_location(&mut line, taken.at).push(" ");
     match taken.reset {
-        Ok(reset) => {
+        // The kernel's own reset; one found under way; or none needed.
+        Ok(reset) if reset.wrote => {
             line.push("disabled in ")
                 .push_decimal(reset.waited_us)
                 .push("us");
+        }
+        Ok(reset) if ControllerStatus::read(reset.was_csts).ready => {
+            line.push("a reset found under way done in ")
+                .push_decimal(reset.waited_us)
+                .push("us");
+        }
+        Ok(_) => {
+            line.push("found disabled");
         }
         Err(error) => push_reset_reason(&mut line, error),
     }
@@ -597,13 +609,22 @@ fn push_reset_reason(line: &mut Line, error: ResetError) {
                 .push(" ms, CC not written: csts=")
                 .push_hex(csts.into());
         }
-        ResetError::Fatal { csts, wrote: true } => {
-            line.push("fatal status still set after CC was written: csts=")
-                .push_hex(csts.into());
-        }
-        ResetError::Fatal { csts, wrote: false } => {
-            line.push("found disabled with fatal status set, CC not written: csts=")
-                .push_hex(csts.into());
+        ResetError::Fatal { csts, found, wrote } => {
+            let found = ControllerStatus::read(found);
+            line.push(match (wrote, found.ready, found.fatal) {
+                (true, _, true) => "fatal status still set after CC was written: csts=",
+                (true, _, false) => "fatal status set after CC was written: csts=",
+                (false, true, _) => {
+                    "a reset found under way ended with fatal status set, CC not written: csts="
+                }
+                (false, false, true) => {
+                    "found disabled with fatal status set, CC not written: csts="
+                }
+                (false, false, false) => {
+                    "found disabled, then fatal status set, CC not written: csts="
+                }
+            })
+            .push_hex(csts.into());
         }
     }
 }
@@ -925,7 +946,8 @@ mod tests {
         /// The script starts only once CC has been written.
         after_write: bool,
         takes: bool,
-        refuse_write: bool,
+        /// How a write is refused, if it is.
+        refuse_write: Option<DeviceError>,
         /// A register whose reads are refused.
         refuse_read: Option<u64>,
         log: Vec<(char, u64, u32)>,
@@ -939,7 +961,7 @@ mod tests {
             script: script.iter().copied().collect(),
             after_write: true,
             takes: true,
-            refuse_write: false,
+            refuse_write: None,
             refuse_read: None,
             log: Vec::new(),
         }
@@ -988,8 +1010,8 @@ mod tests {
         }
 
         fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
-            if self.refuse_write {
-                return Err(DeviceError::Register(offset));
+            if let Some(error) = self.refuse_write {
+                return Err(error);
             }
             assert_eq!(offset, 0x14, "only CC is written");
             self.log.push(('w', offset, value));
@@ -1188,15 +1210,42 @@ mod tests {
 
     #[test]
     fn fatal_status_after_the_reset_is_an_error() {
-        // Fatal status appears during the wait, and stays once ready clears.
+        // Fatal status appears during the wait, and stays once ready
+        // clears: not set as found.
         let mut fake = resetting(ENABLED, 1, &[1, 3, 2]);
         assert_eq!(
             super::reset(&mut fake, QEMU_CAP, &ticking(100)),
             Err(ResetError::Fatal {
                 csts: 2,
+                found: 1,
                 wrote: true
             })
         );
+        // Set as found, and still set once ready clears.
+        let mut fake = resetting(ENABLED, 3, &[3, 2]);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::Fatal {
+                csts: 2,
+                found: 3,
+                wrote: true
+            })
+        );
+        // A reset found under way (EN 0, RDY 1) that ends with fatal status
+        // set: nothing written.
+        let mut fake = Resetting {
+            after_write: false,
+            ..resetting(DISABLED, 1, &[1, 1, 2])
+        };
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::Fatal {
+                csts: 2,
+                found: 1,
+                wrote: false
+            })
+        );
+        assert!(fake.writes().is_empty());
         // Fatal status the firmware left, which the reset clears (NVM
         // Express 1.4, 10.5: the host resets the controller): no error.
         let mut fake = resetting(ENABLED, 3, &[3, 0]);
@@ -1218,6 +1267,7 @@ mod tests {
             super::reset(&mut fake, QEMU_CAP, &ticking(100)),
             Err(ResetError::Fatal {
                 csts: 2,
+                found: 2,
                 wrote: false
             })
         );
@@ -1239,7 +1289,7 @@ mod tests {
         assert_eq!(fake.status_reads(), 1);
         // A refused write is the kernel's own fault.
         let mut fake = resetting(ENABLED, 1, &[0]);
-        fake.refuse_write = true;
+        fake.refuse_write = Some(DeviceError::Register(0x14));
         assert_eq!(
             super::reset(&mut fake, QEMU_CAP, &ticking(100)),
             Err(ResetError::Write(DeviceError::Register(0x14)))
@@ -1346,6 +1396,7 @@ mod tests {
             (
                 Err(ResetError::Fatal {
                     csts: 2,
+                    found: 3,
                     wrote: true,
                 }),
                 off,
@@ -1355,11 +1406,42 @@ mod tests {
             (
                 Err(ResetError::Fatal {
                     csts: 2,
+                    found: 1,
+                    wrote: true,
+                }),
+                off,
+                "fatal status set after CC was written: csts=0x2; bus mastering turned off: \
+                 command=0x3",
+            ),
+            (
+                Err(ResetError::Fatal {
+                    csts: 2,
+                    found: 2,
                     wrote: false,
                 }),
                 off,
                 "found disabled with fatal status set, CC not written: csts=0x2; bus mastering \
                  turned off: command=0x3",
+            ),
+            (
+                Err(ResetError::Fatal {
+                    csts: 2,
+                    found: 0,
+                    wrote: false,
+                }),
+                off,
+                "found disabled, then fatal status set, CC not written: csts=0x2; bus mastering \
+                 turned off: command=0x3",
+            ),
+            (
+                Err(ResetError::Fatal {
+                    csts: 2,
+                    found: 1,
+                    wrote: false,
+                }),
+                off,
+                "a reset found under way ended with fatal status set, CC not written: csts=0x2; \
+                 bus mastering turned off: command=0x3",
             ),
             (
                 Err(ResetError::NotTaken {
@@ -1448,13 +1530,50 @@ mod tests {
                 limit_ms: 127_500,
                 wrote: false,
             }),
+            // Each wording of fatal status: as found 3 (ready and fatal), 1,
+            // 2 and 0.
             Err(ResetError::Fatal {
                 csts: u32::MAX,
+                found: 3,
                 wrote: true,
             }),
             Err(ResetError::Fatal {
                 csts: u32::MAX,
+                found: 1,
+                wrote: true,
+            }),
+            Err(ResetError::Fatal {
+                csts: u32::MAX,
+                found: 1,
                 wrote: false,
+            }),
+            Err(ResetError::Fatal {
+                csts: u32::MAX,
+                found: 2,
+                wrote: false,
+            }),
+            Err(ResetError::Fatal {
+                csts: u32::MAX,
+                found: 0,
+                wrote: false,
+            }),
+            // A good reset with nothing written: one found under way, and
+            // one found disabled.
+            Ok(Reset {
+                was_cc: 0,
+                was_csts: 1,
+                wrote: false,
+                cc: 0,
+                csts: 0,
+                waited_us: u64::MAX,
+            }),
+            Ok(Reset {
+                was_cc: 0,
+                was_csts: 0,
+                wrote: false,
+                cc: 0,
+                csts: 0,
+                waited_us: u64::MAX,
             }),
             Err(ResetError::Read(DeviceError::Register(u64::MAX))),
             Err(ResetError::Write(DeviceError::Register(u64::MAX))),
@@ -1689,12 +1808,21 @@ mod tests {
             ),
             (
                 Resetting {
-                    refuse_write: true,
+                    refuse_write: Some(DeviceError::Register(0x14)),
                     ..resetting(ENABLED, 1, &[0])
                 },
                 100,
                 ResetError::Write(DeviceError::Register(0x14)),
                 "CC may not be written: the register may not be written at 0x14",
+            ),
+            (
+                Resetting {
+                    refuse_write: Some(DeviceError::Unaligned(0xC0_0000_0016)),
+                    ..resetting(ENABLED, 1, &[0])
+                },
+                100,
+                ResetError::Write(DeviceError::Unaligned(0xC0_0000_0016)),
+                "CC may not be written: the register is not 4-byte aligned at 0xc000000016",
             ),
             (
                 resetting(ENABLED, 1, &[]),
@@ -1705,6 +1833,16 @@ mod tests {
                 },
                 "CC written; the clock failed: the reference clock stopped: it read the same \
                  100000 times in a row",
+            ),
+            (
+                resetting(DISABLED, 1, &[]),
+                0,
+                ResetError::Clock {
+                    error: stopped,
+                    wrote: false,
+                },
+                "the clock failed: the reference clock stopped: it read the same 100000 times \
+                 in a row",
             ),
             (
                 never_ready,
@@ -1752,6 +1890,17 @@ mod tests {
                 100,
                 ResetError::Fatal {
                     csts: 2,
+                    found: 1,
+                    wrote: true,
+                },
+                "fatal status set after CC was written: csts=0x2",
+            ),
+            (
+                resetting(ENABLED, 3, &[2]),
+                100,
+                ResetError::Fatal {
+                    csts: 2,
+                    found: 3,
                     wrote: true,
                 },
                 "fatal status still set after CC was written: csts=0x2",
@@ -1761,9 +1910,36 @@ mod tests {
                 100,
                 ResetError::Fatal {
                     csts: 2,
+                    found: 2,
                     wrote: false,
                 },
                 "found disabled with fatal status set, CC not written: csts=0x2",
+            ),
+            (
+                Resetting {
+                    after_write: false,
+                    ..resetting(DISABLED, 0, &[0, 2])
+                },
+                100,
+                ResetError::Fatal {
+                    csts: 2,
+                    found: 0,
+                    wrote: false,
+                },
+                "found disabled, then fatal status set, CC not written: csts=0x2",
+            ),
+            (
+                Resetting {
+                    after_write: false,
+                    ..resetting(DISABLED, 1, &[1, 2])
+                },
+                100,
+                ResetError::Fatal {
+                    csts: 2,
+                    found: 1,
+                    wrote: false,
+                },
+                "a reset found under way ended with fatal status set, CC not written: csts=0x2",
             ),
         ] {
             let mut function = function(0x0007);
@@ -1895,5 +2071,84 @@ mod tests {
             assert!(taken.master.is_err(), "{text}");
             assert_eq!(reset_line(&taken).as_str(), format!("{start}{text}"));
         }
+    }
+
+    #[test]
+    fn the_reset_part_says_what_was_found_and_what_was_done() {
+        let start = "BISMUTH KERNEL NVME RESET ERROR: 0000:00:05.0 ";
+        let off = "; bus mastering turned off: command=0x3";
+        let stuck = "; turning bus mastering off: bus mastering did not turn off: the command \
+                     register reads 0x7";
+        let before = |fake: Resetting| Resetting {
+            after_write: false,
+            ..fake
+        };
+        let mut wrong = Vec::new();
+        for (mut fake, takes, text) in [
+            // Fatal status after the write: "still" only if it was set as
+            // found.
+            (
+                resetting(ENABLED, 3, &[2]),
+                true,
+                format!("fatal status still set after CC was written: csts=0x2{off}"),
+            ),
+            (
+                resetting(ENABLED, 1, &[2]),
+                true,
+                format!("fatal status set after CC was written: csts=0x2{off}"),
+            ),
+            // Nothing written: found disabled with it set, found disabled
+            // and it set at the wait's read, or a reset found under way.
+            (
+                resetting(DISABLED, 2, &[]),
+                true,
+                format!("found disabled with fatal status set, CC not written: csts=0x2{off}"),
+            ),
+            (
+                before(resetting(DISABLED, 0, &[0, 2])),
+                true,
+                format!("found disabled, then fatal status set, CC not written: csts=0x2{off}"),
+            ),
+            (
+                before(resetting(DISABLED, 1, &[1, 2])),
+                true,
+                format!(
+                    "a reset found under way ended with fatal status set, CC not written: \
+                     csts=0x2{off}"
+                ),
+            ),
+            // A good reset, bus mastering then not turning off: the kernel's
+            // own reset, a controller found disabled (no wait needed), a
+            // reset found under way and waited for.
+            (
+                resetting(ENABLED, 1, &[0]),
+                false,
+                format!("disabled in 1us{stuck}"),
+            ),
+            (
+                resetting(DISABLED, 0, &[]),
+                false,
+                format!("found disabled{stuck}"),
+            ),
+            (
+                before(resetting(DISABLED, 1, &[1, 1, 0])),
+                false,
+                format!("a reset found under way done in 2us{stuck}"),
+            ),
+        ] {
+            let mut function = Function {
+                takes,
+                ..function(0x0007)
+            };
+            let (taken, _) = take_logged(&mut fake, &mut function, &ticking(100));
+            let line = reset_line(&taken);
+            if line.as_str() != format!("{start}{text}") {
+                wrong.push(format!(
+                    "printed {}\n   wanted {start}{text}",
+                    line.as_str()
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 }

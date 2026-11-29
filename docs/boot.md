@@ -396,7 +396,10 @@ relies on all of it, and must not rely on anything not listed.
   Its segment descriptor table was found in runtime-services data under
   QEMU's firmware; another firmware may keep it elsewhere. Boot services
   have ended, so boot-services code and data are the system's to take
-  back, but the processor still reads all of it.
+  back, but the processor still reads all of it, and a device the
+  firmware left able to reach memory may still be using it
+  (`docs/kernel.md`, "What the firmware leaves, and what the reset
+  leaves").
   The kernel must not reuse it until it runs on tables of its own and has
   loaded descriptor and interrupt tables of its own. The kernel's
   segments, its stack, the frames of the new tables (the map of physical

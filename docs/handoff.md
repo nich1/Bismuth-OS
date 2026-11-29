@@ -344,7 +344,10 @@ loaded"), and once its frame tracker is set up it switches to a top-level
 address table of its own, which keeps only the boot stage's entries 256
 and 511 (`docs/kernel.md`, "The kernel's own address tables"). From then
 on nothing references the firmware's lower-half tables or its interrupt
-table any more, but that memory is not reclaimed yet. The reader borrows the window's bytes, which are loader
+table any more, but that memory is not reclaimed yet, and a device the
+firmware left able to reach memory may still be using it
+(`docs/kernel.md`, "What the firmware leaves, and what the reset
+leaves"). The reader borrows the window's bytes, which are loader
 memory, so the kernel copies the regions out (into its frame tracker's
 block) before it could reuse loader memory. The kernel does allocate,
 from usable memory only: the tracker's block, the frames of its own

@@ -1402,7 +1402,7 @@ the timer also end at their reference time. The bounds as they stand:
 | Each of the calibration's measurements, at most 5 | 10 ms | 200,000 | the same | the same, in under a second |
 | The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
 | The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
-| The NVMe controller becoming ready, when found enabled and not ready | CAP.TO × 500 ms: `enabled but not ready within <n> ms` | CAP.TO × 10,000,000: 150,000,000 for QEMU's 15, 2,550,000,000 for the largest, 255 | `the clock failed: the reference clock stopped: ...` | `the clock failed: a wait reached its bound of <n> turns`, about 9 minutes, or 2.5 hours |
+| The NVMe controller becoming ready, when found enabled and not ready | CAP.TO × 500 ms: `enabled but not ready within <n> ms` | CAP.TO × 10,000,000: 150,000,000 for QEMU's 15, 2,550,000,000 for the largest, 255 | `the clock failed: the reference clock stopped: ...` | `the clock failed: a wait reached its bound of <n> turns`, about 11.5 minutes, or 3.3 hours, at the 4.6 µs a turn measured |
 | The NVMe controller's ready clearing, after CC is written or in a reset found under way | CAP.TO × 500 ms: `still ready <n> ms after CC was written`, `a reset found under way not done within <n> ms` | the same | the same, after `CC written; the clock failed: ` if CC was written | the same |
 
 The two NVMe waits (`nvme::reset`, "Resetting it" in "Reaching a
@@ -1412,8 +1412,11 @@ bound is worked out as every other: the time over 50 ns, so CAP.TO ×
 500,000,000 ns over 50 is CAP.TO × 10,000,000 turns. For a clock that
 creeps that is long. At the 3.6 µs a turn measured below for a turn that
 reads the HPET alone, 150,000,000 turns come to 540 s, about 9 minutes,
-and 2,550,000,000 to 9,180 s, about 2.5 hours; a turn of these waits
-also reads CSTS, so it costs more and the wait lasts longer still. A
+and 2,550,000,000 to 9,180 s, about 2.55 hours; but a turn of these waits
+also reads CSTS, and the verifier measured one at about 4.6 µs under
+QEMU on a loaded host (CSTS held at RDY 1 for 10,000 reads by a
+temporary change, `waited=46438us`), which makes them about 690 s,
+11.5 minutes, and 11,730 s, about 3.3 hours. A
 controller found enabled and not ready meets both waits, one after the
 other, so twice that. The kernel carries on after either, with its line,
 but a boot held for hours is in effect a boot that hangs. A tighter
@@ -2165,14 +2168,16 @@ after the controller's line:
 CC.EN and CSTS.RDY as found; whether CC was written; CC.EN as read back
 and CSTS.RDY and CSTS.CFS as the wait last read them; the time from the
 wait's first reading of the clock, just after CC is read back (with
-nothing written, just after CSTS is first read), to the turn whose read
-saw RDY 0, rounded up to whole microseconds; bus mastering as found and
-as left; and the command register as read back. Under QEMU the figure
-was 60 and 63 us on the two boots read (the boot test's and the
-monitor's below): of the order of one turn of the wait, two reads of the
-HPET and one of CSTS under emulation, so the controller was very likely
-disabled by the first read; how many reads it took is not on the line
-and was not checked. The boot test holds the figure from above only
+nothing written, just after CSTS is first read), to the reading of the
+clock that begins the turn whose read of CSTS saw RDY 0, rounded up to
+whole microseconds (`timing::wait` reads the clock first on each turn,
+then asks the controller); bus mastering as found and as left; and the
+command register as read back. Under QEMU the figure was 60 and 63 us on
+the two boots read (the boot test's and the monitor's below). If the
+first read of CSTS saw RDY 0, the figure spans two readings of the HPET
+one after the other and no read of CSTS, which under emulation is of
+that order, so the controller was very likely disabled by the first
+read; how many reads it took is not on the line and was not checked. The boot test holds the figure from above only
 to the controller's own bound, 7,500,000 us, which the kernel enforces
 itself: a slower or busier host makes the figure larger, never the
 outcome different. From below it is held to 1 us: rounded up, any tick
@@ -2265,17 +2270,25 @@ registers may not be read: ` and the refusal. Each is tested on the
 development machine; QEMU's machines give none. A mapping that fails part
 way may have taken table frames, which the screen's line, after, counts
 in use as they are. A failure here also means no reset is tried: the
-controller and its bus mastering stay as the firmware left them, and the
-rule of the paragraph above stands. The reset's error line
+controller and its bus mastering stay as the firmware left them, so
+boot-services memory must still not be given out. The reset's error line
 is `BISMUTH KERNEL NVME RESET ERROR: <ssss:bb:dd.f> `, what came of the
-reset, `; ` and what came of bus mastering. Of the reset, `disabled in
-<n>us` if it went well, or one of: `still ready <n> ms after CC was
+reset, `; ` and what came of bus mastering. Of the reset, if it went
+well, `disabled in <n>us` after the kernel's own reset, `found disabled`
+when EN and RDY were found 0 (nothing written, nothing waited for), or
+`a reset found under way done in <n>us` when EN was found 0 and RDY 1;
+otherwise one of: `still ready <n> ms after CC was
 written: csts=<value>` (the wait after the kernel's own reset reached
 CAP.TO), `a reset found under way not done within <n> ms, CC not
 written: csts=<value>` (EN found 0 and RDY 1, and the wait for that
 reset reached CAP.TO), `fatal status still set after CC was written:
-csts=<value>` or, with EN found 0, `found disabled with fatal status
-set, CC not written: csts=<value>`, `CC reads <value> after <value> was written:
+csts=<value>` (fatal status set when found) or `fatal status set after
+CC was written: csts=<value>` (not set when found); with EN found 0,
+`found disabled with fatal status set, CC not written: csts=<value>`,
+`found disabled, then fatal status set, CC not written: csts=<value>`
+(RDY found 0, fatal status not set when found but set at the wait's
+read) or `a reset found under way ended with fatal status set, CC not
+written: csts=<value>` (RDY found 1); `CC reads <value> after <value> was written:
 the reset did not take`, `enabled but not ready within <n> ms, so not
 reset: csts=<value>`, `a register may not be read: ` and the refusal,
 `CC may not be written: ` and `the register may not be written at
@@ -2292,8 +2305,9 @@ over a fake controller, a fake clock and a fake function; QEMU's
 machines give none. So is the order `nvme::take` keeps, which
 `kernel/src/storage.rs` only wires to the hardware: every access of the
 reset before the first to the command register, bus mastering turned
-off after each way the reset can fail, and the wait's timeout the one in
-the CAP read from the controller.
+off after each way the reset can fail (every `ResetError` and each value
+of its `wrote`), and the wait's timeout the one in the CAP read from the
+controller.
 
 **Where the rules come from.** PCI Local Bus Specification 3.0, chapter
 6, "Configuration Space": "Configuration Space Organization" for the
