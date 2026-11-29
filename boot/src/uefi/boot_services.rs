@@ -34,7 +34,7 @@ const PAGE_SIZE: usize = 4096;
 /// up. An interface opened this way need not be closed.
 const GET_PROTOCOL: u32 = 0x0000_0002;
 
-/// The start of `EFI_BOOT_SERVICES` (section 4.4), up to `OpenProtocol`.
+/// The start of `EFI_BOOT_SERVICES` (section 4.4), up to `LocateProtocol`.
 /// Entries this stage does not call are kept as plain words so the offsets
 /// stay right. Function pointers are `Option` so a null one can be refused.
 #[repr(C)]
@@ -88,6 +88,19 @@ pub(super) struct Table {
             attributes: u32,
         ) -> Status,
     >,
+    /// `CloseProtocol`, `OpenProtocolInformation`, `ProtocolsPerHandle`,
+    /// `LocateHandleBuffer` (33 to 36).
+    _before_locate_protocol: [usize; 4],
+    /// Section 7.3, `LocateProtocol()`: the protocol's GUID, an optional
+    /// registration key (null here), and the place for the first interface
+    /// the firmware finds. Entry 37.
+    locate_protocol: Option<
+        unsafe extern "efiapi" fn(
+            protocol: *const Guid,
+            registration: *mut c_void,
+            interface: *mut *mut c_void,
+        ) -> Status,
+    >,
 }
 
 /// Section 7.2, `GetMemoryMap()`.
@@ -112,6 +125,7 @@ const _: () = {
     assert!(offset_of!(Table, allocate_pool) == 24 + 8 * 5);
     assert!(offset_of!(Table, exit_boot_services) == 24 + 8 * 26);
     assert!(offset_of!(Table, open_protocol) == 24 + 8 * 32);
+    assert!(offset_of!(Table, locate_protocol) == 24 + 8 * 37);
 };
 
 /// The firmware's boot services, usable while they are running, and the
@@ -382,6 +396,26 @@ impl BootServices {
             return Err(Failure::Firmware(step, status));
         }
         NonNull::new(interface.cast()).ok_or(Failure::NoInterface(step))
+    }
+
+    /// Finds the first interface of protocol `guid` the firmware has, on
+    /// whatever handle, with `LocateProtocol()`. Fails with its status, or
+    /// `None` if the table has no such entry or the interface is null.
+    ///
+    /// # Safety
+    ///
+    /// `guid` must name a protocol whose interface has the layout `T`.
+    pub(super) unsafe fn locate<T>(&self, guid: &Guid) -> Result<NonNull<T>, Option<Status>> {
+        let locate_protocol = self.table().locate_protocol.ok_or(None)?;
+        let mut interface = ptr::null_mut();
+        // SAFETY: the function comes from the checked table and boot
+        // services are running; `guid` and `interface` are valid for the
+        // call, and a null registration asks for any instance (section 7.3).
+        let status = unsafe { locate_protocol(guid, ptr::null_mut(), &mut interface) };
+        if status != SUCCESS {
+            return Err(Some(status));
+        }
+        NonNull::new(interface.cast()).ok_or(None)
     }
 }
 

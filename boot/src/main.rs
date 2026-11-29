@@ -15,6 +15,7 @@
 #![no_main]
 
 mod cpu;
+mod display;
 mod handoff;
 mod leave;
 mod load;
@@ -146,6 +147,20 @@ pub unsafe extern "efiapi" fn efi_main(
         }
     }
 
+    // The firmware's display, while boot services still run: what its
+    // Graphics Output Protocol reports of the current mode, which is left
+    // as it is. None is not a failure: the kernel then prints on the serial
+    // port only.
+    let display = match (&placed, &boot_services) {
+        (Some((_, Ok(_))), Some(boot_services)) => {
+            let found = uefi::find_display(boot_services);
+            serial.write_str(report::display_line(&found).as_str());
+            serial.write_str("\n");
+            found.display()
+        }
+        _ => None,
+    };
+
     // Leaving the firmware, once everything that allocates is done (the
     // kernel's pages, its tables, its stack and the hand-off pages: any
     // allocation changes the map key) and the firmware's console has
@@ -202,6 +217,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 segments.chain(own),
                 map,
                 acpi_root,
+                display,
                 left.space,
                 placed.handoff,
             );

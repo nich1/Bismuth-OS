@@ -12,8 +12,10 @@
 //! interrupt controller into its device area, runs its leak test, sets up
 //! the interrupt controllers, calibrates its timer and takes ten timer
 //! interrupts, finds the MCFG among the ACPI tables and walks the PCI
-//! buses it describes, printing a line for each function found, then one
-//! more line on the serial port, and stops.
+//! buses it describes, printing a line for each function found, then, if
+//! the boot stage found a screen, maps its frame buffer, replays the lines
+//! printed so far onto it and draws every later line there as well as on
+//! the serial port, then prints one more line, and stops.
 
 #![no_std]
 #![no_main]
@@ -29,10 +31,12 @@ mod fault;
 mod frames;
 mod handoff;
 mod load;
+mod mirror;
 mod pci;
 mod physical;
 mod port;
 mod proof;
+mod screen;
 mod serial;
 mod space;
 mod takeover;
@@ -214,6 +218,13 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // interrupt controllers' and the HPET's pages, and their table frames
     // counted.
     ecam::walk_buses(&mut memory, root, &mut devices, &read, &physical, &serial);
+    // The screen, if the boot stage found one, last before the deliberate
+    // faults: the lines printed so far are replayed onto it from the early
+    // text, and from here every line is drawn there too, the fault reports
+    // among them. Its frame buffer is mapped into the device area after
+    // the controllers', the HPET's and the PCI buses' pages. Any refusal is
+    // a line and the kernel goes on with the serial port only.
+    mirror::start(&mut memory, root, &mut devices, &physical, &read, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,

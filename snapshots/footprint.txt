@@ -1,12 +1,13 @@
-boot image bytes: 211456
-kernel file bytes: 381111
-kernel loaded pages: 108
+boot image bytes: 217600
+kernel file bytes: 449039
+kernel loaded pages: 126
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
 unsafe attributes in apic/src/lib.rs: 0
 unsafe attributes in apic/src/tests.rs: 0
 unsafe attributes in boot/src/cpu.rs: 0
+unsafe attributes in boot/src/display.rs: 0
 unsafe attributes in boot/src/handoff.rs: 0
 unsafe attributes in boot/src/leave.rs: 0
 unsafe attributes in boot/src/load.rs: 0
@@ -20,6 +21,7 @@ unsafe attributes in boot/src/serial.rs: 0
 unsafe attributes in boot/src/uefi.rs: 0
 unsafe attributes in boot/src/uefi/boot_services.rs: 0
 unsafe attributes in boot/src/uefi/file.rs: 0
+unsafe attributes in boot/src/uefi/graphics.rs: 0
 unsafe attributes in descriptors/src/lib.rs: 0
 unsafe attributes in descriptors/src/tests.rs: 0
 unsafe attributes in display/src/console.rs: 0
@@ -51,10 +53,12 @@ unsafe attributes in kernel/src/frames.rs: 0
 unsafe attributes in kernel/src/handoff.rs: 0
 unsafe attributes in kernel/src/load.rs: 0
 unsafe attributes in kernel/src/main.rs: 0
+unsafe attributes in kernel/src/mirror.rs: 0
 unsafe attributes in kernel/src/pci.rs: 0
 unsafe attributes in kernel/src/physical.rs: 0
 unsafe attributes in kernel/src/port.rs: 0
 unsafe attributes in kernel/src/proof.rs: 0
+unsafe attributes in kernel/src/screen.rs: 0
 unsafe attributes in kernel/src/serial.rs: 0
 unsafe attributes in kernel/src/space.rs: 0
 unsafe attributes in kernel/src/takeover.rs: 0
@@ -77,6 +81,7 @@ unsafe blocks in acpi/src/tests.rs: 0
 unsafe blocks in apic/src/lib.rs: 0
 unsafe blocks in apic/src/tests.rs: 0
 unsafe blocks in boot/src/cpu.rs: 9
+unsafe blocks in boot/src/display.rs: 0
 unsafe blocks in boot/src/handoff.rs: 0
 unsafe blocks in boot/src/leave.rs: 0
 unsafe blocks in boot/src/load.rs: 0
@@ -88,8 +93,9 @@ unsafe blocks in boot/src/port.rs: 3
 unsafe blocks in boot/src/report.rs: 0
 unsafe blocks in boot/src/serial.rs: 3
 unsafe blocks in boot/src/uefi.rs: 4
-unsafe blocks in boot/src/uefi/boot_services.rs: 12
+unsafe blocks in boot/src/uefi/boot_services.rs: 13
 unsafe blocks in boot/src/uefi/file.rs: 13
+unsafe blocks in boot/src/uefi/graphics.rs: 3
 unsafe blocks in descriptors/src/lib.rs: 0
 unsafe blocks in descriptors/src/tests.rs: 0
 unsafe blocks in display/src/console.rs: 0
@@ -113,7 +119,7 @@ unsafe blocks in kernel/src/acpi.rs: 0
 unsafe blocks in kernel/src/controllers.rs: 38
 unsafe blocks in kernel/src/cpu.rs: 14
 unsafe blocks in kernel/src/deliberate.rs: 12
-unsafe blocks in kernel/src/device.rs: 2
+unsafe blocks in kernel/src/device.rs: 3
 unsafe blocks in kernel/src/ecam.rs: 3
 unsafe blocks in kernel/src/entry.rs: 0
 unsafe blocks in kernel/src/fault.rs: 0
@@ -121,10 +127,12 @@ unsafe blocks in kernel/src/frames.rs: 0
 unsafe blocks in kernel/src/handoff.rs: 1
 unsafe blocks in kernel/src/load.rs: 5
 unsafe blocks in kernel/src/main.rs: 21
+unsafe blocks in kernel/src/mirror.rs: 4
 unsafe blocks in kernel/src/pci.rs: 0
 unsafe blocks in kernel/src/physical.rs: 11
 unsafe blocks in kernel/src/port.rs: 3
 unsafe blocks in kernel/src/proof.rs: 0
+unsafe blocks in kernel/src/screen.rs: 0
 unsafe blocks in kernel/src/serial.rs: 3
 unsafe blocks in kernel/src/space.rs: 0
 unsafe blocks in kernel/src/takeover.rs: 5
@@ -147,6 +155,7 @@ unsafe extern blocks in acpi/src/tests.rs: 0
 unsafe extern blocks in apic/src/lib.rs: 0
 unsafe extern blocks in apic/src/tests.rs: 0
 unsafe extern blocks in boot/src/cpu.rs: 0
+unsafe extern blocks in boot/src/display.rs: 0
 unsafe extern blocks in boot/src/handoff.rs: 0
 unsafe extern blocks in boot/src/leave.rs: 0
 unsafe extern blocks in boot/src/load.rs: 0
@@ -160,6 +169,7 @@ unsafe extern blocks in boot/src/serial.rs: 0
 unsafe extern blocks in boot/src/uefi.rs: 0
 unsafe extern blocks in boot/src/uefi/boot_services.rs: 0
 unsafe extern blocks in boot/src/uefi/file.rs: 0
+unsafe extern blocks in boot/src/uefi/graphics.rs: 0
 unsafe extern blocks in descriptors/src/lib.rs: 0
 unsafe extern blocks in descriptors/src/tests.rs: 0
 unsafe extern blocks in display/src/console.rs: 0
@@ -191,10 +201,12 @@ unsafe extern blocks in kernel/src/frames.rs: 0
 unsafe extern blocks in kernel/src/handoff.rs: 0
 unsafe extern blocks in kernel/src/load.rs: 0
 unsafe extern blocks in kernel/src/main.rs: 0
+unsafe extern blocks in kernel/src/mirror.rs: 0
 unsafe extern blocks in kernel/src/pci.rs: 0
 unsafe extern blocks in kernel/src/physical.rs: 0
 unsafe extern blocks in kernel/src/port.rs: 0
 unsafe extern blocks in kernel/src/proof.rs: 0
+unsafe extern blocks in kernel/src/screen.rs: 0
 unsafe extern blocks in kernel/src/serial.rs: 0
 unsafe extern blocks in kernel/src/space.rs: 0
 unsafe extern blocks in kernel/src/takeover.rs: 0
@@ -217,6 +229,7 @@ unsafe fn declarations in acpi/src/tests.rs: 0
 unsafe fn declarations in apic/src/lib.rs: 0
 unsafe fn declarations in apic/src/tests.rs: 0
 unsafe fn declarations in boot/src/cpu.rs: 3
+unsafe fn declarations in boot/src/display.rs: 0
 unsafe fn declarations in boot/src/handoff.rs: 0
 unsafe fn declarations in boot/src/leave.rs: 0
 unsafe fn declarations in boot/src/load.rs: 0
@@ -228,8 +241,9 @@ unsafe fn declarations in boot/src/port.rs: 3
 unsafe fn declarations in boot/src/report.rs: 0
 unsafe fn declarations in boot/src/serial.rs: 0
 unsafe fn declarations in boot/src/uefi.rs: 2
-unsafe fn declarations in boot/src/uefi/boot_services.rs: 2
+unsafe fn declarations in boot/src/uefi/boot_services.rs: 3
 unsafe fn declarations in boot/src/uefi/file.rs: 1
+unsafe fn declarations in boot/src/uefi/graphics.rs: 0
 unsafe fn declarations in descriptors/src/lib.rs: 0
 unsafe fn declarations in descriptors/src/tests.rs: 0
 unsafe fn declarations in display/src/console.rs: 0
@@ -253,7 +267,7 @@ unsafe fn declarations in kernel/src/acpi.rs: 0
 unsafe fn declarations in kernel/src/controllers.rs: 11
 unsafe fn declarations in kernel/src/cpu.rs: 3
 unsafe fn declarations in kernel/src/deliberate.rs: 0
-unsafe fn declarations in kernel/src/device.rs: 2
+unsafe fn declarations in kernel/src/device.rs: 3
 unsafe fn declarations in kernel/src/ecam.rs: 0
 unsafe fn declarations in kernel/src/entry.rs: 0
 unsafe fn declarations in kernel/src/fault.rs: 0
@@ -261,10 +275,12 @@ unsafe fn declarations in kernel/src/frames.rs: 0
 unsafe fn declarations in kernel/src/handoff.rs: 1
 unsafe fn declarations in kernel/src/load.rs: 5
 unsafe fn declarations in kernel/src/main.rs: 0
+unsafe fn declarations in kernel/src/mirror.rs: 0
 unsafe fn declarations in kernel/src/pci.rs: 0
 unsafe fn declarations in kernel/src/physical.rs: 8
 unsafe fn declarations in kernel/src/port.rs: 2
 unsafe fn declarations in kernel/src/proof.rs: 0
+unsafe fn declarations in kernel/src/screen.rs: 0
 unsafe fn declarations in kernel/src/serial.rs: 0
 unsafe fn declarations in kernel/src/space.rs: 0
 unsafe fn declarations in kernel/src/takeover.rs: 0
@@ -287,6 +303,7 @@ unsafe impls in acpi/src/tests.rs: 0
 unsafe impls in apic/src/lib.rs: 0
 unsafe impls in apic/src/tests.rs: 0
 unsafe impls in boot/src/cpu.rs: 0
+unsafe impls in boot/src/display.rs: 0
 unsafe impls in boot/src/handoff.rs: 0
 unsafe impls in boot/src/leave.rs: 0
 unsafe impls in boot/src/load.rs: 0
@@ -300,6 +317,7 @@ unsafe impls in boot/src/serial.rs: 0
 unsafe impls in boot/src/uefi.rs: 0
 unsafe impls in boot/src/uefi/boot_services.rs: 0
 unsafe impls in boot/src/uefi/file.rs: 0
+unsafe impls in boot/src/uefi/graphics.rs: 0
 unsafe impls in descriptors/src/lib.rs: 0
 unsafe impls in descriptors/src/tests.rs: 0
 unsafe impls in display/src/console.rs: 0
@@ -331,10 +349,12 @@ unsafe impls in kernel/src/frames.rs: 0
 unsafe impls in kernel/src/handoff.rs: 0
 unsafe impls in kernel/src/load.rs: 0
 unsafe impls in kernel/src/main.rs: 0
+unsafe impls in kernel/src/mirror.rs: 1
 unsafe impls in kernel/src/pci.rs: 0
 unsafe impls in kernel/src/physical.rs: 0
 unsafe impls in kernel/src/port.rs: 0
 unsafe impls in kernel/src/proof.rs: 0
+unsafe impls in kernel/src/screen.rs: 0
 unsafe impls in kernel/src/serial.rs: 0
 unsafe impls in kernel/src/space.rs: 0
 unsafe impls in kernel/src/takeover.rs: 1

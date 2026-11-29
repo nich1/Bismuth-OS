@@ -50,9 +50,14 @@ pub const KERNEL_SUCCESS: u32 = 0x20;
 pub const KERNEL_FAILURE: u32 = 0x21;
 
 /// Tells QEMU to quit with exit code `(value << 1) | 1`. If no such device
-/// is there, nothing happens and the caller goes on.
+/// is there, nothing happens and the caller goes on. With `wait-at-end`
+/// it does nothing, so the caller halts and QEMU keeps the screen for the
+/// boot test to capture, which then ends QEMU itself.
 #[cfg(feature = "qemu-exit")]
 pub fn qemu_exit(value: u32) {
+    if cfg!(feature = "wait-at-end") {
+        return;
+    }
     /// Port of QEMU's `isa-debug-exit` device, as `xtask` configures it.
     const DEBUG_EXIT_PORT: u16 = 0xF4;
     // SAFETY: this function only exists in the `qemu-exit` build, which the

@@ -2,7 +2,9 @@
 //! physical range that is not memory the map covers into the device area
 //! (`space`), and [`Registers`], which only [`map`] makes, reads them. As
 //! `physical` is for memory, this is for devices: no other code turns a
-//! device's address into one it can touch.
+//! device's address into one it can touch. A mapping of device memory that
+//! behaves as memory, such as a frame buffer, is lent once as bytes
+//! ([`lend_bytes`]) instead.
 //!
 //! Device mappings are never unmapped, and their addresses never reused
 //! (`space::DeviceArea`).
@@ -92,6 +94,35 @@ impl Registers {
     pub fn register_address(&self, offset: u64) -> Result<u64, DeviceError> {
         space::register_at(self.address, self.length, offset)
     }
+}
+
+/// Lends the bytes a mapping was asked for, from [`Registers::address`]
+/// for its length, as ordinary memory the kernel may read and write for as
+/// long as it runs. Takes the [`Registers`], the mapping's only handle, so
+/// the bytes are lent at most once and nothing reads them as registers
+/// afterwards. The writes are not volatile: the compiler may merge or drop
+/// a write that a later one replaces, which for memory such as a frame
+/// buffer only changes how it gets to the same contents.
+///
+/// # Safety
+///
+/// The device memory must behave as memory: every byte may be read and
+/// written in any size and order, and a read has no side effect and gives
+/// back what was last written (a frame buffer does; most registers do
+/// not). Nothing else may use that physical memory while the kernel runs:
+/// no other mapping of it, by the kernel or anything else (the firmware,
+/// whose boot services have ended, among them).
+pub unsafe fn lend_bytes(registers: Registers) -> Option<&'static mut [u8]> {
+    let length = usize::try_from(registers.length).ok()?;
+    // SAFETY: `map` mapped every page around the `length` bytes from
+    // `address`, present, readable, writable and uncached, at addresses of
+    // the device area that are handed out once and never unmapped or
+    // reused, so the bytes stay mapped, and are this mapping's alone, for
+    // as long as the kernel runs: `'static`. The mapping is less than the
+    // device area's 512 GiB, far below `isize::MAX`, and does not wrap.
+    // `registers` is consumed, so this is the only slice made from it, and
+    // by the contract the memory behaves as memory that nothing else uses.
+    Some(unsafe { core::slice::from_raw_parts_mut(registers.address as *mut u8, length) })
 }
 
 /// Maps the `length` bytes of device memory from physical address `start`

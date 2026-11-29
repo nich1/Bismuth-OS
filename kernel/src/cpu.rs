@@ -3,10 +3,11 @@
 //! `vectors` and `deliberate`, which take the processor's tables over from
 //! the firmware, in `physical`, which reads and writes through the map of
 //! physical memory and lends the kernel's own address tables, in `device`,
-//! which reads and writes a device's registers, in `controllers`, which
-//! drives the interrupt controllers and clocks through `device` and
-//! `port`, and in `main`'s calls to them for the proof of the map and the
-//! switch to the kernel's own tables.
+//! which reads and writes a device's registers and lends the frame
+//! buffer's bytes, in `controllers`, which drives the interrupt controllers
+//! and clocks through `device` and `port`, in `mirror`, which keeps the
+//! screen's console in a static, and in `main`'s calls to them for the
+//! proof of the map and the switch to the kernel's own tables.
 
 use core::arch::{asm, naked_asm};
 

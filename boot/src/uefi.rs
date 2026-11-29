@@ -11,15 +11,19 @@
 //! - `boot_services`: memory allocation, protocol lookup, and reading the
 //!   memory map and ending boot services.
 //! - `file`: reading a whole file from the disk the boot stage came from.
+//! - `graphics`: what the Graphics Output Protocol reports of the current
+//!   display mode.
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 mod boot_services;
 mod file;
+mod graphics;
 
 pub use boot_services::BootServices;
 pub use file::FilePath;
+pub use graphics::find as find_display;
 
 /// An opaque firmware object reference.
 pub type Handle = *mut c_void;
