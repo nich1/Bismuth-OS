@@ -156,6 +156,16 @@ fn local_x2apic(id: u32, flags: u32, uid: u32) -> Vec<u8> {
     e
 }
 
+/// Section 5.2.12.13: local x2APIC NMI, 12 bytes: type 10 and length at 0
+/// and 1, flags at 2, processor UID at 4, LINT input at 8, three reserved
+/// bytes at 9.
+fn local_x2nmi(uid: u32, flags: u16, lint: u8) -> Vec<u8> {
+    let mut e = vec![10, 12, 0, 0, 0, 0, 0, 0, lint, 0, 0, 0];
+    put16(&mut e, 2, flags);
+    put32(&mut e, 4, uid);
+    e
+}
+
 /// One entry of each kind the reader knows, then one of a type it does not
 /// (0x7F, with three bytes of its own).
 fn every_entry() -> Vec<Vec<u8>> {
@@ -167,6 +177,7 @@ fn every_entry() -> Vec<Vec<u8>> {
         local_nmi(0xFF, 0b0101, 1),
         address_override(0x1_FEE0_0000),
         local_x2apic(0x1_0000, 0b01, 0x2_0000),
+        local_x2nmi(0x2_0000, 0b1101, 1),
         vec![0x7F, 5, 0xAA, 0xBB, 0xCC],
     ]
 }
@@ -569,11 +580,68 @@ fn reads_a_madt_with_one_entry_of_each_kind() {
                 },
                 processor_uid: 0x2_0000,
             },
+            Entry::LocalX2ApicNmi {
+                processor_uid: 0x2_0000,
+                flags: InterruptFlags {
+                    polarity: Polarity::ActiveHigh,
+                    trigger: Trigger::Level,
+                },
+                lint: 1,
+            },
             Entry::Unknown {
                 kind: 0x7F,
                 bytes: &[0x7F, 5, 0xAA, 0xBB, 0xCC],
             },
         ]
+    );
+}
+
+#[test]
+fn reads_the_x2apic_nmi_entry_byte_by_byte() {
+    // Written out by hand from section 5.2.12.13: type 10, length 12, flags
+    // 0x000F (active low, level), UID 0x12345678 little-endian, LINT1,
+    // three reserved bytes.
+    let entry = vec![10, 12, 0x0F, 0x00, 0x78, 0x56, 0x34, 0x12, 1, 0, 0, 0];
+    let bytes = madt(0, std::slice::from_ref(&entry));
+    let read = Madt::read(&bytes).expect("accepted");
+    assert_eq!(
+        read.entries().collect::<Vec<_>>(),
+        [Entry::LocalX2ApicNmi {
+            processor_uid: 0x1234_5678,
+            flags: InterruptFlags {
+                polarity: Polarity::ActiveLow,
+                trigger: Trigger::Level,
+            },
+            lint: 1,
+        }]
+    );
+    // Every processor (UID 0xFFFFFFFF), flags 0x0005 (active high, edge),
+    // LINT0, in a structure two bytes longer than its type needs.
+    let longer = vec![
+        10, 14, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0xEE, 0xEE,
+    ];
+    let bytes = madt(0, &[longer]);
+    let read = Madt::read(&bytes).expect("accepted");
+    assert_eq!(
+        read.entries().collect::<Vec<_>>(),
+        [Entry::LocalX2ApicNmi {
+            processor_uid: 0xFFFF_FFFF,
+            flags: InterruptFlags {
+                polarity: Polarity::ActiveHigh,
+                trigger: Trigger::Edge,
+            },
+            lint: 0,
+        }]
+    );
+    // One byte short: the length says 11, and the reserved bytes are part
+    // of the structure, so it is refused.
+    let mut short = entry;
+    short[1] = 11;
+    short.pop();
+    let bytes = madt(0, &[local_apic(0, 0, 1), short]);
+    assert_eq!(
+        Madt::read(&bytes).err(),
+        Some(Error::EntryTooShort { offset: 52 })
     );
 }
 
@@ -665,11 +733,14 @@ fn rejects_a_madt_entry_of_length_zero() {
     assert_eq!(read_madt(bytes), Err(Error::EntryTooShort { offset: 52 }));
     let bytes = madt(0, &[vec![0x7F, 1]]);
     assert_eq!(read_madt(bytes), Err(Error::EntryTooShort { offset: 44 }));
+    // Two bytes, its type and length alone, are enough for a type not known.
+    let bytes = madt(0, &[vec![0x7F, 2]]);
+    assert_eq!(read_madt(bytes), Ok(()));
 }
 
 #[test]
 fn rejects_a_madt_entry_shorter_than_its_type_needs() {
-    for entry in &every_entry()[..7] {
+    for entry in &every_entry()[..8] {
         let mut entry = entry.clone();
         entry[1] -= 1;
         entry.pop();

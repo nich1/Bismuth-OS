@@ -130,10 +130,12 @@ The boot stage then does eight things:
    prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093 stack=12144` (QEMU with 256 MiB), reads the ACPI tables
+   frame=65093 stack=12896` (QEMU with 256 MiB), reads the ACPI tables
    through the map and prints `BISMUTH KERNEL ACPI processors=1 more=0
-   lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1`
-   (`docs/kernel.md`, "The ACPI tables"), sets up its frame tracker in
+   lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1
+   x2nmis=0 listed=6 read=6 skipped=0` (`docs/kernel.md`, "The ACPI
+   tables"), after a `BISMUTH KERNEL ACPI SKIPPED ...` line for each table
+   it could not read and does without, sets up its frame tracker in
    usable memory and prints `BISMUTH KERNEL FRAMES covered=64838 held=160
    usable=52426 free=52421 in-use=5 bitmap=0x0000000000100000`, switches
    to a top-level table of its own, which replaces the one built here,
@@ -155,14 +157,14 @@ The boot stage then does eight things:
    pit=10015238ns`, calibrates its timer, lets it tick and prints
    `BISMUTH KERNEL TIMER clock=hpet lapic=62500431 measured=3 wide=1
    agreed=1 divide=16 asked=100 count=625004 ticks=10 elapsed=100080us
-   stack=10656` (`docs/kernel.md`, "The interrupt controllers" and
+   stack=11408` (`docs/kernel.md`, "The interrupt controllers" and
    "Calibrating the timer"), finds the MCFG
    among the ACPI tables, prints `BISMUTH KERNEL PCI ECAM segment=0000
    base=0xe0000000 buses=00-ff`, walks the PCI buses, printing one line
    per function such as `BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086
    device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040
    bar5=m32:0x81010000`, and prints `BISMUTH KERNEL PCI WALK entries=1
-   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15880`
+   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=16856`
    (`docs/kernel.md`, "The PCI buses"), maps the frame buffer, clears the
    screen, draws the lines it printed so far and from then on draws every
    line there too, and prints `BISMUTH KERNEL SCREEN width=1280
@@ -341,7 +343,10 @@ record no root pointer, one at 2 GiB or one at 640 KiB instead of the
 firmware's, and the one with `damage-madt` flips one bit of the
 firmware's MADT (the low bit of its OEM revision, byte 24) while boot
 services run, finding it with the ACPI reader through the identity
-mapping, so that its checksum fails.
+mapping, so that its checksum fails. The one with `move-listed-table`
+points the table of tables' first entry at 640 KiB, which the memory map
+does not list, and sets its checksum again, so that the kernel must skip
+that table and carry on.
 
 ### How the kernel is entered
 
@@ -790,7 +795,8 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    is mapped, four more with `drop-acpi-root`, `move-acpi-root`,
    `unlisted-acpi-root` and `damage-madt` (kept in target/boot-no-acpi,
    target/boot-moved-acpi, target/boot-unlisted-acpi and
-   target/boot-damaged-madt), one more
+   target/boot-damaged-madt), one with `move-listed-table` (kept in
+   target/boot-moved-table), one more
    kernel file for each of the kernel's twelve `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses and its screen line are printed, on the kernel's own address
@@ -882,12 +888,14 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (12144 measured). So the usable memory the kernel
+stack used by the proof (12896 measured). So the usable memory the kernel
 reports is tied to what QEMU was given. A boot that gets as far as the
 kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
 processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
-overrides=5 pic=1`: what QEMU's q35 machine has, with one processor
-unless the scenario says otherwise (`docs/kernel.md`, "The ACPI tables"),
+overrides=5 pic=1 x2nmis=0 listed=... read=... skipped=0`: what QEMU's
+q35 machine has, with one processor unless the scenario says otherwise,
+and from 1 to 64 tables listed, every one read (six, five without the
+HPET) (`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
 in-use=... bitmap=...` with from the fewest usable pages to every page
 below the reach covered, from 0 to 256 pages held back below 1 MiB, as
@@ -938,7 +946,9 @@ depends on the host: 91,502 to 184,034 µs seen over the same boots, not
 a bound), and from 1 to 16,384 bytes
 of stack (8,928 to 9,056 seen with one measurement, 9,632 to 9,664
 with several, 10,400 to 10,432 since the PCI walk joined the kernel,
-10,656 to 10,688 since the screen did);
+10,656 to 10,688 since the screen did, 11,408 to 11,440 since the ACPI
+reading came to keep the MCFG and skip the tables it cannot read, which
+grew `kernel_main`'s frame);
 then the walk of the PCI buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
 QEMU's one MCFG entry; one line for each of the five functions QEMU's
@@ -962,7 +972,7 @@ functions=5 skipped=0 hosts=0 frames=0 in-use=... stack=...`, no
 function skipped and no other host bridge, with in use exactly the
 `LEAK TEST` line's (the I/O controller's and the HPET's pages, then bus
 0, fit in the table the `DEVICE` line's mapping made) and from 1 to
-32768 bytes of stack (15880 measured); then `BISMUTH KERNEL SCREEN
+32768 bytes of stack (16856 measured); then `BISMUTH KERNEL SCREEN
 width=... height=... format=bgr scale=1 cells=160x50 fb=0x80000000
 at=0xffff808000103000 frames=2 in-use=... replayed=... lost=0` with the
 display line's resolution, the scale and cells `kernel/src/screen.rs`
@@ -997,6 +1007,7 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with two processors and room for four (`-smp 2,maxcpus=4`) | Started, then the ACPI line with `processors=2`: QEMU lists the two missing processors too, not enabled, and its MADT is revision 3, so `more=0`; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to point the table of tables' first entry at 640 KiB, `listed-table-skipped` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`, the ACPI line with one table fewer read and `skipped=1`, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a second host bridge in slot 9 rooting bus 0x80 (`-device pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9`), a PCI Express root port on that bus and an NVMe controller over an empty 1 MiB image behind it, `pci-host-bridge` | Started, then the walk's lines: the machine's five and `0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00`, followed by `BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`, and `buses=1 functions=6 skipped=0 hosts=1 frames=0`: QEMU's monitor lists the root port on bus 128 and the controller on bus 129, which the kernel cannot find without the ACPI namespace (`docs/kernel.md`, "Other host bridges"); then `BISMUTH KERNEL OK` | 65 |
@@ -1039,7 +1050,8 @@ timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
-`unlisted-acpi-root`, `damage-madt`, `panic-at-entry`, `fault-*`,
+`unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
+`panic-at-entry`, `fault-*`,
 `frames-no-room`, `timer-masked` and `wait-at-end` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
@@ -1088,7 +1100,10 @@ The ELF layouts in `elf/src/lib.rs` follow the System V ABI's ELF
 specification (chapters 4 and 5) and its x86-64 supplement, as the comments
 there cite. The `damage-madt` build's one write to the MADT relies on the
 ACPI reader, whose layouts follow ACPI 6.5, chapter 5, and on the
-header's OEM revision being at byte 24 (section 5.2.6).
+header's OEM revision being at byte 24 (section 5.2.6); the
+`move-listed-table` build's writes on the checksum at byte 9 of the same
+header and on the entries from byte 36 of the RSDT and XSDT, 4 and 8
+bytes each (sections 5.2.7 and 5.2.8).
 
 The address table layouts in `paging/src/lib.rs` follow the Intel 64 and
 IA-32 Architectures Software Developer's Manual, volume 3A, chapter 4
