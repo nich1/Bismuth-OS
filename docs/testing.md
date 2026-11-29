@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-six scenarios, below, two of which compare a picture of the screen |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-seven scenarios, below, two of which compare a picture of the screen |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -38,13 +38,15 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are forty-six scenarios: a good boot, kernel files that are
+There are forty-seven scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, three with devices added to the machine (an
+processors and room for four, a good boot whose table of tables names a
+table the kernel may not read, which it skips, three with devices added
+to the machine (an
 NVMe and a USB controller; a USB controller behind a bridge behind a
 root port; a second host bridge with a root port and an NVMe controller
 on the buses it roots), a good boot on a machine with no display
@@ -82,9 +84,15 @@ comparison of the clocks agreeing on its first attempt;
 `docs/kernel.md`, "Calibrating the timer"), then the lines of its walk
 of the PCI buses, one per function QEMU's monitor lists for the machine,
 with the frames the buses' mappings took held to the tracker's counts
-too, then its screen's line, with the frame buffer's place in the device
-area and its table frames worked out from what was mapped there before
-it and held to the tracker's counts as well; and every scenario that
+too, then its NVMe line: the none line on every machine but
+`pci-devices`, whose controller's line gives its first address register
+sized at the 16 KiB QEMU's monitor gives (`info pci`), its registers as
+the capture stored with the NVMe library has them
+(`nvme/tests/data/qemu-registers.md`), and its mapping's table frames
+held to the tracker's counts; then its screen's line, with the frame
+buffer's place in the device area and its table frames worked out from
+what was mapped there before it (the NVMe controller's 16 KiB among it)
+and held to the tracker's counts as well; and every scenario that
 reaches the kernel expects the boot stage's display line, whose
 resolution the screen's line repeats. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
@@ -186,6 +194,12 @@ the screen: a normal boot then draws 23 lines from the tables' line on,
 longest 152 characters, so on the 160 by 50 cells nothing wraps or
 scrolls (`screen-fault` adds its `FAULT` line, still well inside the 50
 rows). Both compared equal, `screen` in 3.3 s and `screen-fault` in 3.2 s.
+With the NVMe line after the walk's (the none line, on that machine), a
+normal boot draws 24 lines, 2,055 bytes replayed and none lost; both
+compared equal again, in 3.5 s and 3.7 s. With the `ACPI` line's
+`x2nmis=`, `listed=`, `read=` and `skipped=` as well, still 24 lines,
+the longest 151 characters, 2,091 bytes replayed and none lost; both
+compared equal, in 3.4 s and 3.3 s.
 
 ## The kernel file
 

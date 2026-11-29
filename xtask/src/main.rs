@@ -103,6 +103,19 @@ use kernel_space as space;
 // that finds its record of ranges in `crate::space`.
 #[cfg(test)]
 use kernel_frames as frames;
+// And for what the walk keeps for drivers and the sizing of an address
+// register, which find the walk as `crate::pci`, and for the NVMe
+// controller's line, which finds those as `crate::found`.
+#[cfg(test)]
+#[path = "../../kernel/src/found.rs"]
+mod kernel_found;
+#[cfg(test)]
+#[path = "../../kernel/src/nvme.rs"]
+mod kernel_nvme;
+#[cfg(test)]
+use kernel_found as found;
+#[cfg(test)]
+use kernel_pci as pci;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -756,8 +769,8 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against 12,928 measured in the
-/// debug kernel the boot test runs (12,944 in the `fault-read-hole`
+/// use, as its line reports them: 24 KiB, against 16,848 measured in the
+/// debug kernel the boot test runs (16,864 in the `fault-read-hole`
 /// kernel), so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
@@ -934,11 +947,11 @@ fn default_screen_line() -> String {
 /// The kernel's line when the boot stage found no display.
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
-/// The most bytes of its stack the kernel's search for the MCFG and walk
-/// of the PCI buses may use, as its line reports them: 32 KiB, against
-/// 16,616 measured in the debug kernel the boot test runs (16,632 in the
-/// `fault-read-hole` kernel), so a change that
-/// makes the walk much deeper fails here while half the stack is unused.
+/// The most bytes of its stack the kernel's walk of the PCI buses may use,
+/// as its line reports them: 32 KiB, against 21,272 measured in the debug
+/// kernel the boot test runs (21,288 in the `fault-read-hole` kernel), so a
+/// change that makes the walk
+/// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
 /// The functions QEMU's q35 machine has as the boot test runs it, as the
@@ -997,9 +1010,45 @@ fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
         .into_iter()
         .chain(timer_lines(Reference::Hpet))
         .chain(pci_lines(&DEFAULT_FUNCTIONS, 1, 0))
+        .chain([NO_NVME.to_string()])
         .chain([default_screen_line()]),
     );
     scenario
+}
+
+/// The kernel's line after its walk when the walk kept no NVMe controller
+/// (`kernel/src/nvme.rs`).
+const NO_NVME: &str =
+    "BISMUTH KERNEL NVME none: no function of class 01 08 02 among those the PCI walk kept";
+
+/// What QEMU's NVMe controller's first address register decodes: 16 KiB,
+/// as its monitor gives it (`info pci`: `BAR0: 64 bit memory at
+/// 0xc000000000 [0xc000003fff]`, `nvme/tests/data/qemu-registers.md`).
+const QEMU_NVME_BYTES: u64 = 0x4000;
+
+/// `scenario` with the kernel's NVMe line in place of its none line: QEMU's
+/// controller at 00:05.0, its first address register sized as its monitor
+/// says, and its registers as the capture stored with the NVMe library
+/// gives them (`nvme/tests/data/qemu-registers.md`: version 1.4.0, CAP
+/// `0x00400820_0F0107FF`), its mapping placed after the buses walked and
+/// taking the table frames its place in the device area calls for (none on
+/// the machines the boot test runs); then its screen line following from that,
+/// the frame buffer mapped after the controller's 16 KiB. `hpet`, `buses`
+/// and `frames` are as for [`with_walk`].
+fn with_nvme(scenario: &mut Scenario, hpet: bool, buses: u64, frames: u64) -> Result<()> {
+    let line = line_starting(scenario, "BISMUTH KERNEL NVME ")?;
+    let before = device_area_before_screen(hpet, buses);
+    let at = DEVICE_BASE + before;
+    let taken = kernel_screen::table_frames(DEVICE_BASE, at, QEMU_NVME_BYTES);
+    let in_use = TABLE_FRAMES_TAKEN + frames + taken;
+    scenario.lines[line] = format!(
+        "BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size={QEMU_NVME_BYTES:#x} \
+         version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 \
+         enabled=1 ready=1 fatal=0 frames={taken} in-use=[=inuse+{in_use}]"
+    );
+    let screen = line_starting(scenario, "BISMUTH KERNEL SCREEN ")?;
+    scenario.lines[screen] = screen_line(before + QEMU_NVME_BYTES, in_use);
+    Ok(())
 }
 
 /// The legacy controllers' line on QEMU's machines, which have them
@@ -1064,9 +1113,9 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 11,440 to 11,472 measured in the debug kernel
-/// (11,456 in the `fault-read-hole` kernel, 11,472 in the
-/// `fault-interrupts-on` one, 11,440 in the rest).
+/// proof's figure is: 15,360 to 15,392 measured in the debug kernel
+/// (15,376 in the `fault-read-hole` kernel, 15,392 in the
+/// `fault-interrupts-on` one, 15,360 in the rest).
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -1236,11 +1285,14 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
 /// the local APIC at its architectural address and one I/O APIC at its
 /// usual one; the five interrupt source overrides QEMU lists (`acpi/src/tests.rs`
 /// reads them); and the legacy controllers. QEMU's MADT is revision 3, below
-/// the one where "online capable" means something, so `more` is 0.
+/// the one where "online capable" means something, so `more` is 0. It has
+/// no x2APIC NMI entries. Its XSDT lists six tables, five without the HPET,
+/// every one read.
 fn acpi_line(processors: u32) -> String {
     format!(
         "BISMUTH KERNEL ACPI processors={processors} more=0 lapic=0xfee00000 ioapics=1 \
-         ioapic=0xfec00000 overrides=5 pic=1"
+         ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
+         read=[=acpi_tables] skipped=0"
     )
 }
 
@@ -1684,10 +1736,16 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         last + 16,
         get_u64(kernel, last + 16) | !(place::PAGE_SIZE - 1),
     );
-    // And cut to the bytes it has in the file (`p_filesz`, at 32), so it
-    // still ends inside that page, which the ELF reader requires: the
-    // kernel's writable segment is mostly zeros that take no file space.
-    set_u64(&mut top_page, last + 40, get_u64(kernel, last + 32));
+    // And cut to the bytes it has in the file (`p_filesz`, at 32), and to
+    // no more than the rest of that page short of its last byte, so its
+    // end is still an address, which the ELF reader requires: the kernel's
+    // writable segment is mostly zeros that take no file space, but where
+    // it starts in its page moves with the code before it, and its file
+    // bytes can reach the page's end.
+    let in_page = get_u64(kernel, last + 16) & (place::PAGE_SIZE - 1);
+    let kept_bytes = get_u64(kernel, last + 32).min(place::PAGE_SIZE - 1 - in_page);
+    set_u64(&mut top_page, last + 32, kept_bytes);
+    set_u64(&mut top_page, last + 40, kept_bytes);
     // The real kernel on a processor without no-execute pages: the
     // `qemu64` model, QEMU's default for this machine, with the feature
     // (CPUID 80000001h, EDX bit 20) taken away.
@@ -2224,6 +2282,39 @@ fn acpi_error_scenarios(
     ])
 }
 
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `move-listed-table`, whose table of tables names 640 KiB, which the
+/// memory map does not list, for its first table: the kernel skips that
+/// table with a line of its own, counts it on its ACPI line and ends
+/// normally.
+fn listed_table_skipped_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started(
+                "listed-table-skipped",
+                kernel,
+                KERNEL_MARKER,
+                KERNEL_SUCCESS_EXIT,
+            )?,
+            1,
+        ),
+        &SMALL,
+    );
+    let at = line_starting(&scenario, "BISMUTH KERNEL ACPI ")?;
+    scenario.lines[at] = scenario.lines[at].replace(
+        "read=[=acpi_tables] skipped=0",
+        "read=[=acpi_tables-1] skipped=1",
+    );
+    scenario.lines.insert(
+        at,
+        "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does \
+         not cover"
+            .to_string(),
+    );
+    scenario.boot = Some(boot);
+    Ok(scenario)
+}
+
 /// The real kernel file `kernel` on a machine with two processors and room
 /// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
 /// too, not enabled, so the kernel must count two.
@@ -2511,6 +2602,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         1,
         0,
     )?;
+    with_nvme(&mut devices, true, 1, 0)?;
     devices.image = Some(image);
     let bridge = pci_scenario(
         "pci-bridge",
@@ -2595,6 +2687,7 @@ const NO_ACPI_BOOT: &str = "target/boot-no-acpi/BOOTX64.EFI";
 const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
 const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
 const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
+const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
 
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
@@ -2653,6 +2746,11 @@ fn test() -> Result<()> {
         copy_file(&build_boot(&["qemu-exit", feature])?, &path)?;
         acpi_boots.push(path);
     }
+    let moved_table = root().join(MOVED_TABLE_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "move-listed-table"])?,
+        &moved_table,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -2678,6 +2776,7 @@ fn test() -> Result<()> {
         &LARGE,
     ));
     all.push(processors_scenario(&kernel)?);
+    all.push(listed_table_skipped_scenario(&kernel, moved_table)?);
     all.push(no_hpet_scenario(&kernel)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
@@ -3587,7 +3686,7 @@ mod tests {
         CLOCK_CHECK_NS, Reference, TIMER_ASKED_HZ, TIMER_ELAPSED_MOST_US, TIMER_LEAST_PERCENT,
         TIMER_TICKS, no_clock_scenario, no_hpet_scenario, timer_lines, timer_masked_scenario,
     };
-    use super::{DEFAULT_FUNCTIONS, pci_scenarios};
+    use super::{DEFAULT_FUNCTIONS, NO_NVME, pci_scenarios};
     use super::{
         DELIBERATE_FAULTS, FAULT_MARKER, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE,
         NO_SCREEN, QEMU_SUCCESS_EXIT, Result, Scenario, Step, Stop, acpi_error_scenarios,
@@ -4144,7 +4243,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 32, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 33, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -4180,7 +4279,8 @@ mod tests {
             assert_eq!(
                 scenario.lines[13],
                 "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
-                 ioapic=0xfec00000 overrides=5 pic=1"
+                 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
+                 read=[=acpi_tables] skipped=0"
             );
             // The boot stage's usable pages less the 160 held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
@@ -4250,17 +4350,19 @@ mod tests {
                 "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 \
                  frames=0 in-use=[=inuse+4] stack=[1..=32768]"
             );
+            // Then no NVMe controller: the default machine has none.
+            assert_eq!(scenario.lines[30], NO_NVME);
             // Then the screen, mapped after the three controllers' pages and
             // bus 0's MiB, from 0x103000: its 4,096,000 bytes reach from the
             // first last-level table, which they share, through the second
             // into a third, so two more tables.
             assert_eq!(
-                scenario.lines[30],
+                scenario.lines[31],
                 "BISMUTH KERNEL SCREEN width=[=width] height=[=height] format=bgr scale=1 \
                  cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=[=inuse+6] \
                  replayed=[1..=4096] lost=0"
             );
-            assert_eq!(scenario.lines[31], "BISMUTH KERNEL OK");
+            assert_eq!(scenario.lines[32], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
@@ -4272,7 +4374,7 @@ mod tests {
             &LARGE,
         );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 32);
+        assert_eq!(large.lines.len(), 33);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
@@ -4290,14 +4392,14 @@ mod tests {
         );
         for at in [
             1, 2, 3, 5, 6, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-            28, 29, 30, 31,
+            28, 29, 30, 31, 32,
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // Two processors: the same lines but the count, and QEMU told so.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
-        assert_eq!(processors.lines.len(), 32);
+        assert_eq!(processors.lines.len(), 33);
         assert_eq!(
             processors.lines[13],
             all[0].lines[13].replacen("processors=1", "processors=2", 1)
@@ -4407,20 +4509,21 @@ mod tests {
         );
         // Then the walk of the PCI buses, as on the normal boot: the HPET
         // left out does not move bus 0 out of the first last-level table.
-        assert_eq!(no_hpet.lines[23..30], normal.lines[23..30]);
+        // No NVMe controller there either.
+        assert_eq!(no_hpet.lines[23..31], normal.lines[23..31]);
         // But it moves the screen a page sooner, from 0x102000, into the
         // same tables: the frames are the normal boot's.
         assert_eq!(
-            no_hpet.lines[30],
+            no_hpet.lines[31],
             "BISMUTH KERNEL SCREEN width=[=width] height=[=height] format=bgr scale=1 \
              cells=160x50 fb=0x80000000 at=0xffff808000102000 frames=2 in-use=[=inuse+6] \
              replayed=[1..=4096] lost=0"
         );
         assert_eq!(
-            no_hpet.lines[30],
-            normal.lines[30].replace("at=0xffff808000103000", "at=0xffff808000102000")
+            no_hpet.lines[31],
+            normal.lines[31].replace("at=0xffff808000103000", "at=0xffff808000102000")
         );
-        assert_eq!(no_hpet.lines[31], "BISMUTH KERNEL OK");
+        assert_eq!(no_hpet.lines[32], "BISMUTH KERNEL OK");
         assert_eq!(no_hpet.exit_code, 65);
         // Without any clock: up to the I/O controller, then the error.
         let no_clock = no_clock_scenario(&kernel).expect("scenario");
@@ -4521,10 +4624,39 @@ mod tests {
     }
 
     #[test]
+    fn the_skipped_table_scenario_adds_its_line_and_counts_it() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boot = PathBuf::from("moved-table.efi");
+        let skipped =
+            super::listed_table_skipped_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(skipped.boot, Some(boot));
+        assert_eq!(skipped.exit_code, 65);
+        assert_eq!(skipped.lines.len(), normal.lines.len() + 1);
+        assert_eq!(skipped.lines[..13], normal.lines[..13]);
+        assert_eq!(
+            skipped.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map \
+             does not cover"
+        );
+        assert!(super::line_matches(
+            &skipped.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1"
+        ));
+        assert!(!super::line_matches(
+            &skipped.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0"
+        ));
+        assert_eq!(skipped.lines[15..], normal.lines[14..]);
+    }
+
+    #[test]
     fn the_screen_line_is_held_to_the_display_line_and_the_frames() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
-        let expected = [6, 7, 14, 17, 30].map(|at| normal.lines[at].clone());
+        let expected = [6, 7, 14, 17, 31].map(|at| normal.lines[at].clone());
         assert!(expected[4].starts_with("BISMUTH KERNEL SCREEN "));
         // What a 256 MiB boot printed: its screen mapped after the three
         // controllers' pages and bus 0, taking two more tables.
@@ -4584,7 +4716,8 @@ mod tests {
             none.lines[6],
             "BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e"
         );
-        assert_eq!(none.lines[29], NO_SCREEN);
+        assert_eq!(none.lines[29], NO_NVME);
+        assert_eq!(none.lines[30], NO_SCREEN);
         assert_without_display_adapter(&none, normal);
         assert!(all_but_capture_have_none(
             &scenarios(&kernel).expect("scenarios")
@@ -4613,8 +4746,8 @@ mod tests {
                 .collect()
         };
         assert_eq!(
-            kept(&scenario.lines, &[6, 28, 29]),
-            kept(&normal.lines, &[6, 25, 29, 30]),
+            kept(&scenario.lines, &[6, 28, 30]),
+            kept(&normal.lines, &[6, 25, 29, 31]),
             "{}",
             scenario.name
         );
@@ -4643,7 +4776,7 @@ mod tests {
                        at 0xe4cf000";
         let seen = |display: &str, screen: &str| {
             super::line_matches(&ramfb.lines[6], display)
-                && super::line_matches(&ramfb.lines[29], screen)
+                && super::line_matches(&ramfb.lines[30], screen)
         };
         assert!(seen(display, refused));
         // The 5 GiB boot's frame buffer, elsewhere: the address is not fixed.
@@ -4709,7 +4842,7 @@ mod tests {
         }
         // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
         // the NVMe controller (01, 08, 02) among the machine's own five.
-        assert_eq!(devices.lines.len(), 34);
+        assert_eq!(devices.lines.len(), 35);
         assert!(
             devices.lines[26].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
@@ -4721,11 +4854,24 @@ mod tests {
             "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=7 skipped=0 hosts=0 frames=0 \
              in-use=[=inuse+4] stack=[1..=32768]"
         );
-        // One bus, as on the normal boot, so the same screen line.
-        assert_eq!(devices.lines[32], normal.lines[30]);
+        // The NVMe controller reached: its 16 KiB mapped from 0x103000,
+        // after bus 0, in the first last-level table, so no frame; its
+        // registers as the capture stored with the NVMe library has them.
+        assert_eq!(
+            devices.lines[32],
+            "BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size=0x4000 version=1.4.0 \
+             entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 \
+             ready=1 fatal=0 frames=0 in-use=[=inuse+4]"
+        );
+        // Then the screen 16 KiB further on, from 0x107000, in the same
+        // tables as on the normal boot.
+        assert_eq!(
+            devices.lines[33],
+            normal.lines[31].replace("at=0xffff808000103000", "at=0xffff808000107000")
+        );
         // Behind the root port and the bridge behind it, buses 1 and 2, and
         // one more table frame, in use after the walk.
-        assert_eq!(bridge.lines.len(), 35);
+        assert_eq!(bridge.lines.len(), 36);
         assert!(bridge.lines[26].contains(" 0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=01 subordinate=02 "));
         assert!(bridge.lines[30].contains(" 0000:01:00.0 vendor=0x1b36 device=0x000e class=0x060400 header=0x01 secondary=02 subordinate=02 "));
         assert!(
@@ -4738,9 +4884,10 @@ mod tests {
         );
         // Then the screen, after three buses: from 0x303000, in the second
         // last-level table the walk made and two more, in use the walk's
-        // frames and those two.
+        // frames and those two. No NVMe controller before it.
+        assert_eq!(bridge.lines[33], NO_NVME);
         assert_eq!(
-            bridge.lines[33],
+            bridge.lines[34],
             "BISMUTH KERNEL SCREEN width=[=width] height=[=height] format=bgr scale=1 \
              cells=160x50 fb=0x80000000 at=0xffff808000303000 frames=2 in-use=[=inuse+7] \
              replayed=[1..=4096] lost=0"
@@ -4765,7 +4912,7 @@ mod tests {
             host.image.as_deref(),
             Some("target/boot-scenarios/pci-host-bridge.img")
         );
-        assert_eq!(host.lines.len(), 34);
+        assert_eq!(host.lines.len(), 35);
         assert_eq!(
             host.lines[26],
             "BISMUTH KERNEL PCI 0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 \
@@ -4781,7 +4928,9 @@ mod tests {
             "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=6 skipped=0 hosts=1 frames=0 \
              in-use=[=inuse+4] stack=[1..=32768]"
         );
-        assert_eq!(host.lines[32], normal.lines[30]);
+        // Its NVMe controller is behind the buses not walked: none found.
+        assert_eq!(host.lines[32], NO_NVME);
+        assert_eq!(host.lines[33], normal.lines[31]);
     }
 
     #[test]
@@ -5462,10 +5611,11 @@ LEFT u=42
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..31], "{name}");
+            assert_eq!(scenario.lines[..], boot.lines[..32], "{name}");
             assert!(scenario.lines[17].starts_with("BISMUTH KERNEL LEAK TEST "));
             assert!(scenario.lines[29].starts_with("BISMUTH KERNEL PCI WALK "));
-            assert!(scenario.lines[30].starts_with("BISMUTH KERNEL SCREEN "));
+            assert_eq!(scenario.lines[30], NO_NVME);
+            assert!(scenario.lines[31].starts_with("BISMUTH KERNEL SCREEN "));
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
             let fault = scenario.fault.as_ref().expect("a fault");

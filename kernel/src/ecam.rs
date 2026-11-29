@@ -4,57 +4,70 @@
 //! `Registers::read_u32`. What is walked, what is checked and what is
 //! printed is decided in `pci`, which has no hardware code; this file only
 //! gives it the mappings and the reads (`docs/kernel.md`, "The PCI buses").
+//! Each bus's mapping and each function found are kept in a
+//! `found::Kept`, through which a driver reads and writes a function's
+//! configuration space again ([`config`]; `docs/kernel.md`, "Reaching a
+//! device").
 
-use bismuth_handoff::Handoff;
-
-use crate::pci::{self, Mapped, PciError};
+use crate::found::{self, Kept};
+use crate::pci::{self, Event, Location, Mapped, PciError};
 use crate::physical::{self, Physical};
 use crate::space::{self, DeviceArea, DeviceError};
-use crate::{AcpiMemory, Memory, acpi, device, serial};
+use crate::{Memory, device, serial};
 
-/// Finds the MCFG, prints a line per entry, walks the buses, printing a
-/// line per function found, and prints `BISMUTH KERNEL PCI WALK ...` with
-/// the frames the tracker has in use after it. No MCFG prints
-/// [`pci::NO_MCFG`] and the walk's line with nothing walked. On a failure
-/// prints its error line and stops.
+/// Reads the MCFG the ACPI reading kept (`found`: its address and bytes),
+/// prints a line per entry, walks the buses, printing a line per function
+/// found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames the
+/// tracker has in use after it, keeping in `kept` the functions found and
+/// followed and every bus's mapping, up to its bounds (past them,
+/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG prints
+/// [`pci::NO_MCFG`], and one the reader refuses [`pci::no_mcfg_line`]: the
+/// kernel does without the buses, keeps nothing in `kept`, and prints the
+/// walk's line with nothing walked. On a failure of the walk prints its
+/// error line and stops.
 pub fn walk_buses(
     memory: &mut Memory,
     root: u64,
     area: &mut DeviceArea,
-    read: &Handoff,
+    found: Option<(u64, &[u8])>,
     physical: &Physical,
+    kept: &mut Kept<device::Registers>,
     serial: &serial::Com1,
 ) {
-    // How deep the search and the walk take the stack, for the line.
+    // How deep the walk takes the stack, for the line.
     crate::cpu::mark_stack();
-    let tables = AcpiMemory { read, physical };
     let fail = |error: PciError| -> ! {
         crate::print_line(serial, &pci::error_line(&error));
         crate::stop_failed()
     };
-    let found = acpi::find(read, &tables, *b"MCFG", acpi::Name::Mcfg)
-        .unwrap_or_else(|error| fail(PciError::Acpi(error)));
-    let walked = match found {
+    let mcfg = found.map(|(at, bytes)| (at, bismuth_pci::Mcfg::read(bytes)));
+    let walked = match mcfg {
         None => {
             serial.write_str(pci::NO_MCFG);
             serial.write_str("\n");
             pci::Walked::default()
         }
-        Some((at, bytes)) => {
-            let mcfg = bismuth_pci::Mcfg::read(bytes)
-                .unwrap_or_else(|error| fail(PciError::Mcfg { at, error }));
+        Some((at, Err(error))) => {
+            crate::print_line(serial, &pci::no_mcfg_line(at, error));
+            pci::Walked::default()
+        }
+        Some((_, Ok(mcfg))) => {
             for entry in mcfg.allocations() {
                 crate::print_line(serial, &pci::entry_line(&entry));
             }
+            let Kept { functions, buses } = &mut *kept;
             let mut space = Ecam {
                 memory: &mut *memory,
                 root,
                 area,
                 physical,
-                bus: None,
+                buses,
             };
             pci::walk(&mcfg, &mut space, |event| {
                 crate::print_line(serial, &pci::event_line(&event));
+                if let Event::Function(function) = event {
+                    functions.add(function);
+                }
             })
             .unwrap_or_else(|error| fail(error))
         }
@@ -62,16 +75,19 @@ pub fn walk_buses(
     let stack = crate::cpu::stack_used();
     let in_use = memory.tracker.counts().in_use;
     crate::print_line(serial, &pci::walked_line(&walked, in_use, stack));
+    if let Some(line) = found::not_kept_line(kept) {
+        crate::print_line(serial, &line);
+    }
 }
 
 /// Configuration space through device mappings: one bus mapped at a time,
-/// the last one read.
+/// the last one read, every one kept.
 struct Ecam<'a> {
     memory: &'a mut Memory,
     root: u64,
     area: &'a mut DeviceArea,
     physical: &'a Physical,
-    bus: Option<device::Registers>,
+    buses: &'a mut found::Buses<device::Registers>,
 }
 
 impl pci::Space for Ecam<'_> {
@@ -80,14 +96,21 @@ impl pci::Space for Ecam<'_> {
         space::plan(self.area, regions, self.physical.reach(), start, length).map(|_| ())
     }
 
-    fn map_bus(&mut self, start: u64) -> Result<Mapped, DeviceError> {
+    fn map_bus(&mut self, segment: u16, bus: u8, start: u64) -> Result<Mapped, DeviceError> {
         // Two steps of their own, never inlined, so that the table builder's
         // reader and the lookup's, 4 KiB of buffer each, are never on the
         // stack together.
-        let (registers, frames) = self.map_whole(start)?;
+        let (registers, frames) = map_device(
+            self.memory,
+            self.root,
+            self.area,
+            self.physical,
+            start,
+            pci::BUS_BYTES,
+        )?;
         let planned = *registers.planned();
-        self.check_pages(&planned)?;
-        self.bus = Some(registers);
+        check_pages(self.physical, self.root, &planned)?;
+        self.buses.add(segment, bus, registers);
         Ok(Mapped {
             virtual_start: planned.virtual_start,
             frames,
@@ -95,7 +118,7 @@ impl pci::Space for Ecam<'_> {
     }
 
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
-        let registers = self.bus.as_ref().ok_or(DeviceError::Register(offset))?;
+        let registers = self.buses.last().ok_or(DeviceError::Register(offset))?;
         // SAFETY: the registers are one bus of configuration space, mapped
         // whole, and `pci` reads only the 64-byte header of a function, a
         // dword at a time at a multiple of 4 (PCI Express Base
@@ -110,51 +133,108 @@ impl pci::Space for Ecam<'_> {
     }
 }
 
-impl Ecam<'_> {
-    /// Maps the bus from physical address `start` with `device::map`, and
-    /// gives its registers and the table frames the mapping took.
-    #[inline(never)]
-    fn map_whole(&mut self, start: u64) -> Result<(device::Registers, u64), DeviceError> {
-        let reach = self.physical.reach();
-        // SAFETY: the regions are the kernel's copy and the map was proved.
-        let mut tables = unsafe {
-            physical::OwnTables::new(
-                self.physical,
-                &mut self.memory.tracker,
-                &mut self.memory.tables,
-                self.memory.regions.regions(),
-            )
-        };
-        let registers = device::map(
-            &mut tables,
-            self.root,
-            self.area,
-            self.memory.regions.regions(),
-            reach,
-            start,
-            pci::BUS_BYTES,
-        )?;
-        Ok((registers, tables.taken))
+/// Maps the `length` bytes of device memory from physical address `start`
+/// with `device::map` under `root`, the kernel's own top-level table, and
+/// gives its registers and the table frames the mapping took.
+#[inline(never)]
+pub fn map_device(
+    memory: &mut Memory,
+    root: u64,
+    area: &mut DeviceArea,
+    physical: &Physical,
+    start: u64,
+    length: u64,
+) -> Result<(device::Registers, u64), DeviceError> {
+    let reach = physical.reach();
+    // SAFETY: the regions are the kernel's copy and the map was proved.
+    let mut tables = unsafe {
+        physical::OwnTables::new(
+            physical,
+            &mut memory.tracker,
+            &mut memory.tables,
+            memory.regions.regions(),
+        )
+    };
+    let registers = device::map(
+        &mut tables,
+        root,
+        area,
+        memory.regions.regions(),
+        reach,
+        start,
+        length,
+    )?;
+    Ok((registers, tables.taken))
+}
+
+/// Looks every page of the mapping `planned` describes up again from
+/// `root`, the kernel's table in CR3, as for the local interrupt
+/// controller: each must lead to its own physical page, readable,
+/// writable, not executable, uncached.
+#[inline(never)]
+pub fn check_pages(
+    physical: &Physical,
+    root: u64,
+    planned: &space::Planned,
+) -> Result<(), DeviceError> {
+    // SAFETY: only for `translate_caching` from `root`, the top-level
+    // table in CR3, whose tables are the kernel's and the boot stage's,
+    // in memory the map covers.
+    let mut reader = unsafe { physical::Tables::new(physical) };
+    for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
+        let at = planned.virtual_start + offset;
+        let found = bismuth_paging::translate_caching(&mut reader, root, at);
+        if reader.outside.is_some() {
+            return Err(DeviceError::NotAsMapped(at));
+        }
+        space::check_mapped(planned, offset, found)?;
+    }
+    Ok(())
+}
+
+/// One function's configuration space, read and written through the
+/// mapping of its bus the walk kept: each register refused unless it lies
+/// inside the function's 4 KiB (`found::offset_in_bus`), then by the
+/// mapping's own checks, inside the bus and aligned at its own address
+/// (`space::register_at`), the same for a write as for a read.
+pub struct Config<'a> {
+    bus: &'a device::Registers,
+    at: Location,
+}
+
+/// The configuration space of the function at `at`, if the walk kept its
+/// bus's mapping.
+///
+/// # Safety
+///
+/// The function must be one the walk found there, nothing else may drive
+/// it while the result lives, and every value the caller writes through it
+/// must have no effect on the device, or on the system through it, that
+/// the caller has not accounted for: a write to configuration space can
+/// move what the device decodes, turn its decoding off or let it start
+/// accesses of its own (PCI Local Bus Specification 3.0, "Configuration
+/// Space Organization", "Device Control", "Base Addresses").
+pub unsafe fn config<'a>(kept: &'a Kept<device::Registers>, at: Location) -> Option<Config<'a>> {
+    kept.bus(at).map(|bus| Config { bus, at })
+}
+
+impl found::Config for Config<'_> {
+    fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+        let offset = found::offset_in_bus(self.at, offset)?;
+        // SAFETY: the bus is one mapped whole by the walk; the offset lies
+        // inside the function's own 4 KiB, and `read_u32` refuses one not
+        // aligned or outside the bus. A dword read of configuration space
+        // is one configuration read (PCI Express Base Specification, ECAM),
+        // which changes nothing on the device: status bits are cleared by
+        // writing them ("Device Status"). By `config`'s contract nothing
+        // else drives the function.
+        unsafe { self.bus.read_u32(offset) }
     }
 
-    /// Looks every page of the mapping `planned` describes up again from
-    /// the kernel's table, as for the local interrupt controller: each must
-    /// lead to its own physical page, readable, writable, not executable,
-    /// uncached.
-    #[inline(never)]
-    fn check_pages(&self, planned: &space::Planned) -> Result<(), DeviceError> {
-        // SAFETY: only for `translate_caching` from `root`, the top-level
-        // table in CR3, whose tables are the kernel's and the boot stage's,
-        // in memory the map covers.
-        let mut reader = unsafe { physical::Tables::new(self.physical) };
-        for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
-            let at = planned.virtual_start + offset;
-            let found = bismuth_paging::translate_caching(&mut reader, self.root, at);
-            if reader.outside.is_some() {
-                return Err(DeviceError::NotAsMapped(at));
-            }
-            space::check_mapped(planned, offset, found)?;
-        }
-        Ok(())
+    fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
+        let offset = found::offset_in_bus(self.at, offset)?;
+        // SAFETY: the same checks as the read; that the value's effect is
+        // accounted for is `config`'s contract, which its caller took on.
+        unsafe { self.bus.write_u32(offset, value) }
     }
 }

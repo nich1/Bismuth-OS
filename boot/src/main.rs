@@ -92,6 +92,11 @@ pub unsafe extern "efiapi" fn efi_main(
     unsafe {
         damage_madt(found)
     };
+    #[cfg(feature = "move-listed-table")]
+    // SAFETY: as for `damage_madt`.
+    unsafe {
+        move_listed_table(found)
+    };
     let checked = read_kernel(boot_services.as_ref());
     let line = match &checked {
         Ok((bytes, elf)) => report::ok_line(elf.entry(), elf.segments().count(), bytes.len()),
@@ -285,6 +290,95 @@ fn read_kernel(
     Ok((bytes, elf))
 }
 
+/// For the boot test's ACPI scenarios only: the bytes from `at`, `length`
+/// of them.
+///
+/// # Safety
+///
+/// As for [`table_of_tables`], and only the root pointer and the tables it
+/// leads to may be asked for, each with the length it states.
+#[cfg(any(feature = "damage-madt", feature = "move-listed-table"))]
+unsafe fn firmware_bytes(at: u64, length: usize) -> &'static [u8] {
+    // SAFETY: by the contract the tables are identity mapped and readable,
+    // and nothing writes them while the slice lives.
+    unsafe { core::slice::from_raw_parts(at as *const u8, length) }
+}
+
+/// For the boot test's ACPI scenarios only: the address and length of the
+/// table of tables the root pointer at `root` names, and the table read
+/// with the ACPI reader, or `None` if a step fails.
+///
+/// # Safety
+///
+/// Boot services must be running, so that memory is identity mapped (UEFI
+/// 2.10, section 2.3.4), and `root` must be the address the firmware's
+/// configuration table gave: its tables are the firmware's, in memory it
+/// gave over to them, which nothing else reads or writes meanwhile.
+#[cfg(any(feature = "damage-madt", feature = "move-listed-table"))]
+unsafe fn table_of_tables(root: u64) -> Option<(u64, usize, bismuth_acpi::TableList<'static>)> {
+    use bismuth_acpi::{Header, Root, Rsdp, TableList};
+    // SAFETY: by this function's contract; only the root pointer and the
+    // table it names are asked for, each with the length it states.
+    let bytes = |at: u64, length: usize| unsafe { firmware_bytes(at, length) };
+    let mut length = 20;
+    for _ in 0..3 {
+        match Rsdp::length(bytes(root, length)) {
+            Ok(wanted) if wanted > length => length = wanted,
+            Ok(_) => break,
+            Err(_) => return None,
+        }
+    }
+    let rsdp = Rsdp::read(bytes(root, length)).ok()?;
+    let list_at = match rsdp.root() {
+        Root::Rsdt(address) => u64::from(address),
+        Root::Xsdt(address) => address,
+    };
+    let header = Header::read(bytes(list_at, 36)).ok()?;
+    let list = TableList::read(bytes(list_at, header.length)).ok()?;
+    Some((list_at, header.length, list))
+}
+
+/// For the boot test's `listed-table-skipped` scenario only: points the
+/// first entry of the table of tables at 640 KiB, in the legacy hole the
+/// memory map does not list, and sets the table's checksum byte (9, ACPI
+/// 6.5, section 5.2.6) so that it still sums to zero. The entries start at
+/// byte 36, 4 bytes each in an RSDT and 8 in an XSDT (sections 5.2.7 and
+/// 5.2.8). Does nothing if a step fails or nothing is listed.
+///
+/// # Safety
+///
+/// As for [`table_of_tables`].
+#[cfg(feature = "move-listed-table")]
+unsafe fn move_listed_table(root: u64) {
+    /// The legacy hole: listed by no memory map, in a block that holds
+    /// usable memory.
+    const HOLE: u64 = 0xA_0000;
+    // SAFETY: by this function's contract.
+    let Some((list_at, length, list)) = (unsafe { table_of_tables(root) }) else {
+        return;
+    };
+    if list.addresses().next().is_none() {
+        return;
+    }
+    let size = if list.is_extended() { 8 } else { 4 };
+    // `list` and the bytes it lends are not used from here on.
+    let entry = (list_at + 36) as *mut u8;
+    let checksum = (list_at + 9) as *mut u8;
+    // SAFETY: the first entry and the checksum byte lie inside the table of
+    // tables' `length` bytes, which are identity mapped firmware memory
+    // holding ACPI tables that nothing else uses meanwhile.
+    unsafe {
+        for (offset, byte) in HOLE.to_le_bytes().iter().take(size).enumerate() {
+            entry.add(offset).write_volatile(*byte);
+        }
+        checksum.write_volatile(0);
+        let sum = (0..length).fold(0u8, |sum, at| {
+            sum.wrapping_add(((list_at as usize + at) as *const u8).read_volatile())
+        });
+        checksum.write_volatile(sum.wrapping_neg());
+    }
+}
+
 /// For the boot test's `damaged-madt` scenario only: flips the low bit of
 /// the MADT's OEM revision (byte 24 of its header, ACPI 6.5, section
 /// 5.2.6), so that its checksum fails and nothing else about it changes.
@@ -293,40 +387,16 @@ fn read_kernel(
 ///
 /// # Safety
 ///
-/// Boot services must be running, so that memory is identity mapped (UEFI
-/// 2.10, section 2.3.4), and `root` must be the address the firmware's
-/// configuration table gave: its tables are the firmware's, in memory it
-/// gave over to them, which nothing else reads or writes meanwhile.
+/// As for [`table_of_tables`].
 #[cfg(feature = "damage-madt")]
 unsafe fn damage_madt(root: u64) {
-    use bismuth_acpi::{Header, Root, Rsdp, TableList};
-    let bytes = |at: u64, length: usize| -> &'static [u8] {
-        // SAFETY: by the contract the tables are identity mapped and
-        // readable. Only the root pointer and the tables it leads to are
-        // asked for, each with the length it states.
-        unsafe { core::slice::from_raw_parts(at as *const u8, length) }
-    };
-    let mut length = 20;
-    for _ in 0..3 {
-        match Rsdp::length(bytes(root, length)) {
-            Ok(wanted) if wanted > length => length = wanted,
-            Ok(_) => break,
-            Err(_) => return,
-        }
-    }
-    let Ok(rsdp) = Rsdp::read(bytes(root, length)) else {
+    use bismuth_acpi::Header;
+    // SAFETY: by this function's contract.
+    let Some((_, _, list)) = (unsafe { table_of_tables(root) }) else {
         return;
     };
-    let list_at = match rsdp.root() {
-        Root::Rsdt(address) => u64::from(address),
-        Root::Xsdt(address) => address,
-    };
-    let Ok(header) = Header::read(bytes(list_at, 36)) else {
-        return;
-    };
-    let Ok(list) = TableList::read(bytes(list_at, header.length)) else {
-        return;
-    };
+    // SAFETY: as above; the listed tables' headers, 36 bytes each.
+    let bytes = |at: u64, length: usize| unsafe { firmware_bytes(at, length) };
     for address in list.addresses() {
         if Header::read(bytes(address, 36)).is_ok_and(|header| header.signature == *b"APIC") {
             let byte = (address + 24) as *mut u8;
