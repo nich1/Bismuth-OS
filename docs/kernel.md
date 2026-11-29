@@ -839,8 +839,11 @@ as the kernel's, which never go to the tracker, so it stays unreclaimed,
 4 KiB, until the kernel reclaims its own boot-time memory, a later task.
 The firmware's lower tables, in boot-services memory, are no longer
 reachable from CR3 either; boot-services memory is free to reclaim from
-here, but the kernel does not reclaim it yet (and the tracker does not
-cover all of it: issue 77).
+here as far as the tables go, but a device the firmware left able to
+reach memory may still be using it, and the rule in "Reaching a device"
+("What the firmware leaves, and what the reset leaves") says when it may
+be given out. The kernel does not reclaim it yet (and the tracker does
+not cover all of it: issue 77).
 
 **Where it sits in the order.** The proof of the map, the ACPI reading
 and the tracker come first: the switch needs the map proved (it reads
@@ -1399,6 +1402,26 @@ the timer also end at their reference time. The bounds as they stand:
 | Each of the calibration's measurements, at most 5 | 10 ms | 200,000 | the same | the same, in under a second |
 | The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
 | The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
+| The NVMe controller becoming ready, when found enabled and not ready | CAP.TO × 500 ms: `enabled but not ready within <n> ms` | CAP.TO × 10,000,000: 150,000,000 for QEMU's 15, 2,550,000,000 for the largest, 255 | `the clock failed: the reference clock stopped: ...` | `the clock failed: a wait reached its bound of <n> turns`, about 9 minutes, or 2.5 hours |
+| The NVMe controller's ready clearing, after CC is written or in a reset found under way | CAP.TO × 500 ms: `still ready <n> ms after CC was written`, `a reset found under way not done within <n> ms` | the same | the same, after `CC written; the clock failed: ` if CC was written | the same |
+
+The two NVMe waits (`nvme::reset`, "Resetting it" in "Reaching a
+device") take their time from the controller: CAP.TO × 500 ms, 7.5 s
+for QEMU's TO of 15 and 127.5 s at most, TO being 8 bits. Their counted
+bound is worked out as every other: the time over 50 ns, so CAP.TO ×
+500,000,000 ns over 50 is CAP.TO × 10,000,000 turns. For a clock that
+creeps that is long. At the 3.6 µs a turn measured below for a turn that
+reads the HPET alone, 150,000,000 turns come to 540 s, about 9 minutes,
+and 2,550,000,000 to 9,180 s, about 2.5 hours; a turn of these waits
+also reads CSTS, so it costs more and the wait lasts longer still. A
+controller found enabled and not ready meets both waits, one after the
+other, so twice that. The kernel carries on after either, with its line,
+but a boot held for hours is in effect a boot that hangs. A tighter
+counted bound would be right for these two waits, since each turn reads
+a device register as well as the clock; but how long such a read takes
+at the least has not been measured on any real machine, and a bound
+that a clock keeping time can meet turns a good reset into an error, so
+it is left at 50 ns a turn until it has been.
 
 A clock that stops is one that reads the same 100,000 times in a row
 (`timing::STALL_READS`): with the HPET frozen once the calibration
@@ -2159,6 +2182,22 @@ the clock read 0 every time, the reset still went through under QEMU,
 well before the wait could find the clock stopped, with `waited=0us`,
 which a floor of 0 had let pass.
 
+Not tested: which way the kept clock's counter moves. `Reference::keep`
+(`kernel/src/controllers.rs`, which no host test builds) gives the reset
+the clock's rate and counter, and nothing but this range guards the
+counter. Broken on purpose to give the HPET the interval timer's 16-bit
+down counter, the reset still went through under QEMU, with
+`waited=594us`: each step of an up counter read as a step down, (65,536
+− d) ticks of 10 ns for a true d, so every deadline timed by that clock
+comes early, by a factor that depends on how far apart its reads are
+(about ten on that boot). The range's top is not brought down to catch
+it. Under emulation the figure is the host's time: a host that holds
+QEMU's processor thread back during the wait's one turn adds
+milliseconds (as the calibration's forced stalls did, in "Calibrating
+the timer"), and the broken figure falls as the true one grows, the two
+meeting at about 328 us, so no top below the controller's own bound
+both catches the break and lets every loaded host through.
+
 **What the firmware leaves, and what the reset leaves.** Under QEMU
 the firmware leaves the controller's command register at `0x0007`, I/O
 and memory decoding and bus mastering all on (QEMU's monitor, `xp /1wx
@@ -2230,19 +2269,31 @@ controller and its bus mastering stay as the firmware left them, and the
 rule of the paragraph above stands. The reset's error line
 is `BISMUTH KERNEL NVME RESET ERROR: <ssss:bb:dd.f> `, what came of the
 reset, `; ` and what came of bus mastering. Of the reset, `disabled in
-<n>us` if it went well, or one of: `still ready <n> ms after the reset:
-csts=<value>` (the wait reached CAP.TO), `fatal status still set after
-the reset: csts=<value>`, `CC reads <value> after <value> was written:
+<n>us` if it went well, or one of: `still ready <n> ms after CC was
+written: csts=<value>` (the wait after the kernel's own reset reached
+CAP.TO), `a reset found under way not done within <n> ms, CC not
+written: csts=<value>` (EN found 0 and RDY 1, and the wait for that
+reset reached CAP.TO), `fatal status still set after CC was written:
+csts=<value>` or, with EN found 0, `found disabled with fatal status
+set, CC not written: csts=<value>`, `CC reads <value> after <value> was written:
 the reset did not take`, `enabled but not ready within <n> ms, so not
-reset: csts=<value>`, `a register may not be read or written: ` and the
-refusal, or `the clock failed: ` and the timer's words for it (`the
+reset: csts=<value>`, `a register may not be read: ` and the refusal,
+`CC may not be written: ` and `the register may not be written at
+<offset>` or `the register is not 4-byte aligned at <address>` (nothing
+was written), or `the clock failed: ` and the timer's words for it (`the
 reference clock stopped: ...`, `a wait reached its bound of <n> turns`,
-...). Of bus mastering, `bus mastering turned off: command=<value>`,
+...), after `CC written; ` when the clock failed in the wait that follows
+the write, so that the controller is being reset with the outcome
+unseen. Of bus mastering, `bus mastering turned off: command=<value>`,
 `bus mastering was off: command=<value>`, or `turning bus mastering off:
 ` and `bus mastering did not turn off: the command register reads
 <value>` or a refused access. Each is tested on the development machine
 over a fake controller, a fake clock and a fake function; QEMU's
-machines give none.
+machines give none. So is the order `nvme::take` keeps, which
+`kernel/src/storage.rs` only wires to the hardware: every access of the
+reset before the first to the command register, bus mastering turned
+off after each way the reset can fail, and the wait's timeout the one in
+the CAP read from the controller.
 
 **Where the rules come from.** PCI Local Bus Specification 3.0, chapter
 6, "Configuration Space": "Configuration Space Organization" for the

@@ -76,10 +76,15 @@ fn reach<'a>(
     // those queues point to; the kernel gives it no command, no doorbell
     // write and no memory of its own to reach, and gives out no
     // boot-services memory (the tracker is never given any, "Free memory"
-    // in `docs/kernel.md`). Once the reset has disabled it and bus
-    // mastering is off, it can reach no memory at all, so boot-services
-    // memory may then be given out as far as this controller goes; where
-    // either step failed, its line says so and the rule stands.
+    // in `docs/kernel.md`). Once bus mastering is off, turned off or found
+    // off, it can reach no memory, whatever the reset gave (2.1.2, BME), so
+    // boot-services memory may then be given out as far as this controller
+    // goes. Only that far: the other devices the firmware drove are not
+    // looked at (under QEMU the USB controller is left with bus mastering
+    // on, though halted), and giving that memory out waits on them too.
+    // Where bus mastering could not be turned off, or a step before the
+    // reset failed so that neither was tried, its line says so and the
+    // rule stands.
     let mut config = unsafe { ecam::config(kept, controller.at) }.ok_or(NvmeError::NoBus)?;
     let sized = found::size_bar(&mut config, 0).map_err(NvmeError::Sizing)?;
     let block = nvme::block(&sized)?;
@@ -108,28 +113,17 @@ fn reach<'a>(
     Ok((reached, registers, config))
 }
 
-/// Takes the controller from the firmware: resets it through `registers`
-/// (`nvme::reset`), timed by `clock`, then turns its bus mastering off
-/// through `config` whatever the reset gave, so that a controller that did
-/// not reset can still reach no memory. Its state stays in this frame,
-/// not `kernel_main`'s.
+/// Takes the controller from the firmware (`nvme::take`, which decides the
+/// order: the reset through `registers`, timed by `clock`, then bus
+/// mastering turned off through `config` whatever the reset gave). Its
+/// state stays in this frame, not `kernel_main`'s.
 fn take(
     registers: &device::Registers,
     config: &mut ecam::Config<'_>,
     reached: &Reached,
     clock: &Timekeeper,
 ) -> Taken {
-    let reset = nvme::reset(
-        &mut Controller(registers),
-        reached.values.capabilities,
-        &Clock(clock),
-    );
-    let master = found::stop_bus_mastering(config);
-    Taken {
-        at: reached.at,
-        reset,
-        master,
-    }
+    nvme::take(&mut Controller(registers), config, reached, &Clock(clock))
 }
 
 /// The controller's register block, mapped; read only by
