@@ -913,15 +913,19 @@ pixels. The boot stage found it and the mode it is in (`docs/boot.md`,
 `xtask`; the console and the mapping are in `kernel/src/mirror.rs`; the
 drawing is the `bismuth-display` library's.
 
-**The mode.** The kernel reads the mode's 36 bytes with the library and
-checks it against the frame buffer's size (`ModeInformation::layout`): it
-draws only into a mode with a frame buffer, a known pixel format, a
-non-zero size, lines at least as long as the width, masks (in the
-bit-mask format) that are non-empty, apart, each one run of bits and
-covering all 32 bits between them, and a frame buffer at least as large
-as the mode needs. Then it holds the mode to limits of its own, before
-anything is mapped: at most 16,384 pixels wide, 16,384 lines tall, and
-512 MiB of frame buffer (lines times bytes a line). A display of 8K at 32
+**The mode.** The kernel reads the mode's 36 bytes with the library and,
+before anything is mapped, checks it in three steps (`screen::check`).
+First its own limits on the size: at most 16,384 pixels wide and 16,384
+lines tall. Then the library's check against the frame buffer's size
+(`ModeInformation::layout`): it draws only into a mode with a frame
+buffer, a known pixel format, masks (in the bit-mask format) that are
+non-empty, apart, each one run of bits and covering all 32 bits between
+them, a non-zero size, lines at least as long as the width, and a frame
+buffer at least as large as the mode needs. Last its own limit on the
+bytes: at most 512 MiB of frame buffer (lines times bytes a line). So
+the first refusal is the one reported: a 0 by 20000 mode is refused as
+too tall, not as zero-sized, and a mode with no frame buffer that is
+20000 pixels wide as too wide. A display of 8K at 32
 bits a pixel needs about 127 MiB, one of 16K (15360 by 8640) about 506
 MiB, so every real display fits; a mode past them is a wrong one, and
 mapping it would take a table frame for every 2 MiB and clear every byte,
@@ -929,6 +933,12 @@ over whatever lies there: a boot stage made to report 65535 by 65535 with
 a size to match kept the kernel busy with 16 GiB, printing nothing after
 its leak test, for the three minutes it was watched; with the limits it
 prints `the mode is wider than 16384 pixels: 65535` and ends normally.
+A mode inside the limits is accepted whatever the device really has:
+nothing compares the stated size with the device's memory. With the
+largest accepted mode, 16384 by 8192 (512 MiB), stated over QEMU's 16 MiB
+display device, the kernel took about 43 s to map and clear it, printing
+nothing meanwhile, and the clear wrote past the device's memory. A real
+large mode, 2560 by 1600, took about 0.8 s.
 QEMU's mode is 1280 by 800, blue-green-red, 1280 pixels a line, a frame
 buffer of exactly 4,096,000 bytes at `0x80000000`:
 what the library expected, its verifier's blue-green-red included, and
@@ -1003,7 +1013,10 @@ lines of about 250 bytes exist on other branches, and 512 leaves room for
 those with their numbers at their widest. A line longer than the buffer
 is drawn in parts as the buffer fills, whole characters only, so for such
 a line the guarantee holds only for the parts drawn: a fault while one is
-drawn could still cut the line on the port.
+drawn could still cut the line on the port. Text that does not end in a
+newline is never drawn, only sent to the port: every line the kernel
+prints today ends in one, and nothing checks that a future last line
+does.
 
 The line and the console live in one static behind a flag that is
 *taken*, never waited for: a writer takes it with an atomic swap, and if
@@ -1028,7 +1041,11 @@ line that was being drawn is whole there already. One that arrives while
 a line is being sent, not drawn, ends that line where it was, on the port
 as on the screen: that is the serial writer's own limit, not the
 screen's; its report then follows the start of that line in the buffer
-and is drawn with it. Under QEMU, with lines of 175 characters that wrap
+and is drawn with it. There is one short window in which the two differ:
+after the line's last piece, with its newline, is on the port but before
+the mirror has collected it. Then the port shows the whole line and the
+report on a row of its own, while the screen shows the line without its
+last piece and the report joined to the same row. Under QEMU, with lines of 175 characters that wrap
 and scroll in the middle of a piece, the monitor's `nmi` command sent
 while the console drew gave a whole report after a whole line three
 times out of three, where drawing each piece had cut the line before the

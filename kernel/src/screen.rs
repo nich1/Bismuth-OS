@@ -96,11 +96,14 @@ pub const MOST_WIDTH: u32 = 16_384;
 pub const MOST_HEIGHT: u32 = 16_384;
 pub const MOST_BYTES: u64 = 512 << 20;
 
-/// Checks the display the hand-off gives with the `display` library: the
-/// mode must be one it draws into and the frame buffer as large as the mode
-/// needs; then holds it to [`MOST_WIDTH`], [`MOST_HEIGHT`] and
-/// [`MOST_BYTES`], picks the scale, and refuses a screen smaller than one
-/// cell.
+/// Checks the display the hand-off gives, in this order: reads the mode
+/// with the `display` library; holds its width and height to
+/// [`MOST_WIDTH`] and [`MOST_HEIGHT`]; then has the library check that the
+/// mode is one it draws into and the frame buffer as large as the mode
+/// needs; then holds the mode's bytes to [`MOST_BYTES`], picks the scale,
+/// and refuses a screen smaller than one cell. So a mode both too wide or
+/// too tall and wrong in a way the library refuses is refused as too wide
+/// or too tall.
 pub fn check(display: &Display) -> Result<Checked, ScreenError> {
     let mode = ModeInformation::read(&display.mode).map_err(ScreenError::Mode)?;
     if mode.horizontal_resolution > MOST_WIDTH {
