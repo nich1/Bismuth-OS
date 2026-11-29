@@ -49,10 +49,6 @@ pub struct Location {
 /// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PciError {
-    /// Looking for the MCFG among the ACPI tables failed.
-    Acpi(AcpiError),
-    /// The reader refused the MCFG at this address.
-    Mcfg { at: u64, error: ReaderError },
     /// The MCFG's entry `index` ends at a bus before the one it starts at.
     EntryBuses { index: u64, start: u8, end: u8 },
     /// The window of the MCFG's entry `index`, from this base, does not fit
@@ -612,8 +608,7 @@ pub fn event_line(event: &Event<'_>) -> Line {
 /// `BISMUTH KERNEL PCI WALK entries=<n> buses=<n> functions=<n>
 /// skipped=<n> hosts=<n> frames=<n> in-use=<n> stack=<bytes>`: what the
 /// walk found and took ([`Walked`]), the frames the tracker has in use
-/// after it, and how deep below the stack's top the search for the MCFG
-/// and the walk took the stack.
+/// after it, and how deep below the stack's top the walk took the stack.
 pub fn walked_line(walked: &Walked, in_use: u64, stack: u64) -> Line {
     let mut line = Line::new("BISMUTH KERNEL PCI WALK entries=");
     line.push_decimal(walked.entries)
@@ -653,29 +648,37 @@ pub fn push_device(line: &mut Line, error: DeviceError) {
     }
 }
 
+/// The line printed when the ACPI tables list an MCFG at `at` that the
+/// reader refuses with `error`: `BISMUTH KERNEL PCI NO MCFG: ` and why. The
+/// kernel does without the buses, as with none listed.
+pub fn no_mcfg_line(at: u64, error: ReaderError) -> Line {
+    let mut line = Line::new(NO_MCFG);
+    line.push(": ");
+    match error {
+        ReaderError::Table(error) => acpi::push_reason(
+            &mut line,
+            &AcpiError::Table {
+                name: acpi::Name::Mcfg,
+                at,
+                error,
+            },
+        ),
+        other => {
+            line.push("the MCFG at ").push_hex(at).push(match other {
+                ReaderError::BadSignature => " has the wrong signature",
+                ReaderError::Truncated => " is shorter than its reserved bytes",
+                ReaderError::PartialEntry => " is not a whole number of entries",
+                _ => " is refused by the reader",
+            });
+        }
+    }
+    line
+}
+
 /// `BISMUTH KERNEL PCI ERROR: ` and what went wrong.
 pub fn error_line(error: &PciError) -> Line {
     let mut line = Line::new("BISMUTH KERNEL PCI ERROR: ");
     match *error {
-        PciError::Acpi(error) => acpi::push_reason(&mut line, &error),
-        PciError::Mcfg { at, error } => match error {
-            ReaderError::Table(error) => acpi::push_reason(
-                &mut line,
-                &AcpiError::Table {
-                    name: acpi::Name::Mcfg,
-                    at,
-                    error,
-                },
-            ),
-            other => {
-                line.push("the MCFG at ").push_hex(at).push(match other {
-                    ReaderError::BadSignature => " has the wrong signature",
-                    ReaderError::Truncated => " is shorter than its reserved bytes",
-                    ReaderError::PartialEntry => " is not a whole number of entries",
-                    _ => " is refused by the reader",
-                });
-            }
-        },
         PciError::EntryBuses { index, start, end } => {
             line.push("the MCFG's entry ")
                 .push_decimal(index)
@@ -1649,36 +1652,30 @@ mod tests {
             device: 3,
             function: 4,
         };
-        let cases = [
+        for (error, text) in [
             (
-                PciError::Acpi(AcpiError::Refused {
-                    name: acpi::Name::Mcfg,
-                    at: 0xF776000,
-                    refusal: acpi::Refusal::NotAcpi,
-                }),
-                "the MCFG at 0xf776000 is not in ACPI memory",
-            ),
-            (
-                PciError::Mcfg {
-                    at: 0xF776000,
-                    error: ReaderError::Table(bismuth_acpi::Error::BadChecksum),
-                },
+                ReaderError::Table(bismuth_acpi::Error::BadChecksum),
                 "the MCFG at 0xf776000 fails its checksum",
             ),
             (
-                PciError::Mcfg {
-                    at: 0xF776000,
-                    error: ReaderError::Truncated,
-                },
+                ReaderError::Truncated,
                 "the MCFG at 0xf776000 is shorter than its reserved bytes",
             ),
             (
-                PciError::Mcfg {
-                    at: 0xF776000,
-                    error: ReaderError::PartialEntry,
-                },
+                ReaderError::PartialEntry,
                 "the MCFG at 0xf776000 is not a whole number of entries",
             ),
+            (
+                ReaderError::BadSignature,
+                "the MCFG at 0xf776000 has the wrong signature",
+            ),
+        ] {
+            assert_eq!(
+                no_mcfg_line(0xF776000, error).as_str(),
+                format!("BISMUTH KERNEL PCI NO MCFG: {text}")
+            );
+        }
+        let cases = [
             (
                 PciError::EntryBuses {
                     index: 1,
@@ -1766,8 +1763,8 @@ mod tests {
         table[20] ^= 1;
         let error = Mcfg::read(&table).map(|_| ()).unwrap_err();
         assert_eq!(
-            error_line(&PciError::Mcfg { at: 0x1000, error }).as_str(),
-            "BISMUTH KERNEL PCI ERROR: the MCFG at 0x1000 fails its checksum"
+            no_mcfg_line(0x1000, error).as_str(),
+            "BISMUTH KERNEL PCI NO MCFG: the MCFG at 0x1000 fails its checksum"
         );
     }
 }

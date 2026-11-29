@@ -166,12 +166,23 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     };
     // The ACPI tables, through the map. Without them the next steps (the
     // interrupt controllers) cannot be taken, so an error stops the kernel
-    // like the others.
+    // like the others. A listed table it does without that cannot be read
+    // is a line of its own, for the first few, and the reading goes on.
     let memory = AcpiMemory {
         read: &read,
         physical: &physical,
     };
-    let tables = match acpi::read_tables(&read, &memory) {
+    let mut skipped = 0u64;
+    let result = acpi::read_tables(&read, &memory, &mut |skip| {
+        if skipped < acpi::SKIPS_SHOWN {
+            print_line(&serial, &acpi::skip_line(&skip));
+        }
+        skipped = skipped.saturating_add(1);
+    });
+    if let Some(line) = acpi::more_skipped_line(skipped) {
+        print_line(&serial, &line);
+    }
+    let tables = match result {
         Ok(tables) => {
             serial.write_str(acpi::summary_line(&tables.summary).as_str());
             tables
@@ -228,7 +239,7 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         &mut memory,
         root,
         &mut devices,
-        &read,
+        tables.mcfg,
         &physical,
         &mut kept,
         &serial,

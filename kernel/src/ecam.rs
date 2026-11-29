@@ -9,48 +9,49 @@
 //! configuration space again ([`config`]; `docs/kernel.md`, "Reaching a
 //! device").
 
-use bismuth_handoff::Handoff;
-
 use crate::found::{self, Kept};
 use crate::pci::{self, Event, Location, Mapped, PciError};
 use crate::physical::{self, Physical};
 use crate::space::{self, DeviceArea, DeviceError};
-use crate::{AcpiMemory, Memory, acpi, device, serial};
+use crate::{Memory, device, serial};
 
-/// Finds the MCFG, prints a line per entry, walks the buses, printing a
-/// line per function found, and prints `BISMUTH KERNEL PCI WALK ...` with
-/// the frames the tracker has in use after it, keeping in `kept` the
-/// functions found and followed and every bus's mapping, up to its bounds
-/// (past them, `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG prints
-/// [`pci::NO_MCFG`] and the walk's line with nothing walked. On a failure
-/// prints its error line and stops.
+/// Reads the MCFG the ACPI reading kept (`found`: its address and bytes),
+/// prints a line per entry, walks the buses, printing a line per function
+/// found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames the
+/// tracker has in use after it, keeping in `kept` the functions found and
+/// followed and every bus's mapping, up to its bounds (past them,
+/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG prints
+/// [`pci::NO_MCFG`], and one the reader refuses [`pci::no_mcfg_line`]: the
+/// kernel does without the buses, keeps nothing in `kept`, and prints the
+/// walk's line with nothing walked. On a failure of the walk prints its
+/// error line and stops.
 pub fn walk_buses(
     memory: &mut Memory,
     root: u64,
     area: &mut DeviceArea,
-    read: &Handoff,
+    found: Option<(u64, &[u8])>,
     physical: &Physical,
     kept: &mut Kept<device::Registers>,
     serial: &serial::Com1,
 ) {
-    // How deep the search and the walk take the stack, for the line.
+    // How deep the walk takes the stack, for the line.
     crate::cpu::mark_stack();
-    let tables = AcpiMemory { read, physical };
     let fail = |error: PciError| -> ! {
         crate::print_line(serial, &pci::error_line(&error));
         crate::stop_failed()
     };
-    let found = acpi::find(read, &tables, *b"MCFG", acpi::Name::Mcfg)
-        .unwrap_or_else(|error| fail(PciError::Acpi(error)));
-    let walked = match found {
+    let mcfg = found.map(|(at, bytes)| (at, bismuth_pci::Mcfg::read(bytes)));
+    let walked = match mcfg {
         None => {
             serial.write_str(pci::NO_MCFG);
             serial.write_str("\n");
             pci::Walked::default()
         }
-        Some((at, bytes)) => {
-            let mcfg = bismuth_pci::Mcfg::read(bytes)
-                .unwrap_or_else(|error| fail(PciError::Mcfg { at, error }));
+        Some((at, Err(error))) => {
+            crate::print_line(serial, &pci::no_mcfg_line(at, error));
+            pci::Walked::default()
+        }
+        Some((_, Ok(mcfg))) => {
             for entry in mcfg.allocations() {
                 crate::print_line(serial, &pci::entry_line(&entry));
             }

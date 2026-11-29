@@ -764,8 +764,8 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against about 10 KiB measured in
-/// the debug kernel the boot test runs, so a change that makes the proof
+/// use, as its line reports them: 24 KiB, against 16,064 to 16,080 measured
+/// in the debug kernel the boot test runs, so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
@@ -941,10 +941,10 @@ fn default_screen_line() -> String {
 /// The kernel's line when the boot stage found no display.
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
-/// The most bytes of its stack the kernel's search for the MCFG and walk
-/// of the PCI buses may use, as its line reports them: 32 KiB, against
-/// 19,544 measured in the debug kernel the boot test runs, so a change that
-/// makes the walk much deeper fails here while half the stack is unused.
+/// The most bytes of its stack the kernel's walk of the PCI buses may use,
+/// as its line reports them: 32 KiB, against 20,520 to 20,536 measured in
+/// the debug kernel the boot test runs, so a change that makes the walk
+/// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
 /// The functions QEMU's q35 machine has as the boot test runs it, as the
@@ -1106,7 +1106,7 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 13,824 to 13,856 measured in the debug kernel.
+/// proof's figure is: 14,576 to 14,608 measured in the debug kernel.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -1276,11 +1276,14 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
 /// the local APIC at its architectural address and one I/O APIC at its
 /// usual one; the five interrupt source overrides QEMU lists (`acpi/src/tests.rs`
 /// reads them); and the legacy controllers. QEMU's MADT is revision 3, below
-/// the one where "online capable" means something, so `more` is 0.
+/// the one where "online capable" means something, so `more` is 0. It has
+/// no x2APIC NMI entries. Its XSDT lists six tables, five without the HPET,
+/// every one read.
 fn acpi_line(processors: u32) -> String {
     format!(
         "BISMUTH KERNEL ACPI processors={processors} more=0 lapic=0xfee00000 ioapics=1 \
-         ioapic=0xfec00000 overrides=5 pic=1"
+         ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
+         read=[=acpi_tables] skipped=0"
     )
 }
 
@@ -1724,10 +1727,16 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         last + 16,
         get_u64(kernel, last + 16) | !(place::PAGE_SIZE - 1),
     );
-    // And cut to the bytes it has in the file (`p_filesz`, at 32), so it
-    // still ends inside that page, which the ELF reader requires: the
-    // kernel's writable segment is mostly zeros that take no file space.
-    set_u64(&mut top_page, last + 40, get_u64(kernel, last + 32));
+    // And cut to the bytes it has in the file (`p_filesz`, at 32), and to
+    // no more than the rest of that page short of its last byte, so its
+    // end is still an address, which the ELF reader requires: the kernel's
+    // writable segment is mostly zeros that take no file space, but where
+    // it starts in its page moves with the code before it, and its file
+    // bytes can reach the page's end.
+    let in_page = get_u64(kernel, last + 16) & (place::PAGE_SIZE - 1);
+    let kept_bytes = get_u64(kernel, last + 32).min(place::PAGE_SIZE - 1 - in_page);
+    set_u64(&mut top_page, last + 32, kept_bytes);
+    set_u64(&mut top_page, last + 40, kept_bytes);
     // The real kernel on a processor without no-execute pages: the
     // `qemu64` model, QEMU's default for this machine, with the feature
     // (CPUID 80000001h, EDX bit 20) taken away.
@@ -2264,6 +2273,39 @@ fn acpi_error_scenarios(
     ])
 }
 
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `move-listed-table`, whose table of tables names 640 KiB, which the
+/// memory map does not list, for its first table: the kernel skips that
+/// table with a line of its own, counts it on its ACPI line and ends
+/// normally.
+fn listed_table_skipped_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started(
+                "listed-table-skipped",
+                kernel,
+                KERNEL_MARKER,
+                KERNEL_SUCCESS_EXIT,
+            )?,
+            1,
+        ),
+        &SMALL,
+    );
+    let at = line_starting(&scenario, "BISMUTH KERNEL ACPI ")?;
+    scenario.lines[at] = scenario.lines[at].replace(
+        "read=[=acpi_tables] skipped=0",
+        "read=[=acpi_tables-1] skipped=1",
+    );
+    scenario.lines.insert(
+        at,
+        "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does \
+         not cover"
+            .to_string(),
+    );
+    scenario.boot = Some(boot);
+    Ok(scenario)
+}
+
 /// The real kernel file `kernel` on a machine with two processors and room
 /// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
 /// too, not enabled, so the kernel must count two.
@@ -2636,6 +2678,7 @@ const NO_ACPI_BOOT: &str = "target/boot-no-acpi/BOOTX64.EFI";
 const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
 const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
 const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
+const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
 
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
@@ -2694,6 +2737,11 @@ fn test() -> Result<()> {
         copy_file(&build_boot(&["qemu-exit", feature])?, &path)?;
         acpi_boots.push(path);
     }
+    let moved_table = root().join(MOVED_TABLE_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "move-listed-table"])?,
+        &moved_table,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -2719,6 +2767,7 @@ fn test() -> Result<()> {
         &LARGE,
     ));
     all.push(processors_scenario(&kernel)?);
+    all.push(listed_table_skipped_scenario(&kernel, moved_table)?);
     all.push(no_hpet_scenario(&kernel)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
@@ -4221,7 +4270,8 @@ mod tests {
             assert_eq!(
                 scenario.lines[13],
                 "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
-                 ioapic=0xfec00000 overrides=5 pic=1"
+                 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
+                 read=[=acpi_tables] skipped=0"
             );
             // The boot stage's usable pages less the 160 held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
@@ -4562,6 +4612,35 @@ mod tests {
             line,
             "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
         ));
+    }
+
+    #[test]
+    fn the_skipped_table_scenario_adds_its_line_and_counts_it() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boot = PathBuf::from("moved-table.efi");
+        let skipped =
+            super::listed_table_skipped_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(skipped.boot, Some(boot));
+        assert_eq!(skipped.exit_code, 65);
+        assert_eq!(skipped.lines.len(), normal.lines.len() + 1);
+        assert_eq!(skipped.lines[..13], normal.lines[..13]);
+        assert_eq!(
+            skipped.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map \
+             does not cover"
+        );
+        assert!(super::line_matches(
+            &skipped.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1"
+        ));
+        assert!(!super::line_matches(
+            &skipped.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0"
+        ));
+        assert_eq!(skipped.lines[15..], normal.lines[14..]);
     }
 
     #[test]
