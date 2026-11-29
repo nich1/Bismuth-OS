@@ -269,7 +269,7 @@ changes it cannot make (see "What it cannot do") are still made by hand.
 
 ```sh
 cargo xtask mutate --package bismuth-timers               # a library's own tests
-cargo xtask mutate --file gpt/src/lib.rs --lines 400-460  # only the new lines
+cargo xtask mutate --file gpt/src/lib.rs --lines 400-460,520-530  # only the new lines
 cargo xtask mutate --file kernel/src/physical.rs          # tested through xtask
 cargo xtask mutate --package bismuth-gpt --only compare,guard --limit 30 --seed 4
 cargo xtask mutate --package bismuth-gpt --list           # what it would change
@@ -278,12 +278,37 @@ cargo xtask mutate --package bismuth-gpt --list           # what it would change
 `--package` takes a package's source files: those its crate roots reach
 through `mod` declarations, without `#[cfg(test)]` modules, `tests.rs`
 files and anything in a `tests` folder; `--file` takes one of them. The
-tests are `cargo test --package <its package>`, except for a file of the
-boot stage or the kernel that `xtask` compiles in as a test module (see the
-top of `xtask/src/main.rs`): those run as `--package xtask <module>`, for
-example `--package xtask kernel_physical`. `--test "<arguments>"` gives
-other arguments for `cargo test`. `--only` and `--lines` narrow the
-changes; `--limit` with an optional `--seed` (1 if not given) takes a
+tests are `cargo test --package <its package>`, except for a file that
+`xtask` compiles in through a `#[path = "..."] mod <module>;` declaration,
+under `#[cfg(test)]` or not (see the top of `xtask/src/main.rs`): those run
+as `--package xtask <module>`, under the module's name, which need not be
+the file's (`kernel/src/physical.rs` runs `--package xtask kernel_physical`,
+`boot/src/leave.rs` `--package xtask leave`). A file compiled in under
+several modules runs the tests of each, as `--package xtask -- <module>
+<module>` (the test program runs a test whose name holds any of them). The
+command finds these by reading the declarations in every file of `xtask`,
+its test code included, with the path in a plain or raw string and with `/`
+or `\` between names, so a new one needs no change to it; it misses one
+inside an inline `mod { ... }`, one under `cfg_attr`, and a path or a
+whole declaration a macro makes. A file whose only declaration is one of
+those is refused as compiled in nowhere that the command can see; a file
+with another declaration it does read runs that module's tests and leaves
+the missed module's out, without saying so. A file of a package that builds only for its own target (one missing
+from `default-members` in `Cargo.toml`: `boot` and `kernel`) that `xtask`
+does not compile in is refused, since no host test builds it and only the
+boot test exercises it. Naming that package with `--package` for a file
+`xtask` does compile in is refused too, with the modules to use instead.
+The first line of the output names the tests and why
+they were chosen. `--test "<arguments>"` gives other arguments for `cargo
+test`, and is taken whatever the default would have been, refused file
+included. `--only` and `--lines` narrow the changes. `--lines` takes one
+range of lines or several separated by commas, and may be given more than
+once; the ranges are merged where they overlap or meet, and a range that
+is reversed, starts at 0 or ends past the file's last line is refused.
+With `--lines` the output says how many changes of the file (of the kinds
+`--only` names, if given) lie outside the ranges, so a partial run reads as
+one. `--limit` with an optional
+`--seed` (1 if not given) takes a
 sample, the same one every time for the same arguments. `--timeout` bounds
 one test run in seconds; by default the limit is five times the unchanged
 run's time, and at least 10 seconds. `--stop-at-first-failure` takes the
