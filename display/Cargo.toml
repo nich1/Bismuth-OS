@@ -8,3 +8,12 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# Reading pixels back: `Surface::pixel`, `Surface::scroll_up`,
+# `Surface::into_bytes`, `Console::surface` and `Console::into_surface`,
+# and `ReadingConsole`, the console that scrolls by moving pixels, which
+# the boot test's screen scenarios are held to.
+# The boot test's rendering on the development machine turns it on; the
+# kernel does not, so nothing it builds can read the frame buffer.
+read-back = []

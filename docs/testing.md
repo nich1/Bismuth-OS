@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-seven scenarios, below, two of which compare a picture of the screen |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-eight scenarios, below, three of which compare a picture of the screen |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -38,7 +38,7 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are forty-seven scenarios: a good boot, kernel files that are
+There are forty-eight scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
@@ -51,8 +51,9 @@ NVMe and a USB controller; a USB controller behind a bridge behind a
 root port; a second host bridge with a root port and an NVMe controller
 on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
-two whose screen the test captures and compares (a good boot and a
-fault, below), five where the kernel cannot read the ACPI
+three whose screen the test captures and compares (a good boot, one
+that prints enough to scroll, and a fault, below), five where the
+kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
@@ -133,12 +134,16 @@ value seen is shown.
 
 ## The screen
 
-Two scenarios look at QEMU's screen, not only the serial port. Their
+Three scenarios look at QEMU's screen, not only the serial port. Their
 kernel files are built with the `wait-at-end` feature, which makes the
 kernel halt at its last line instead of making QEMU exit, so that the
-screen stays as it was drawn: `screen`, a normal boot, and
-`screen-fault`, the `fault-invalid-opcode` fault, whose `FAULT` line must
-be on the screen as well. QEMU runs with no window, as always; the test
+screen stays as it was drawn: `screen`, a normal boot; `screen-scroll`,
+a normal boot whose kernel is built with `screen-scroll` too and prints
+forty lines more just before its last (`screen::scroll_line`, every
+fifth 200 characters long, so that it wraps), so that with the boot's
+own lines the 50 rows scroll many times; and `screen-fault`, the
+`fault-invalid-opcode` fault, whose `FAULT` line must be on the screen
+as well. QEMU runs with no window, as always; the test
 listens on a free port of the loopback address and starts QEMU with
 `-monitor tcp:127.0.0.1:<port>`, so QEMU's monitor connects to the test
 and no port has to be guessed free. Once the serial output has the
@@ -148,7 +153,7 @@ PPM file, until two pictures in a row, 0.3 s apart, are the same, at most
 20 times after the first (the kernel draws a line just after its newline
 has gone to the serial port, so the first can be a moment early); that
 decision, `screen::settle`, has a unit test of its own. Then it sends
-`quit`; QEMU then exits with 0, which those two
+`quit`; QEMU then exits with 0, which those three
 scenarios expect. The picture is kept in `target/screen/<scenario>.ppm`
 for a person to look at.
 
@@ -157,8 +162,8 @@ printed on the serial port from `BISMUTH KERNEL TABLES OK` on, carriage
 returns taken out and what came before the `SCREEN` line cut as the
 kernel cuts its early text (`as_drawn`, through the kernel's own
 `screen::Early`: none is cut today, the `SCREEN` line's `lost=0` holds
-that), with the `display` library, in QEMU's mode (1280 by
-800, blue-green-red), at the scale and in the colours
+that), with the `display` library's `ReadingConsole`, in QEMU's mode
+(1280 by 800, blue-green-red), at the scale and in the colours
 `kernel/src/screen.rs` picks (it is compiled into `xtask` for that), on a
 cleared console, and compares the two pictures over every pixel of the
 screen, exactly: the format has eight bits for each colour, so nothing is
@@ -168,7 +173,14 @@ picture beside the captured one as `<scenario>-expected.ppm`. Both sides
 use the same scale and colours, so the comparison does not check that
 choice, which is the owner's; it checks that the kernel draws exactly its
 lines, in order, from the top left, the ones printed before the screen
-was ready included, and nothing else. Broken on purpose so that the kernel
+was ready included, and nothing else. The reading console is the console
+as it was before it kept a grid of cells (`display/src/reading.rs`): it
+draws each glyph its own way, one filled square for each of its pixels,
+and scrolls by moving the pixels of the cells up, so it shares no code
+with the kernel's console's grid, scroll or glyph drawing, and a mistake
+there is in the captured picture and not in the expected one. It exists
+only with the library's `read-back` feature, which the kernel does not
+turn on. Broken on purpose so that the kernel
 drew its early text without its first character, the `screen` scenario
 failed (`xtask/src/screen.rs` holds the reading, rendering and comparison,
 with unit tests of their own).
@@ -200,6 +212,25 @@ compared equal again, in 3.5 s and 3.7 s. With the `ACPI` line's
 `x2nmis=`, `listed=`, `read=` and `skipped=` as well, still 24 lines,
 the longest 151 characters, 2,091 bytes replayed and none lost; both
 compared equal, in 3.4 s and 3.3 s.
+
+With the console's grid (`docs/kernel.md`, "The screen") the kernel no
+longer reads the frame buffer, and `screen-scroll` was added so that a
+compared picture has scrolled. Counted from a run with the NVMe line and
+the `ACPI` line's new fields merged in: it draws 64 lines from the
+tables' line on, the boot's 24 and its forty, of which the eight of 200
+characters wrap once, so 72 rows of the 50 and 23 scrolls. All three
+compared equal, `screen` in 3.0 s, `screen-scroll` in 11.8 s and
+`screen-fault` in 2.9 s. The display library's unit tests hold the
+console's picture, over 400 random texts and some chosen ones, to the one
+the reading console gives, byte for byte.
+
+The expected picture was at first drawn with the same console the kernel
+uses, so a mistake in its scroll was in both pictures: a review broke the
+scroll three ways (rows moved up two, the bottom row not blanked, the
+changed cells not drawn) and `screen-scroll` passed each time. Drawn with
+the reading console, it failed each time, with 102,143, 29,513 and
+105,599 pixels different; `screen` and `screen-fault`, which do not
+scroll, passed, as they should.
 
 ## The kernel file
 

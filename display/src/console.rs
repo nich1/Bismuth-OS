@@ -6,6 +6,12 @@
 //! cell and is only ever cleared. A cursor names the cell the next
 //! character goes in.
 //!
+//! The console keeps what each cell shows in bytes the caller lends, one
+//! a cell ([`covered`] says how many of the surface's cells they hold), and
+//! never reads the surface: what it draws comes from those bytes and the
+//! font. A frame buffer is slow to read, and on real hardware, where its
+//! mapping is uncached, every read waits for the device.
+//!
 //! What each character does:
 //!
 //! - `\n` moves the cursor to the start of the next line, `\r` to the
@@ -24,25 +30,61 @@
 //! - moving to the next line from the bottom line scrolls the grid up one
 //!   cell row and clears the new bottom row to the background.
 //!
-//! A scroll copies every cell row but the top one, one line of pixels at a
-//! time, and clears one cell row: at 1920 by 1080 with the 8 by 16 cell
-//! that is 1056 lines of 7680 bytes, 8 110 080 bytes read and written, and
-//! 122 880 bytes cleared. A frame buffer is slow to read; keeping a copy in
-//! ordinary memory and only writing to the frame buffer would halve the
-//! traffic on it and is for a later change.
+//! A scroll moves the rows in the lent bytes and draws only the cells
+//! whose character changed: a cell that shows the same character after
+//! the scroll as before is not drawn again. So a scroll writes at most
+//! every cell once and reads nothing from the surface; between lines of
+//! text that start alike, or end in blank cells, it writes much less.
+//! Drawing a character into a cell that already shows it draws nothing
+//! either.
+//!
+//! The console knows what a cell shows only once it has drawn or cleared
+//! it. A scroll that moves a cell it has never drawn, on a console never
+//! cleared, draws that cell as the background, where reading the surface
+//! would have moved whatever was there.
 
 use core::fmt;
 
 use crate::font::{self, CELL_HEIGHT, CELL_WIDTH};
-use crate::{Colour, Error, Rect, Surface};
+use crate::{Colour, Error, Surface};
 
 /// Columns between tab stops.
 pub const TAB_WIDTH: u32 = 8;
+
+/// What a cell holds when the console has not drawn or cleared it.
+const UNKNOWN: u8 = 0;
+/// What a blank cell holds: a space, whose shape has no ink.
+const BLANK: u8 = b' ';
+/// What a cell holds for any character without a shape of its own: DEL,
+/// which the font draws as the replacement.
+const REPLACEMENT: u8 = 0x7F;
+
+/// The columns and rows of a surface of `columns` by `rows` cells that a
+/// grid of `cells` bytes covers: every column and as many whole rows as fit,
+/// or, when one row of the surface is more than the grid holds, as many
+/// columns of the top row as it does.
+pub fn covered(columns: u32, rows: u32, cells: usize) -> (u32, u32) {
+    let held = u32::try_from(cells).unwrap_or(u32::MAX);
+    let columns = columns.min(held);
+    let rows = rows.min(held.checked_div(columns).unwrap_or(0));
+    (columns, rows)
+}
+
+/// What a cell holds for `character`, which is not a control character
+/// the console acts on.
+fn code(character: char) -> u8 {
+    match u8::try_from(character) {
+        Ok(byte) if (font::FIRST..=font::LAST).contains(&character) => byte,
+        _ => REPLACEMENT,
+    }
+}
 
 /// A grid of character cells on a [`Surface`].
 #[derive(Debug)]
 pub struct Console<'a> {
     surface: Surface<'a>,
+    /// What each covered cell shows, a row of `columns` after another.
+    cells: &'a mut [u8],
     scale: u32,
     cell_width: u32,
     cell_height: u32,
@@ -55,13 +97,14 @@ pub struct Console<'a> {
 }
 
 impl<'a> Console<'a> {
-    /// A console filling `surface` with cells `scale` times the font's
-    /// size, the cursor at the top left, drawing `foreground` on
-    /// `background`. The surface is not cleared; call
-    /// [`Console::clear`] for that. Refuses a scale of zero and a surface
-    /// smaller than one cell.
+    /// A console on the part of `surface` the grid `cells` covers (see
+    /// [`covered`]), with cells `scale` times the font's size, the cursor
+    /// at the top left, drawing `foreground` on `background`. The surface
+    /// is not cleared; call [`Console::clear`] for that. Refuses a scale of
+    /// zero, a surface smaller than one cell, and a grid of no cells.
     pub fn new(
         surface: Surface<'a>,
+        cells: &'a mut [u8],
         scale: u32,
         foreground: Colour,
         background: Colour,
@@ -80,8 +123,14 @@ impl<'a> Console<'a> {
         if columns == 0 || rows == 0 {
             return Err(Error::SurfaceTooSmall);
         }
+        let (columns, rows) = covered(columns, rows, cells.len());
+        if columns == 0 || rows == 0 {
+            return Err(Error::NoCells);
+        }
+        cells.fill(UNKNOWN);
         Ok(Console {
             surface,
+            cells,
             scale,
             cell_width,
             cell_height,
@@ -110,27 +159,29 @@ impl<'a> Console<'a> {
         (self.column, self.row)
     }
 
-    /// The surface drawn on.
+    /// The surface drawn on, to read its pixels.
+    #[cfg(any(test, feature = "read-back"))]
     pub fn surface(&self) -> &Surface<'a> {
         &self.surface
     }
 
-    /// The surface, given back.
-    pub fn into_surface(self) -> Surface<'a> {
-        self.surface
+    /// The surface, for a test to change pixels behind the console's back.
+    #[cfg(test)]
+    pub(crate) fn surface_mut(&mut self) -> &mut Surface<'a> {
+        &mut self.surface
     }
 
-    /// The colours of characters drawn from now on, and of what clearing
-    /// and scrolling leave.
-    pub fn set_colours(&mut self, foreground: Colour, background: Colour) {
-        self.foreground = foreground;
-        self.background = background;
+    /// The surface, given back.
+    #[cfg(any(test, feature = "read-back"))]
+    pub fn into_surface(self) -> Surface<'a> {
+        self.surface
     }
 
     /// Fills the whole surface with the background, the edges that are in
     /// no cell included, and puts the cursor at the top left.
     pub fn clear(&mut self) {
         self.surface.clear(self.background);
+        self.cells.fill(BLANK);
         self.column = 0;
         self.row = 0;
     }
@@ -154,19 +205,45 @@ impl<'a> Console<'a> {
                     self.column = 0;
                     self.next_line();
                 }
-                // Both products are inside the surface: the grid fits in
-                // it.
-                self.surface.draw_glyph(
-                    self.column.saturating_mul(self.cell_width),
-                    self.row.saturating_mul(self.cell_height),
-                    font::glyph(other),
-                    self.scale,
-                    self.foreground,
-                    self.background,
-                );
+                self.put(self.column, self.row, code(other));
                 self.column = self.column.saturating_add(1);
             }
         }
+    }
+
+    /// The index in the grid of the cell at `column`, `row`.
+    fn index(&self, column: u32, row: u32) -> Option<usize> {
+        let at = row.checked_mul(self.columns)?.checked_add(column)?;
+        usize::try_from(at).ok()
+    }
+
+    /// What the grid holds for the cell at `column`, `row`.
+    fn cell(&self, column: u32, row: u32) -> Option<u8> {
+        self.cells.get(self.index(column, row)?).copied()
+    }
+
+    /// Shows `code` in the cell at `column`, `row`: draws it, unless the
+    /// cell shows it already, and keeps it in the grid.
+    fn put(&mut self, column: u32, row: u32, code: u8) {
+        let Some(index) = self.index(column, row) else {
+            return;
+        };
+        let Some(slot) = self.cells.get_mut(index) else {
+            return;
+        };
+        if *slot == code {
+            return;
+        }
+        *slot = code;
+        // Both products are inside the surface: the grid fits in it.
+        self.surface.draw_glyph(
+            column.saturating_mul(self.cell_width),
+            row.saturating_mul(self.cell_height),
+            font::glyph(char::from(code)),
+            self.scale,
+            self.foreground,
+            self.background,
+        );
     }
 
     /// Moves the cursor down a line, scrolling at the bottom.
@@ -174,14 +251,27 @@ impl<'a> Console<'a> {
         if self.row.saturating_add(1) < self.rows {
             self.row = self.row.saturating_add(1);
         } else {
-            let grid = Rect {
-                x: 0,
-                y: 0,
-                width: self.columns.saturating_mul(self.cell_width),
-                height: self.rows.saturating_mul(self.cell_height),
-            };
-            self.surface
-                .scroll_up(grid, self.cell_height, self.background);
+            self.scroll();
+        }
+    }
+
+    /// Moves every row of the grid up one and blanks the bottom one,
+    /// drawing only the cells whose character changes. Row by row from the
+    /// top, so a row is read before anything is written over it.
+    fn scroll(&mut self) {
+        let last = self.rows.saturating_sub(1);
+        for row in 0..last {
+            for column in 0..self.columns {
+                let below = self.cell(column, row.saturating_add(1));
+                let code = match below {
+                    Some(UNKNOWN) | None => BLANK,
+                    Some(code) => code,
+                };
+                self.put(column, row, code);
+            }
+        }
+        for column in 0..self.columns {
+            self.put(column, last, BLANK);
         }
     }
 }
