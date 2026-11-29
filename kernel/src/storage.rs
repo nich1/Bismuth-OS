@@ -16,7 +16,7 @@
 use bismuth_nvme::queue::Pair;
 
 use crate::controllers::Timekeeper;
-use crate::dma::DeviceFrame;
+use crate::dma::{DeviceFrame, Refused};
 use crate::found::{self, Kept};
 use crate::lend::LendOnce;
 use crate::nvme::{self, AdminMemory, Left, NoFrames, NvmeError, Reached, Taken};
@@ -141,15 +141,23 @@ fn reach<'a>(
     // its own to reach, and gives out no boot-services memory (the tracker
     // is never given any, "Free memory" in `docs/kernel.md`). Then, only
     // if the reset left it disabled and bus mastering off, `bring_up`
-    // reads its capability list (MSI and MSI-X must be off) and, once AQA,
-    // ASQ and ACQ read back the kernel's own queues, sets the bus master
-    // bit again with Interrupt Disable (bit 10), every other bit as read
-    // and the status half zero (`found::start_bus_mastering`): from then
-    // on it may reach memory, and every address it holds is a frame the
-    // tracker handed the kernel and the driver keeps for good, so nothing
-    // of the firmware's is reachable through it; with Interrupt Disable it
-    // asserts no pin interrupt, and with MSI and MSI-X off it sends no
-    // interrupt message. On a failure after that, the bit is cleared again
+    // refuses a controller with boot partitions (CAP.BPS) before reading or
+    // writing anything, reads its capability list (MSI and MSI-X must be
+    // off) and, once AQA, ASQ and ACQ read back the kernel's own queues,
+    // sets the bus master bit again with Interrupt Disable (bit 10), every
+    // other bit as read and the status half zero
+    // (`found::start_bus_mastering`). From then on it may reach memory.
+    // Of the registers in which the host gives the controller a host
+    // memory address (NVM Express 1.4, section 3.1), ASQ and ACQ hold
+    // frames the tracker handed the kernel and the driver keeps for good,
+    // just read back; BPMBL, the boot partition buffer (3.1.15), is used
+    // only by a controller with boot partitions, which is not brought up,
+    // since a reset that wrote nothing (EN found 0) would leave whatever
+    // the firmware put there; no I/O queue exists and no command is
+    // outstanding when it is turned on, so no PRP names anything; and MSI
+    // and MSI-X, off, use no address. So none is the firmware's when bus
+    // mastering comes on. With Interrupt Disable it asserts no pin
+    // interrupt. On a failure after that, the bit is cleared again
     // (`found::stop_bus_mastering`), after a second reset if the
     // controller was enabled. So boot-services memory may be given out as
     // far as this controller goes once its reset line shows bus mastering
@@ -228,13 +236,16 @@ fn admin_frames(memory: &mut Memory, physical: &Physical) -> Result<AdminFrames,
         // The frame is one the tracker just handed out, its token here.
         match unsafe { DeviceFrame::lend(physical, memory.regions.regions(), frame) } {
             Ok(device) => *slot = Some(device),
-            Err((frame, _)) => {
-                let address = frame.address();
+            Err((frame, refusal)) => {
+                let error = match refusal {
+                    Refused::Lend(_) => NoFrames::Refused(frame.address()),
+                    Refused::NotZero(at) => NoFrames::NotZero(at),
+                };
                 let _ = memory.tracker.free(frame);
                 for frame in waiting.iter_mut().filter_map(Option::take) {
                     let _ = memory.tracker.free(frame);
                 }
-                return Err(NoFrames::Refused(address));
+                return Err(error);
             }
         }
     }
@@ -263,17 +274,35 @@ fn bring_up(
     driver: &mut Driver,
     serial: &serial::Com1,
 ) {
+    // The queues' bookkeeping first, so that its refusal (the constants
+    // are inside 2 to 65,536, so it never comes) takes no frame.
+    let Ok(mut pair) = Pair::new(0, nvme::SUBMISSION_ENTRIES, nvme::COMPLETION_ENTRIES) else {
+        crate::print_line(
+            serial,
+            &nvme::frames_error_line(reached.at, NoFrames::Sizes),
+        );
+        return;
+    };
+    // With `nvme-stale-frames`, for the boot test, the frames taken next
+    // first hold what a stale completion queue would, so that a lend that
+    // did not clear them would show.
+    #[cfg(feature = "nvme-stale-frames")]
+    {
+        // SAFETY: the regions are the kernel's copy of the hand-off's, and
+        // the map was proved before the tracker was built (`kernel_main`).
+        let filled = unsafe {
+            crate::dma::dirty(physical, memory.regions.regions(), &mut memory.tracker, 3)
+        };
+        let mut line = crate::acpi::Line::new("BISMUTH KERNEL NVME STALE frames=");
+        line.push_decimal(filled as u64);
+        crate::print_line(serial, &line);
+    }
     let mut frames = match admin_frames(memory, physical) {
         Ok(frames) => frames,
         Err(error) => {
             crate::print_line(serial, &nvme::frames_error_line(reached.at, error));
             return;
         }
-    };
-    let Ok(mut pair) = Pair::new(0, nvme::SUBMISSION_ENTRIES, nvme::COMPLETION_ENTRIES) else {
-        // The constants are inside 2 to 65,536; nothing was written.
-        crate::print_line(serial, &nvme::frames_error_line(reached.at, NoFrames::Free));
-        return;
     };
     let mut brought = nvme::bring_up(
         &mut Controller(&registers),
@@ -338,23 +367,15 @@ impl AdminMemory for AdminFrames {
         Some(())
     }
 
-    fn read_completion(&mut self, slot: u16) -> [u8; 16] {
-        let mut entry = [0u8; 16];
-        let Some(start) = usize::from(slot).checked_mul(16) else {
-            return entry;
-        };
-        // DW3, with the phase tag, first; then DW0 to DW2.
-        for dword in nvme::COMPLETION_READ_ORDER {
-            let value = self
-                .completion
-                .read_u32(start + dword * 4)
-                .unwrap_or(0)
-                .to_le_bytes();
-            entry[dword * 4..dword * 4 + 4].copy_from_slice(&value);
-        }
-        entry
+    fn read_completion_dword(&mut self, slot: u16, dword: usize) -> u32 {
+        // One aligned volatile load; the order of the four is
+        // `nvme::read_completion`'s.
+        usize::from(slot)
+            .checked_mul(16)
+            .filter(|_| dword < 4)
+            .and_then(|start| self.completion.read_u32(start + dword * 4))
+            .unwrap_or(0)
     }
-
     unsafe fn data(&self) -> &[u8; 4096] {
         // SAFETY: the trait's contract, which the caller keeps: the
         // controller writes the buffer no more while the reference lives.

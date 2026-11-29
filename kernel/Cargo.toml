@@ -71,6 +71,12 @@ fault-run-device = []
 # tracker, so no range holds its bitmap and the kernel prints its error
 # line. Only the boot test turns this on, for a kernel file of its own.
 frames-no-room = []
+# Before the NVMe driver takes its three frames, fill the frames the tracker
+# hands out next with what a stale completion queue would hold, so the boot
+# test can check that the frames lent to the controller are cleared
+# (`kernel/src/dma.rs`). Only the boot test turns this on, for a kernel file
+# of its own.
+nvme-stale-frames = []
 # With `qemu-exit`: halt instead of making QEMU exit, once the kernel has
 # printed its last line (its normal end, an error or a fault), so the boot
 # test can capture the screen and then end QEMU itself. Only the boot test

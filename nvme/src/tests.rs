@@ -140,6 +140,7 @@ fn capabilities_match_hand_worked_values() {
             timeout: 0xFF,
             doorbell_stride: 15,
             nvm_command_set: true,
+            boot_partitions: false,
             min_page_shift: 27,
             max_page_shift: 27,
         }
@@ -154,14 +155,27 @@ fn capabilities_match_hand_worked_values() {
             timeout: 0,
             doorbell_stride: 0,
             nvm_command_set: false,
+            boot_partitions: false,
             min_page_shift: 12,
             max_page_shift: 12,
         }
     );
+    // DSTRD alone at its lowest, bit 32: a stride of 1, not a neighbour's
+    // bit.
+    assert_eq!(Capabilities::read(1 << 32).doorbell_stride, 1);
+    assert_eq!(Capabilities::read(1 << 31).doorbell_stride, 0);
+    // BPS, bit 45 (3.1.1): boot partitions, and nothing else.
+    assert_eq!(
+        Capabilities::read(1 << 45),
+        Capabilities {
+            boot_partitions: true,
+            ..zero
+        }
+    );
     // The bits no field takes (AMS 18:17, NSSRS 36, the other command set
-    // bits 44:38, BPS 45, and 63:56) are ignored: 0x0006_0000 | 1 << 36 |
-    // 0xFF << 38 | 1 << 45 | 0xFF << 56 reads as zero does.
-    let rest = 0x0006_0000 | 1 << 36 | 0xFF << 38 | 1 << 45 | 0xFF << 56;
+    // bits 44:38, and 63:56) are ignored: 0x0006_0000 | 1 << 36 | 0x7F <<
+    // 38 | 0xFF << 56 reads as zero does.
+    let rest = 0x0006_0000 | 1 << 36 | 0x7F << 38 | 0xFF << 56;
     assert_eq!(Capabilities::read(rest), zero);
 }
 
@@ -1160,6 +1174,8 @@ fn reads_the_registers_of_qemus_controller() {
             timeout: 0x0F,
             doorbell_stride: 0,
             nvm_command_set: true,
+            // Bit 45 clear (0x0040_0820's bit 13): no boot partitions.
+            boot_partitions: false,
             min_page_shift: 12,
             max_page_shift: 16,
         }

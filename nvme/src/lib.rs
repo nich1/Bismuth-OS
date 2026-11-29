@@ -144,6 +144,10 @@ pub struct Capabilities {
     pub doorbell_stride: u8,
     /// CSS bit 37: the NVM command set is supported.
     pub nvm_command_set: bool,
+    /// BPS, bit 45: the controller supports boot partitions, which it can
+    /// copy into a host buffer named by BPMBL (Base 1.4, 3.1.1, 3.1.13 to
+    /// 3.1.15).
+    pub boot_partitions: bool,
     /// 12 + MPSMIN (bits 51:48): the smallest memory page is 2 ^ this.
     pub min_page_shift: u8,
     /// 12 + MPSMAX (bits 55:52): the largest memory page is 2 ^ this.
@@ -161,6 +165,7 @@ impl Capabilities {
             timeout: (value >> 24) as u8,
             doorbell_stride: nibble(value, 32),
             nvm_command_set: value & 1 << 37 != 0,
+            boot_partitions: value & 1 << 45 != 0,
             min_page_shift: page(48),
             max_page_shift: page(52),
         }

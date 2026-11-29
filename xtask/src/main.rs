@@ -1133,7 +1133,8 @@ fn nvme_enable_line(in_use: u64) -> String {
 /// and the state it is left in. `docs/kernel.md`, "Reaching a device",
 /// has what QEMU 11.1.0 gave.
 const NVME_IDENTIFY: &str = "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] \
-                             serial=\"bismuth0\" firmware=[str:8] namespaces=[1..=4294967295] \
+                             serial=\"bismuth0\" firmware=[str:8] replaced=0 \
+                             namespaces=[1..=4294967295] \
                              max-transfer=524288 waited=[1..=7500000]us left=enabled";
 
 /// The legacy controllers' line on QEMU's machines, which have them
@@ -2868,6 +2869,36 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     Ok(vec![devices, bridge, host])
 }
 
+/// The kernel file built with its `nvme-stale-frames` feature, `stale`, on
+/// `pci-devices`'s machine: before the NVMe driver takes its three frames,
+/// the kernel fills the frames the tracker hands out next with a completion
+/// entry repeated (phase tag 1, the first command's identifiers, and
+/// `0xA5` bytes besides: `kernel/src/dma.rs`, `STALE`) and gives them back,
+/// so the driver takes those. The lines are `pci-devices`'s, with
+/// `BISMUTH KERNEL NVME STALE frames=3` before the bring-up's: a lend that
+/// clears the frames and reads them back zero changes nothing else. One
+/// that did not clear them is refused by its read-back, so the `ENABLE`
+/// line becomes an error line; and were the read-back gone too, the stale
+/// entry in slot 0 would be taken for the completion before the controller
+/// wrote the buffer, whose `0xA5` bytes then show as `replaced=68` and `?`
+/// strings, and the `IDENTIFY` line fails.
+fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
+    let mut scenario = pci_scenarios(stale)?.remove(0);
+    scenario.name = "nvme-stale-frames";
+    let image = format!("{SCENARIO_DISKS}/nvme-stale-frames.img");
+    for device in &mut scenario.devices {
+        if device.starts_with("if=none,id=nv0,") {
+            *device = format!("if=none,id=nv0,format=raw,file={image}");
+        }
+    }
+    scenario.image = Some(image);
+    let enable = line_starting(&scenario, "BISMUTH KERNEL NVME ENABLE ")?;
+    scenario
+        .lines
+        .insert(enable, "BISMUTH KERNEL NVME STALE frames=3".to_string());
+    Ok(scenario)
+}
+
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
 /// cuts every usable region to 4 pages before planning the frame tracker:
 /// started like the normal kernel up to its ACPI line, then the error line
@@ -3017,6 +3048,10 @@ fn test() -> Result<()> {
     all.push(screen_fault_scenario(shown_fault, &waiting)?);
     fs::create_dir_all(root().join(SCREEN_CAPTURES))
         .map_err(|error| format!("could not create {SCREEN_CAPTURES}: {error}"))?;
+    let stale = build_kernel(&["qemu-exit", "nvme-stale-frames"])?;
+    let stale = fs::read(&stale)
+        .map_err(|error| format!("could not read the nvme-stale-frames kernel file: {error}"))?;
+    all.push(stale_frames_scenario(&stale)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -5180,7 +5215,8 @@ mod tests {
         assert_eq!(
             devices.lines[35],
             "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] \
-             serial=\"bismuth0\" firmware=[str:8] namespaces=[1..=4294967295] max-transfer=524288 \
+             serial=\"bismuth0\" firmware=[str:8] replaced=0 namespaces=[1..=4294967295] \
+             max-transfer=524288 \
              waited=[1..=7500000]us left=enabled"
         );
         // Then the screen 16 KiB further on, from 0x107000, in the same
@@ -5636,6 +5672,35 @@ mod tests {
         assert!(!super::line_matches(mixed, "T at=0x1f n=10"));
     }
 
+    #[test]
+    fn the_stale_frames_scenario_is_pci_devices_with_its_line_and_disk() {
+        let kernel = two_segment_kernel();
+        let devices = pci_scenarios(&kernel).expect("scenarios").remove(0);
+        let stale = super::stale_frames_scenario(&kernel).expect("scenario");
+        assert_eq!(stale.name, "nvme-stale-frames");
+        assert_eq!(
+            stale.image.as_deref(),
+            Some("target/boot-scenarios/nvme-stale-frames.img")
+        );
+        assert!(
+            stale.devices.contains(
+                &"if=none,id=nv0,format=raw,file=target/boot-scenarios/nvme-stale-frames.img"
+                    .to_string()
+            )
+        );
+        assert_eq!(stale.devices.len(), devices.devices.len());
+        // The same lines, and the stale line just before the bring-up's.
+        let at = stale
+            .lines
+            .iter()
+            .position(|line| line == "BISMUTH KERNEL NVME STALE frames=3")
+            .expect("the stale line");
+        assert!(stale.lines[at + 1].starts_with("BISMUTH KERNEL NVME ENABLE "));
+        let mut without = stale.lines.clone();
+        without.remove(at);
+        assert_eq!(without, devices.lines);
+        assert_eq!(stale.exit_code, devices.exit_code);
+    }
     #[test]
     fn a_quoted_string_in_an_expected_line_matches_only_printable_text_up_to_its_length() {
         let expected = "M model=[str:8] END";

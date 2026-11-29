@@ -524,7 +524,7 @@ pub fn start_bus_mastering(config: &mut impl Config) -> Result<u16, ConfigError>
 /// MSI-X's, each `None` when its capability is not in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Messages {
-    /// MSI (capability 05h), message control bit 0.
+    /// MSI (capability 05h), message control bit 0, of any of them.
     pub msi: Option<bool>,
     /// MSI-X (capability 11h), message control bit 15.
     pub msix: Option<bool>,
@@ -543,8 +543,8 @@ impl Messages {
 /// walks it, whether MSI and MSI-X are on (PCI Local Bus Specification
 /// 3.0, "MSI Capability Structure" and "MSI-X Capability and Table
 /// Structure", read here from memory: the enable bits are bit 0 and bit 15
-/// of the message control register). The first capability of each kind
-/// counts. Nothing is written.
+/// of the message control register). Every capability of each kind
+/// counts: any one enabled is on. Nothing is written.
 pub fn messages(config: &mut impl Config) -> Result<Messages, ConfigError> {
     let mut bytes = [0u8; 256];
     for (at, dword) in (0u64..).step_by(4).zip(bytes.chunks_exact_mut(4)) {
@@ -561,10 +561,10 @@ pub fn messages(config: &mut impl Config) -> Result<Messages, ConfigError> {
     for capability in header.capabilities().map_err(ConfigError::List)? {
         match capability.decoded {
             Decoded::Msi(msi) => {
-                messages.msi.get_or_insert(msi.enabled);
+                messages.msi = Some(messages.msi == Some(true) || msi.enabled);
             }
             Decoded::MsiX(msix) => {
-                messages.msix.get_or_insert(msix.enabled);
+                messages.msix = Some(messages.msix == Some(true) || msix.enabled);
             }
             _ => {}
         }
@@ -1603,6 +1603,37 @@ mod tests {
                 msix: None
             })
         );
+        // A second capability of each kind counts as well as the first: an
+        // MSI-X at 0xB0 after the one at 0x40, and an MSI at 0xC0 after the
+        // one at 0x70, each on while the first is off; and each the other
+        // way round.
+        for (second_msix, second_msi, msix, msi) in [
+            (0x8040u16, 0x0080u16, true, false),
+            (0x0040, 0x0081, false, true),
+            (0x0040, 0x0080, false, false),
+        ] {
+            let mut fake = controller_space(0x0040, Some(0x0080));
+            fake.registers.insert(0x80, fixed(0x0092_0010 | 0xB0 << 8));
+            fake.registers
+                .insert(0xB0, fixed(u32::from(second_msix) << 16 | 0xC0 << 8 | 0x11));
+            fake.registers
+                .insert(0xC0, fixed(u32::from(second_msi) << 16 | 0x05));
+            let read = messages(&mut fake).unwrap();
+            assert_eq!(
+                (read.msix, read.msi),
+                (Some(msix), Some(msi)),
+                "{second_msix:#x} {second_msi:#x}"
+            );
+            assert_eq!(read.any_on(), msix || msi);
+            // The first on and the second off is still on.
+            let mut fake = controller_space(0x8040, Some(0x0081));
+            fake.registers.insert(0x80, fixed(0x0092_0010 | 0xB0 << 8));
+            fake.registers
+                .insert(0xB0, fixed(0x0040 << 16 | 0xC0 << 8 | 0x11));
+            fake.registers.insert(0xC0, fixed(0x0080 << 16 | 0x05));
+            let read = messages(&mut fake).unwrap();
+            assert_eq!((read.msix, read.msi), (Some(true), Some(true)));
+        }
         // A list that loops is refused.
         let mut fake = controller_space(0x0040, None);
         fake.registers.insert(0x80, fixed(0x0092_4010));

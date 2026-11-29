@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Fifty scenarios, below, three of which compare a picture of the screen |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Fifty-one scenarios, below, three of which compare a picture of the screen |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -38,7 +38,7 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty scenarios (the thirty-eight rows of the table in
+There are fifty-one scenarios (the thirty-nine rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it): a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
@@ -50,11 +50,13 @@ processors and room for four, a good boot whose table of tables names a
 table the kernel may not read, which it skips, one whose MCFG fails its
 checksum, which it skips before doing without the PCI buses, one that
 lists a damaged copy of the MADT before the good one, which it skips
-before reading the good one, three with devices added
+before reading the good one, four with devices added
 to the machine (an
-NVMe and a USB controller; a USB controller behind a bridge behind a
-root port; a second host bridge with a root port and an NVMe controller
-on the buses it roots), a good boot on a machine with no display
+NVMe and a USB controller; the same with the frames the NVMe driver
+takes next filled first with a stale completion queue's entries, by the
+kernel's `nvme-stale-frames` feature; a USB controller behind a bridge
+behind a root port; a second host bridge with a root port and an NVMe
+controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
 three whose screen the test captures and compares (a good boot, one
 that prints enough to scroll, and a fault, below), five where the
