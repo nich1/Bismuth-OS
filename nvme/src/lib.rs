@@ -148,6 +148,14 @@ pub struct Capabilities {
     /// copy into a host buffer named by BPMBL (Base 1.4, 3.1.1, 3.1.13 to
     /// 3.1.15).
     pub boot_partitions: bool,
+    /// PMRS, bit 56: the controller supports a persistent memory region,
+    /// whose memory space control (PMRMSC) a Controller Reset does not
+    /// reset (Base 1.4, 3.1.1, 3.1.23, 7.3.2).
+    pub persistent_region: bool,
+    /// CMBS, bit 57: the controller supports a controller memory buffer,
+    /// whose memory space control (CMBMSC) neither a Controller Reset nor
+    /// a Function Level Reset resets (Base 1.4, 3.1.1, 3.1.16, 7.3.2).
+    pub memory_buffer: bool,
     /// 12 + MPSMIN (bits 51:48): the smallest memory page is 2 ^ this.
     pub min_page_shift: u8,
     /// 12 + MPSMAX (bits 55:52): the largest memory page is 2 ^ this.
@@ -166,6 +174,8 @@ impl Capabilities {
             doorbell_stride: nibble(value, 32),
             nvm_command_set: value & 1 << 37 != 0,
             boot_partitions: value & 1 << 45 != 0,
+            persistent_region: value & 1 << 56 != 0,
+            memory_buffer: value & 1 << 57 != 0,
             min_page_shift: page(48),
             max_page_shift: page(52),
         }

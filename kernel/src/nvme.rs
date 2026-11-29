@@ -740,6 +740,11 @@ pub enum EnableError {
     /// CAP.BPS is set: the controller supports boot partitions, which the
     /// kernel does not, so nothing was read or written.
     BootPartitions,
+    /// CAP.CMBS (`buffer`) or CAP.PMRS (`region`) is set: the controller
+    /// supports a controller memory buffer or a persistent memory region,
+    /// whose memory space control a Controller Reset does not reset, so
+    /// nothing was read or written.
+    ControllerMemory { buffer: bool, region: bool },
     /// The configuration space could not be read for the interrupt
     /// messages.
     Messages(ConfigError),
@@ -998,6 +1003,19 @@ fn enable(
     if cap.boot_partitions {
         return Err(EnableError::BootPartitions);
     }
+    // A controller memory buffer or a persistent memory region, with its
+    // memory space enabled, makes host-supplied addresses inside its range
+    // reference the controller's own memory, not host memory (3.1.16,
+    // 3.1.23), and neither control register is reset by a Controller Reset
+    // (7.3.2): a setting the firmware left would turn ASQ, ACQ or PRP1 into
+    // something other than the kernel's frames. The kernel does not read
+    // or clear them, so such a controller is not brought up either.
+    if cap.memory_buffer || cap.persistent_region {
+        return Err(EnableError::ControllerMemory {
+            buffer: cap.memory_buffer,
+            region: cap.persistent_region,
+        });
+    }
     let messages = found::messages(config).map_err(EnableError::Messages)?;
     if messages.any_on() {
         return Err(EnableError::MessagesOn(messages));
@@ -1216,8 +1234,10 @@ fn identify(
     // from PCI Express's ordering of a device's posted writes, which holds
     // only if the completion entry's write does not carry Relaxed
     // Ordering. The kernel neither reads nor clears the function's Enable
-    // Relaxed Ordering bit (PCI Express Device Control, written from
-    // memory), so this is a premise, not a check. Under QEMU it is taken to
+    // Relaxed Ordering bit (ERO, bit 4 of PXDC at PXCAP + 8h, NVM Express
+    // 1.4, 2.5.4: set, the function may use Relaxed Ordering for writes
+    // that do not need strong ordering), so this is a premise, not a
+    // check. Under QEMU it is taken to
     // hold (an emulated device's writes are made in the order its code
     // makes them: from memory, not read in QEMU's source); before a second
     // device or real
@@ -1381,7 +1401,8 @@ pub enum NoFrames {
     /// The tracker had no free frame; the frames taken were given back.
     Free,
     /// The frame's word at this address did not read back as 0 after it
-    /// was cleared; it and the frames not lent yet were given back.
+    /// was cleared; it and the frames not lent yet were given back, those
+    /// lent before it stay in use.
     NotZero(u64),
     /// The admin queues' sizes were refused by the queues' bookkeeping,
     /// before any frame was taken.
@@ -1471,9 +1492,16 @@ fn push_enable_reason(line: &mut Line, error: EnableError) {
     match error {
         EnableError::BootPartitions => {
             line.push(
-                "it supports boot partitions, which the kernel does not, so it is not brought up \
-                 and its bus mastering stays off",
+                "it supports boot partitions, which the kernel does not, so it is not brought up",
             );
+        }
+        EnableError::ControllerMemory { buffer, region } => {
+            line.push(match (buffer, region) {
+                (true, true) => "it has a controller memory buffer and persistent memory region",
+                (true, false) => "it has a controller memory buffer",
+                _ => "it has a persistent memory region",
+            })
+            .push(" a reset may leave enabled, so it is not brought up");
         }
         EnableError::Messages(error) => {
             line.push("reading its interrupt messages: ");
@@ -1571,7 +1599,14 @@ fn push_identify_reason(line: &mut Line, error: IdentifyError) {
         }
         IdentifyError::Write(error) => {
             line.push("a doorbell may not be written: ");
-            pci::push_device(line, error);
+            match error {
+                // The device area's words say "read" for either.
+                DeviceError::Register(offset) => {
+                    line.push("the register may not be written at ")
+                        .push_hex(offset);
+                }
+                error => pci::push_device(line, error),
+            }
         }
         IdentifyError::Clock(error) => {
             line.push("the clock failed: ");
@@ -4212,6 +4247,12 @@ mod tests {
             EnableError::NotIdle(u32::MAX),
             EnableError::Read(DeviceError::Unaligned(u64::MAX)),
             EnableError::Write(DeviceError::Unaligned(u64::MAX)),
+            EnableError::Write(DeviceError::Register(u64::MAX)),
+            EnableError::BootPartitions,
+            EnableError::ControllerMemory {
+                buffer: true,
+                region: true,
+            },
             EnableError::NotTaken {
                 offset: u64::MAX,
                 wrote: u32::MAX,
@@ -4228,6 +4269,7 @@ mod tests {
         let identify_errors = [
             IdentifyError::Read(DeviceError::Unaligned(u64::MAX)),
             IdentifyError::Write(DeviceError::Unaligned(u64::MAX)),
+            IdentifyError::Write(DeviceError::Register(u64::MAX)),
             IdentifyError::Clock(clock),
             IdentifyError::Timeout {
                 csts: u32::MAX,
@@ -4435,8 +4477,8 @@ mod tests {
         assert_eq!(
             enable_line(&brought).as_str(),
             "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 it supports boot partitions, which \
-             the kernel does not, so it is not brought up and its bus mastering stays off; left \
-             disabled, bus mastering off, as the reset left it"
+             the kernel does not, so it is not brought up; left disabled, bus mastering off, as \
+             the reset left it"
         );
         assert!(identify_line(&brought).is_none());
         // Taken from the firmware first, as the kernel does: the reset and
@@ -4497,5 +4539,64 @@ mod tests {
             "the register at 0x14 reads 0x460000 after 0x460001 was written; found disabled, CC \
              not written again, bus mastering turned off: command=0x403"
         ));
+    }
+
+    #[test]
+    fn a_refused_doorbell_write_is_worded_as_a_write() {
+        let brought = BroughtUp {
+            at: AT,
+            enabled: Err(EnableError::CommandSet),
+            identity: Some(Err(IdentifyError::Write(DeviceError::Register(0x1000)))),
+            left: Left::AsReset,
+            in_use: 12,
+        };
+        assert_eq!(
+            identify_line(&brought).unwrap().as_str(),
+            "BISMUTH KERNEL NVME IDENTIFY ERROR: 0000:00:05.0 a doorbell may not be written: the \
+             register may not be written at 0x1000; left disabled, bus mastering off, as the \
+             reset left it"
+        );
+    }
+
+    #[test]
+    fn a_controller_with_controller_memory_is_not_brought_up() {
+        // CMBS, bit 57, and PMRS, bit 56: their memory space control
+        // registers outlast a Controller Reset (7.3.2), and enabled they
+        // turn host-supplied addresses into the controller's own memory.
+        for (bits, buffer, region, words) in [
+            (1u64 << 57, true, false, "it has a controller memory buffer"),
+            (1 << 56, false, true, "it has a persistent memory region"),
+            (
+                1 << 57 | 1 << 56,
+                true,
+                true,
+                "it has a controller memory buffer and persistent memory region",
+            ),
+        ] {
+            let shared = shared();
+            shared.borrow_mut().cap = QEMU_CAP | bits;
+            let mut space = space();
+            let (brought, memory, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+            assert_eq!(
+                brought.enabled,
+                Err(EnableError::ControllerMemory { buffer, region })
+            );
+            assert_eq!(brought.identity, None);
+            assert_eq!(brought.left, Left::AsReset);
+            // No register written, no configuration written (bus mastering
+            // never turned on), nothing sent.
+            assert!(register_writes(&shared).is_empty());
+            assert!(space.writes.is_empty());
+            assert_eq!(space.command & 0x4, 0);
+            assert!(memory.log.is_empty());
+            assert_eq!(
+                enable_line(&brought).as_str(),
+                format!(
+                    "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 {words} a reset may leave \
+                     enabled, so it is not brought up; left disabled, bus mastering off, as the \
+                     reset left it"
+                )
+            );
+        }
     }
 }

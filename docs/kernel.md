@@ -2487,7 +2487,10 @@ own frames, and gives the controller no address but those and the
 Identify buffer, all three frames the tracker handed the kernel and the
 driver keeps for good; the one other register that can name host memory
 for the controller's own use, BPMBL, matters only with boot partitions,
-and a controller with them is not brought up; on a failure after that,
+and the controller memory buffer's and persistent memory region's
+controls could make those addresses mean the controller's own memory;
+a controller with any of the three is not brought up; on a failure after
+that,
 bus mastering is turned off again. So boot-services memory may be given out as far as this
 controller goes once the reset's line shows `master=0`, whether the
 `NVME ENABLE` and `NVME IDENTIFY` lines are error lines or not; what
@@ -2587,8 +2590,25 @@ and the clock. It follows NVM Express 1.4, 7.6.1, "Initialization":
    can be sure of making clears (with EN found 0 the reset writes
    nothing), so it may still name the firmware's buffer when bus
    mastering comes back on. Its line is `it supports boot partitions,
-   which the kernel does not, so it is not brought up and its bus
-   mastering stays off`. QEMU's controller has BPS 0 (CAP
+   which the kernel does not, so it is not brought up`, and the state it
+   gives is bus mastering off. A controller whose CAP has CMBS (bit 57,
+   a controller memory buffer) or PMRS (bit 56, a persistent memory
+   region) set is refused the same way, before anything is read or
+   written (`it has a controller memory buffer a reset may leave
+   enabled, so it is not brought up`, or `a persistent memory region`,
+   or both): with its memory space enabled, addresses the host supplies
+   that fall within its controller address range reference the
+   controller's own buffer or region, not host memory (3.1.16, CMBMSC,
+   CMSE; 3.1.23, PMRMSC, CMSE), and those control registers are not
+   reset by a Controller Reset (7.3.2; CMBMSC not by a Function Level
+   Reset either), so a setting the firmware left would make ASQ, ACQ
+   and PRP1 name something other than the kernel's frames. The kernel
+   reads neither register. QEMU's controller has neither (CAP's high
+   half `0x00400820`, bits 56 and 57 clear). A limit that was there
+   before this step: the kernel resets the controller (`take`) before it
+   looks at CAP.BPS, and 8.13.1 says the host shall not reset the
+   controller while a boot partition read is in progress; a read the
+   firmware left running would be met by that reset. QEMU's controller has BPS 0 (CAP
    `0x00400820_0F0107FF`). Then the function's first 256 bytes are read,
    a dword at a time, and its capability list walked with the
    `bismuth-pci` reader (`found::messages`): MSI and MSI-X must both be
@@ -2615,11 +2635,15 @@ and the clock. It follows NVM Express 1.4, 7.6.1, "Initialization":
    command is outstanding, so no PRP names anything; and MSI and MSI-X
    are off, so their address registers, whatever they hold, are not
    used. The controller memory buffer and persistent memory region
-   registers place controller memory in the address space and name no
-   host memory for it to write (from memory, not checked register by
-   register), and a host memory buffer is given only by a Set Features
+   registers name no host memory for the controller to write, but their
+   memory space control registers redirect host-supplied addresses into
+   the controller's own memory (3.1.16, 3.1.23) and outlast a Controller
+   Reset (7.3.2), which is why a controller with either is not brought up
+   (step 1); and a host memory buffer is given only by a Set Features
    command, which the kernel does not send and which does not outlast a
-   reset (8.9, as the verifier read it; not read here). It comes before EN, so
+   reset (8.9, as the verifier read it; not read here). So every address
+   the controller holds is one of the kernel's frames, and means host
+   memory. It comes before EN, so
    that an enabled controller never meets bus mastering off on its way
    to its admin queues.
 4. CC is written with round robin arbitration, 4 KiB pages (MPS 0), the
@@ -2768,8 +2792,21 @@ checks the frame as usable memory inside the map's reach with
 `Physical::usable_words`, zeroes it with volatile stores through the
 pointer, reads every word back and refuses the frame unless all read 0
 (the driver's line then says `a frame for its admin queues did not read
-back as zero at <address>`, and the frames go back to the tracker), and
-keeps only the map's address; from then on the frame is
+back as zero at <address>`; that frame and those not lent yet go back to
+the tracker, and a frame lent before it stays in use for good), and
+keeps only the map's address. The read-back is what makes a missing
+clearing visible: the `nvme-stale-frames` scenario fills the frames
+first with stale completion entries, and without the clearing the
+read-back refuses the first frame and the scenario fails. With both the
+clearing and the read-back gone, nothing fails under QEMU: its
+controller writes the Identify's data and its completion into slot 0 of
+the completion queue before the kernel's first poll, so the lines are
+right, while slots 1 to 255 keep the stale entries and the next
+command's completion slot would already read as complete. That is a
+limit of the boot test: reading slot 1 through QEMU's monitor after the
+kernel's last line would show it, but the boot test reads the monitor
+only for the screen's picture, and reading memory through it would be
+a new kind of capture, not built; from then on the frame is
 reached only by aligned volatile 32-bit loads and stores through a raw
 pointer, which the compiler makes exactly once each, in program order
 with the register accesses, so no Rust reference to memory the
@@ -2781,7 +2818,11 @@ controller is told of it; the device's reads are coherent with the
 processor's caches under QEMU (from memory as well). A completion entry
 is read its last dword first: a controller that writes an entry in
 several writes updates the phase tag last (4.6), so the rest, read
-after a new phase tag, is the new entry's. The order is
+after a new phase tag, is the new entry's. That also rests on the
+processor not reordering its own loads of that memory, so that the
+load of DW3 is made before those of DW0 to DW2 (x86 does not reorder a
+load with an earlier one to write-back memory: from memory, Intel's
+manual, volume 3, "Memory Ordering"; not checked). The order is
 `nvme::read_completion`'s, host-tested against a fake that writes an
 entry one dword at a time between the kernel's reads; the memory side
 (`storage::AdminFrames`) gives one dword of one slot, one volatile load. The one reference,
@@ -2796,8 +2837,9 @@ is seen is a premise, not a check: NVM Express 1.4 does not say so; it
 follows from PCI Express's ordering of a device's posted writes, which
 holds only if the completion's write does not carry Relaxed Ordering,
 and the kernel neither reads nor clears the function's Enable Relaxed
-Ordering bit (in PCI Express Device Control; that specification is not
-public here, and the bit's place is from memory). Under QEMU it is taken
+Ordering bit (ERO, bit 4 of PXDC at PXCAP + 8h, which NVM Express 1.4
+itself defines in 2.5.4: set, the function may use Relaxed Ordering
+for writes that do not need strong ordering). Under QEMU it is taken
 to hold. It is a stated limit of this step, to be settled (by reading,
 and if need be clearing, that bit) before a second device or real
 hardware. From

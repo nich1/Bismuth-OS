@@ -141,11 +141,12 @@ fn reach<'a>(
     // its own to reach, and gives out no boot-services memory (the tracker
     // is never given any, "Free memory" in `docs/kernel.md`). Then, only
     // if the reset left it disabled and bus mastering off, `bring_up`
-    // refuses a controller with boot partitions (CAP.BPS) before reading or
-    // writing anything, reads its capability list (MSI and MSI-X must be
-    // off) and, once AQA, ASQ and ACQ read back the kernel's own queues,
-    // sets the bus master bit again with Interrupt Disable (bit 10), every
-    // other bit as read and the status half zero
+    // refuses a controller with boot partitions (CAP.BPS), a controller
+    // memory buffer (CAP.CMBS) or a persistent memory region (CAP.PMRS)
+    // before reading or writing anything, reads its capability list (MSI
+    // and MSI-X must be off) and, once AQA, ASQ and ACQ read back the
+    // kernel's own queues, sets the bus master bit again with Interrupt
+    // Disable (bit 10), every other bit as read and the status half zero
     // (`found::start_bus_mastering`). From then on it may reach memory.
     // Of the registers in which the host gives the controller a host
     // memory address (NVM Express 1.4, section 3.1), ASQ and ACQ hold
@@ -155,7 +156,13 @@ fn reach<'a>(
     // since a reset that wrote nothing (EN found 0) would leave whatever
     // the firmware put there; no I/O queue exists and no command is
     // outstanding when it is turned on, so no PRP names anything; and MSI
-    // and MSI-X, off, use no address. So none is the firmware's when bus
+    // and MSI-X, off, use no address. And those addresses mean host
+    // memory: a controller memory buffer or persistent memory region whose
+    // memory space is enabled makes host-supplied addresses inside its
+    // range reference the controller's own memory instead (3.1.16,
+    // 3.1.23), and its control register (CMBMSC, PMRMSC) is not reset by a
+    // Controller Reset (7.3.2), so a controller with either is not brought
+    // up. So none is the firmware's, and each is host memory, when bus
     // mastering comes on. With Interrupt Disable it asserts no pin
     // interrupt. On a failure after that, the bit is cleared again
     // (`found::stop_bus_mastering`), after a second reset if the

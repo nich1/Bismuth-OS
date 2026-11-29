@@ -2866,10 +2866,13 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
 /// `BISMUTH KERNEL NVME STALE frames=3` before the bring-up's: a lend that
 /// clears the frames and reads them back zero changes nothing else. One
 /// that did not clear them is refused by its read-back, so the `ENABLE`
-/// line becomes an error line; and were the read-back gone too, the stale
-/// entry in slot 0 would be taken for the completion before the controller
-/// wrote the buffer, whose `0xA5` bytes then show as `replaced=68` and `?`
-/// strings, and the `IDENTIFY` line fails.
+/// line becomes an error line, and this scenario and `pci-devices` fail.
+/// With the read-back gone too, nothing here fails: QEMU writes the
+/// Identify's data and its completion into slot 0 before the kernel's first
+/// poll, so the line is right, while slots 1 to 255 keep the stale
+/// entries, and the next command's completion slot would already read as
+/// complete. The read-back is what makes a missing clearing visible
+/// (`docs/kernel.md`, "Reaching a device", "Memory the controller writes").
 fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
     let mut scenario = pci_scenarios(stale)?.remove(0);
     scenario.name = "nvme-stale-frames";

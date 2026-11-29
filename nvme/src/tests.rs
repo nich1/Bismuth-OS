@@ -141,6 +141,8 @@ fn capabilities_match_hand_worked_values() {
             doorbell_stride: 15,
             nvm_command_set: true,
             boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 27,
             max_page_shift: 27,
         }
@@ -156,6 +158,8 @@ fn capabilities_match_hand_worked_values() {
             doorbell_stride: 0,
             nvm_command_set: false,
             boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 12,
             max_page_shift: 12,
         }
@@ -172,10 +176,25 @@ fn capabilities_match_hand_worked_values() {
             ..zero
         }
     );
+    // PMRS, bit 56, and CMBS, bit 57 (3.1.1), each alone.
+    assert_eq!(
+        Capabilities::read(1 << 56),
+        Capabilities {
+            persistent_region: true,
+            ..zero
+        }
+    );
+    assert_eq!(
+        Capabilities::read(1 << 57),
+        Capabilities {
+            memory_buffer: true,
+            ..zero
+        }
+    );
     // The bits no field takes (AMS 18:17, NSSRS 36, the other command set
-    // bits 44:38, and 63:56) are ignored: 0x0006_0000 | 1 << 36 | 0x7F <<
-    // 38 | 0xFF << 56 reads as zero does.
-    let rest = 0x0006_0000 | 1 << 36 | 0x7F << 38 | 0xFF << 56;
+    // bits 44:38, and 63:58) are ignored: 0x0006_0000 | 1 << 36 | 0x7F <<
+    // 38 | 0x3F << 58 reads as zero does.
+    let rest = 0x0006_0000 | 1 << 36 | 0x7F << 38 | 0x3F << 58;
     assert_eq!(Capabilities::read(rest), zero);
 }
 
@@ -1176,6 +1195,8 @@ fn reads_the_registers_of_qemus_controller() {
             nvm_command_set: true,
             // Bit 45 clear (0x0040_0820's bit 13): no boot partitions.
             boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 12,
             max_page_shift: 16,
         }
