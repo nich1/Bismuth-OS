@@ -809,9 +809,11 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    one with `frames-no-room`, which cuts every usable region to 4
    pages before the kernel plans its frame tracker, one with
    `timer-masked`, which leaves the timer's entry masked for its ticks,
-   and two with `wait-at-end`, which halts at its last line instead of
-   ending QEMU, one of them with `fault-invalid-opcode` too, for the
-   scenarios that capture the screen (`docs/testing.md`, "The screen").
+   two with `wait-at-end`, which halts at its last line instead of
+   ending QEMU, one of them with `fault-invalid-opcode` too, and one with
+   `screen-scroll`, which also prints forty lines more before its last
+   so that the screen scrolls, for the scenarios that capture the screen
+   (`docs/testing.md`, "The screen").
 2. For each scenario below it lays out a separate disk folder, starts QEMU
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
    of memory, or 5 GiB for the three scenarios that say so, and one
@@ -859,7 +861,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The forty-six scenarios: the thirty-four in the table below, then the
+The forty-eight scenarios: the thirty-six in the table below, then the
 twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -956,10 +958,12 @@ with several, 10,400 to 10,432 since the PCI walk joined the kernel,
 10,656 to 10,688 since the screen did, 11,408 to 11,440 since the ACPI
 reading came to keep the MCFG and skip the tables it cannot read, which
 grew `kernel_main`'s frame, 14,576 to 14,608 since the walk keeps what
-it found in `kernel_main`'s frame, 15,360 to 15,392 since the records of
-device mappings and table frames joined that frame too, 11,456 to 11,488
-since all three moved out of it into statics); then the walk
-of the PCI buses (`docs/kernel.md`, "The PCI buses"):
+it found in `kernel_main`'s frame (14,688 in the `screen-scroll`
+kernel), 15,360 to 15,392 since the records of device mappings and
+table frames joined that frame too, and 15,472 in the `screen-scroll`
+kernel, 11,456 to 11,488 since all three moved out of it into statics,
+and 11,568 in the `screen-scroll` kernel); then the walk of the PCI
+buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
 QEMU's one MCFG entry; one line for each of the five functions QEMU's
 monitor lists for the machine (`info pci`): where each is, its IDs,
@@ -1031,7 +1035,8 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line, no line for the display adapter (`0000:00:01.0`) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line, no line for the display adapter (`0000:00:01.0`, which `-vga none` leaves out; `ramfb` is not a PCI device) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
-| The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
+| The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library's reading console renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
+| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth 200 characters long, so that it wraps) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, and the screen a page sooner (`at=0xffff808000102000`, no HPET page before it, the same two table frames), then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads` (about 3.4 s in all), and never `BISMUTH KERNEL OK` | 67 |
@@ -1065,7 +1070,7 @@ The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
 `unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
 `panic-at-entry`, `fault-*`,
-`frames-no-room`, `timer-masked` and `wait-at-end` features are off in normal builds. On a real PC nothing
+`frames-no-room`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage

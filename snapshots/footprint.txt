@@ -1,6 +1,6 @@
 boot image bytes: 217600
-kernel file bytes: 512925
-kernel loaded pages: 142
+kernel file bytes: 512541
+kernel loaded pages: 150
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -29,6 +29,7 @@ unsafe attributes in display/src/font.rs: 0
 unsafe attributes in display/src/glyphs.rs: 0
 unsafe attributes in display/src/lib.rs: 0
 unsafe attributes in display/src/mode.rs: 0
+unsafe attributes in display/src/reading.rs: 0
 unsafe attributes in display/src/surface.rs: 0
 unsafe attributes in display/src/tests.rs: 0
 unsafe attributes in elf/src/lib.rs: 0
@@ -107,6 +108,7 @@ unsafe blocks in display/src/font.rs: 0
 unsafe blocks in display/src/glyphs.rs: 0
 unsafe blocks in display/src/lib.rs: 0
 unsafe blocks in display/src/mode.rs: 0
+unsafe blocks in display/src/reading.rs: 0
 unsafe blocks in display/src/surface.rs: 0
 unsafe blocks in display/src/tests.rs: 0
 unsafe blocks in elf/src/lib.rs: 0
@@ -133,7 +135,7 @@ unsafe blocks in kernel/src/handoff.rs: 1
 unsafe blocks in kernel/src/lend.rs: 1
 unsafe blocks in kernel/src/load.rs: 5
 unsafe blocks in kernel/src/main.rs: 21
-unsafe blocks in kernel/src/mirror.rs: 4
+unsafe blocks in kernel/src/mirror.rs: 5
 unsafe blocks in kernel/src/nvme.rs: 0
 unsafe blocks in kernel/src/pci.rs: 0
 unsafe blocks in kernel/src/physical.rs: 13
@@ -185,6 +187,7 @@ unsafe extern blocks in display/src/font.rs: 0
 unsafe extern blocks in display/src/glyphs.rs: 0
 unsafe extern blocks in display/src/lib.rs: 0
 unsafe extern blocks in display/src/mode.rs: 0
+unsafe extern blocks in display/src/reading.rs: 0
 unsafe extern blocks in display/src/surface.rs: 0
 unsafe extern blocks in display/src/tests.rs: 0
 unsafe extern blocks in elf/src/lib.rs: 0
@@ -263,6 +266,7 @@ unsafe fn declarations in display/src/font.rs: 0
 unsafe fn declarations in display/src/glyphs.rs: 0
 unsafe fn declarations in display/src/lib.rs: 0
 unsafe fn declarations in display/src/mode.rs: 0
+unsafe fn declarations in display/src/reading.rs: 0
 unsafe fn declarations in display/src/surface.rs: 0
 unsafe fn declarations in display/src/tests.rs: 0
 unsafe fn declarations in elf/src/lib.rs: 0
@@ -341,6 +345,7 @@ unsafe impls in display/src/font.rs: 0
 unsafe impls in display/src/glyphs.rs: 0
 unsafe impls in display/src/lib.rs: 0
 unsafe impls in display/src/mode.rs: 0
+unsafe impls in display/src/reading.rs: 0
 unsafe impls in display/src/surface.rs: 0
 unsafe impls in display/src/tests.rs: 0
 unsafe impls in elf/src/lib.rs: 0
@@ -367,7 +372,7 @@ unsafe impls in kernel/src/handoff.rs: 0
 unsafe impls in kernel/src/lend.rs: 1
 unsafe impls in kernel/src/load.rs: 0
 unsafe impls in kernel/src/main.rs: 0
-unsafe impls in kernel/src/mirror.rs: 1
+unsafe impls in kernel/src/mirror.rs: 2
 unsafe impls in kernel/src/nvme.rs: 0
 unsafe impls in kernel/src/pci.rs: 0
 unsafe impls in kernel/src/physical.rs: 0

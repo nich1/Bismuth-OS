@@ -779,8 +779,9 @@ const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff8000
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
 /// use, as its line reports them: 24 KiB, against 12,944 measured in the
 /// debug kernel the boot test runs (12,960 in the `fault-read-hole`
-/// kernel; 16,848 and 16,864 before the kernel's long-lived records moved
-/// out of `kernel_main`'s frame), so a change that makes the proof
+/// kernel, 13,056 in the `screen-scroll` one; 16,848, 16,864 and 16,960
+/// before the kernel's long-lived records moved out of `kernel_main`'s
+/// frame), so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
@@ -958,9 +959,10 @@ const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no displ
 
 /// The most bytes of its stack the kernel's walk of the PCI buses may use,
 /// as its line reports them: 32 KiB, against 17,368 measured in the debug
-/// kernel the boot test runs (17,384 in the `fault-read-hole` kernel;
-/// 21,272 and 21,288 before the kernel's long-lived records moved out of
-/// `kernel_main`'s frame), so a change that makes the walk
+/// kernel the boot test runs (17,384 in the `fault-read-hole` kernel,
+/// 17,480 in the `screen-scroll` one; 21,272, 21,288 and 21,384 before
+/// the kernel's long-lived records moved out of `kernel_main`'s frame), so
+/// a change that makes the walk
 /// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
@@ -1123,10 +1125,11 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 11,456 to 11,488 measured in the debug kernel
+/// proof's figure is: 11,456 to 11,568 measured in the debug kernel
 /// (11,472 in the `fault-read-hole` kernel, 11,488 in the
-/// `fault-interrupts-on` one, 11,456 in the rest; 15,360 to 15,392 before
-/// the kernel's long-lived records moved out of `kernel_main`'s frame).
+/// `fault-interrupts-on` one, 11,568 in the `screen-scroll` one, 11,456
+/// in the rest; 15,360 to 15,472 before the kernel's long-lived records
+/// moved out of `kernel_main`'s frame).
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -2416,6 +2419,23 @@ fn screen_scenario(waiting: &[u8]) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// The kernel file built with `screen-scroll`, and so `wait-at-end`,
+/// `scrolling`: the `screen` scenario with the kernel's scroll lines
+/// (`kernel_screen::scroll_line`) before its last line, enough for its
+/// screen to scroll many times before the test captures and compares it.
+fn screen_scroll_scenario(scrolling: &[u8]) -> Result<Scenario> {
+    let mut scenario = screen_scenario(scrolling)?;
+    scenario.name = "screen-scroll";
+    let at = line_starting(&scenario, KERNEL_MARKER)?;
+    let lines = (1..=kernel_screen::SCROLL_LINES).map(|number| {
+        let mut line = String::new();
+        kernel_screen::scroll_line(number, &mut |text| line.push_str(text));
+        line.trim_end_matches('\n').to_string()
+    });
+    scenario.lines.splice(at..at, lines);
+    Ok(scenario)
+}
+
 /// The deliberate fault `fault` with its kernel file built with
 /// `wait-at-end` too, `waiting`: its fault scenario, after whose `FAULT`
 /// line the test captures the screen, which must show that line as well
@@ -2797,6 +2817,10 @@ fn test() -> Result<()> {
     let waiting = fs::read(&waiting)
         .map_err(|error| format!("could not read the wait-at-end kernel file: {error}"))?;
     all.push(screen_scenario(&waiting)?);
+    let scrolling = build_kernel(&["qemu-exit", "screen-scroll"])?;
+    let scrolling = fs::read(&scrolling)
+        .map_err(|error| format!("could not read the screen-scroll kernel file: {error}"))?;
+    all.push(screen_scroll_scenario(&scrolling)?);
     let shown_fault = DELIBERATE_FAULTS
         .iter()
         .find(|fault| fault.feature == "fault-invalid-opcode")
@@ -2891,8 +2915,8 @@ const SCREEN_CAPTURES: &str = "target/screen";
 
 /// Says why the picture of the screen a scenario captured, `picture` (or
 /// why there is none), is not the kernel's lines in `serial` as the
-/// `display` library renders them in QEMU's mode at the kernel's scale and
-/// colours, pixel for pixel; or `None` if it is. On a difference the
+/// `display` library's reading console renders them in QEMU's mode at the
+/// kernel's scale and colours, pixel for pixel (`screen::render`); or `None` if it is. On a difference the
 /// expected picture is written beside the captured one.
 fn screen_failure(scenario: &Scenario, serial: &str, picture: Result<Vec<u8>>) -> Option<String> {
     let compared = picture.and_then(|bytes| {
@@ -3705,8 +3729,8 @@ mod tests {
         fault_scenario, get_u64, locate_qemu, moved_map_scenario, no_display_scenario,
         no_room_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
         processors_scenario, ramfb_scenario, remap_config, run_steps, scenarios,
-        screen_fault_scenario, screen_scenario, set_u64, split_kernel, started_on, with_acpi,
-        with_frames,
+        screen_fault_scenario, screen_scenario, screen_scroll_scenario, set_u64, split_kernel,
+        started_on, with_acpi, with_frames,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -5024,6 +5048,19 @@ mod tests {
         let plain = fault_scenario(fault, &kernel).expect("scenario");
         assert_eq!(shown.lines, plain.lines);
         assert_eq!(shown.fault.map(|f| f.start), plain.fault.map(|f| f.start));
+        // The scrolling one: the normal lines with forty scroll lines
+        // just before the last.
+        let scrolling = screen_scroll_scenario(&kernel).expect("scenario");
+        assert_eq!(scrolling.name, "screen-scroll");
+        assert_eq!(scrolling.capture, Some(KERNEL_MARKER));
+        assert_eq!(scrolling.exit_code, 0);
+        let count = normal.lines.len();
+        assert_eq!(scrolling.lines.len(), count + 40);
+        assert_eq!(scrolling.lines[..count - 1], normal.lines[..count - 1]);
+        assert_eq!(scrolling.lines.last(), normal.lines.last());
+        assert!(scrolling.lines[count - 1].starts_with("BISMUTH KERNEL SCROLL line=1 bcd"));
+        assert!(scrolling.lines[count + 38].starts_with("BISMUTH KERNEL SCROLL line=40 "));
+        assert_eq!(scrolling.lines[count + 38].len(), 200);
     }
 
     #[test]

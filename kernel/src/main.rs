@@ -276,6 +276,12 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         },
         device: lapic.address(),
     });
+    // Lines enough to scroll the screen, for the boot test's capture.
+    if cfg!(feature = "screen-scroll") {
+        for number in 1..=screen::SCROLL_LINES {
+            screen::scroll_line(number, &mut |text| serial.write_str(text));
+        }
+    }
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);
@@ -404,9 +410,9 @@ struct Memory {
 /// static, in a field that is not itself a reference, so that the steps
 /// that lend tables borrow it (`&mut memory.tables`) as they did when the
 /// record was a value inside `Memory`. The screen's step
-/// (`mirror::map`) borrows it so too, and is left as it is while another
-/// change rewrites that file; once it is in, the field can be the plain
-/// reference and those borrows `memory.tables`.
+/// (`mirror::map`) borrows it so too, and was left as it is while another
+/// change rewrote that file; that change is in, so the field can now be
+/// the plain reference and those borrows `memory.tables`, a later change.
 struct TablesLoan(&'static mut frames::TableFrames);
 
 impl core::ops::Deref for TablesLoan {
