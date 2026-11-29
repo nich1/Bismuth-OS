@@ -98,6 +98,11 @@ mod kernel_screen;
 mod kernel_pci;
 #[cfg(test)]
 use kernel_space as space;
+// The kernel's own tables take their frames' tokens from what it gives the
+// frame tracker, which they find as `crate::frames`, as in the kernel; and
+// that finds its record of ranges in `crate::space`.
+#[cfg(test)]
+use kernel_frames as frames;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -930,7 +935,7 @@ const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no displ
 
 /// The most bytes of its stack the kernel's search for the MCFG and walk
 /// of the PCI buses may use, as its line reports them: 32 KiB, against
-/// 15,880 measured in the debug kernel the boot test runs, so a change that
+/// 16,616 measured in the debug kernel the boot test runs, so a change that
 /// makes the walk much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
@@ -1057,7 +1062,7 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 10,656 to 10,688 measured in the debug kernel.
+/// proof's figure is: 11,440 to 11,472 measured in the debug kernel.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its

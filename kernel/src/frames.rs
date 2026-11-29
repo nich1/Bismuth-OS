@@ -25,14 +25,33 @@
 //!   whole. Its frames are made usable alone first and allocated, so they
 //!   are in use, and no allocation can ever hand them out.
 //!
+//! Who may use a frame is a type's job, not a comment's. The tracker is
+//! kept inside [`Frames`], which hands out a [`Frame`] for each frame it
+//! allocates: the frame's only token, neither `Copy` nor `Clone`, made
+//! nowhere else, and taken back by [`Frames::free`], which consumes it. So
+//! whoever holds a frame's token is the frame's one user, and the kernel's
+//! lenders lend a frame's memory only for its token (`FrameMemory`), or
+//! for a table frame whose token [`TableFrames`] keeps for good. That holds
+//! only if there is one tracker over the memory: [`build`] is the one way
+//! to make a [`Frames`], and it takes the [`Setup`] that [`setup`] gives
+//! once, guarded by an atomic flag. The token lives here, in the kernel,
+//! not in the `bismuth-frames` library: what makes it the frame's only one
+//! is that the kernel has one tracker and lends memory only through it,
+//! which the library cannot know; the library keeps working on addresses
+//! and refusing a double free, which the kernel's [`Frames::free`] reports.
+//!
 //! This file has no hardware code, so `xtask` also compiles it on the
 //! development machine (with `#[path]`) and runs the tests at the bottom.
 
 // `xtask` tests the decisions; some helpers only the kernel calls.
 #![cfg_attr(test, allow(dead_code))]
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use bismuth_frames::{Counts, Error as TrackerError, Tracker, bitmap_words};
 use bismuth_handoff::{Kind, PAGE_SIZE, Region};
+
+use crate::space::Ranges;
 
 /// The most regions the kernel copies out of the hand-off: QEMU's machines
 /// list 40 to 43. A structure listing more is refused, not cut short.
@@ -72,6 +91,8 @@ pub enum FramesError {
     Counts,
     /// A recount of the bitmap differs from the running counts.
     Recount,
+    /// The tracker was set up before: [`setup`] gives its [`Setup`] once.
+    Again,
 }
 
 /// A number an error line ends with.
@@ -110,6 +131,149 @@ pub fn reason(error: FramesError) -> (&'static str, Option<Value>) {
         ),
         FramesError::Counts => ("the counts are not the ones expected", None),
         FramesError::Recount => ("the recount differs from the counts", None),
+        FramesError::Again => ("the frame tracker is set up already", None),
+    }
+}
+
+/// A frame of 4 KiB the tracker handed out, and the only token for it:
+/// not `Copy` or `Clone`, made only by [`Frames::allocate`] (and by
+/// [`Chain::pop`], which gives back one [`Chain::push`] took), and
+/// consumed by [`Frames::free`]. Lending the frame's memory takes it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Frame {
+    address: u64,
+}
+
+impl Frame {
+    /// The frame's physical address.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
+}
+
+/// The kernel's frame tracker: the library's tracker, reached only through
+/// tokens. Made only by [`build`].
+pub struct Frames<'a> {
+    tracker: Tracker<'a>,
+}
+
+impl<'a> Frames<'a> {
+    /// The lowest free frame, now in use, and its token; `None` if no frame
+    /// is free.
+    pub fn allocate(&mut self) -> Option<Frame> {
+        self.tracker.allocate().map(|address| Frame { address })
+    }
+
+    /// Gives `frame` back, consuming its token. The library refuses a frame
+    /// that is not in use, which a token from this tracker never is; the
+    /// refusal is passed on, and the token is gone either way.
+    pub fn free(&mut self, frame: Frame) -> Result<(), TrackerError> {
+        self.tracker.free(frame.address)
+    }
+
+    /// The counts, from running totals.
+    pub fn counts(&self) -> Counts {
+        self.tracker.counts()
+    }
+
+    /// The counts, recounted from every bit of the bitmap.
+    pub fn recount(&self) -> Counts {
+        self.tracker.recount()
+    }
+
+    /// Frames around a tracker of a test's own, for the tests of other
+    /// files.
+    #[cfg(test)]
+    pub fn wrap(tracker: Tracker<'a>) -> Self {
+        Frames { tracker }
+    }
+}
+
+/// Leave to set the tracker up: [`setup`] gives it once, and [`build`]
+/// consumes it. Not `Copy` or `Clone`.
+pub struct Setup {
+    _once: (),
+}
+
+#[cfg(test)]
+impl Setup {
+    /// Leave for a test's own tracker, which covers no real memory.
+    pub fn for_test() -> Setup {
+        Setup { _once: () }
+    }
+}
+
+/// A flag that gives a [`Setup`] the first time it is taken, and never
+/// again.
+struct Once {
+    taken: AtomicBool,
+}
+
+impl Once {
+    const fn new() -> Once {
+        Once {
+            taken: AtomicBool::new(false),
+        }
+    }
+
+    /// The [`Setup`], the first time; `None` every time after.
+    fn take(&self) -> Option<Setup> {
+        (!self.taken.swap(true, Ordering::AcqRel)).then_some(Setup { _once: () })
+    }
+}
+
+/// The flag behind [`setup`].
+static SETUP: Once = Once::new();
+
+/// Leave to set up the kernel's frame tracker: given once for as long as
+/// the kernel runs, `None` after, so the block is lent and a [`Frames`]
+/// made at most once.
+pub fn setup() -> Option<Setup> {
+    SETUP.take()
+}
+
+/// How many separate runs of frames [`TableFrames`] records: the tracker
+/// hands out the lowest free frame, so the kernel's table frames mostly
+/// lie side by side, one run under QEMU.
+pub const TABLE_RUNS: usize = 16;
+
+/// The frames the kernel's own address tables live in, their tokens kept
+/// for good: a table stays in use for as long as the kernel runs, so its
+/// frame is never freed or lent for anything else. Records them as runs of
+/// neighbouring frames, at most [`TABLE_RUNS`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableFrames {
+    kept: Ranges<TABLE_RUNS>,
+}
+
+impl TableFrames {
+    /// No table frames.
+    pub const fn new() -> TableFrames {
+        TableFrames {
+            kept: Ranges::new(),
+        }
+    }
+
+    /// Keeps `frame`'s token for good and gives its address, or gives the
+    /// token back if the record has no room for it: it joins no run and
+    /// every entry is in use.
+    pub fn keep(&mut self, frame: Frame) -> Result<u64, Frame> {
+        let address = frame.address;
+        match self.kept.add(address, address + PAGE_SIZE) {
+            Ok(()) => Ok(address),
+            Err(_) => Err(frame),
+        }
+    }
+
+    /// Whether the frame at `address` is one of the kernel's tables.
+    pub fn holds(&self, address: u64) -> bool {
+        self.kept.holds(address)
+    }
+
+    /// How many runs of frames are recorded.
+    #[cfg(test)]
+    pub fn runs(&self) -> usize {
+        self.kept.entries()
     }
 }
 
@@ -261,12 +425,17 @@ impl<'a> Copied<'a> {
 /// A tracker of the frames `plan` covers in `bitmap`, given every tracked
 /// range of `regions`, with the block's frames in use: they are made usable
 /// on their own first and allocated, so each must come back at its place.
-/// Then the counts, running and recounted, must be the plan's.
+/// Then the counts, running and recounted, must be the plan's. The block's
+/// frames are allocated as addresses, with no token, so nothing can ever
+/// lend them. Takes `setup`, so it makes at most one [`Frames`] in the
+/// kernel.
 pub fn build<'a>(
+    setup: Setup,
     plan: &Plan,
     regions: impl Iterator<Item = Region>,
     bitmap: &'a mut [u64],
-) -> Result<Tracker<'a>, FramesError> {
+) -> Result<Frames<'a>, FramesError> {
+    let Setup { _once: () } = setup;
     let refused = |at: u64| move |error: TrackerError| FramesError::Refused(error, at);
     let mut tracker = Tracker::new(bitmap, plan.base, plan.covered).map_err(refused(plan.base))?;
     tracker
@@ -295,7 +464,7 @@ pub fn build<'a>(
     if tracker.recount() != tracker.counts() {
         return Err(FramesError::Recount);
     }
-    Ok(tracker)
+    Ok(Frames { tracker })
 }
 
 /// The usable regions of `regions` cut to at most `pages` pages each, for
@@ -314,9 +483,90 @@ pub fn cut(region: Region, pages: u64) -> Region {
 
 /// Frames lent for the leak test to write and read.
 pub trait FrameMemory {
-    /// The words of the frame at `address`, which the tracker has just
-    /// handed out, or `None` if it may not be lent.
-    fn frame(&mut self, address: u64) -> Option<&mut [u64; FRAME_WORDS]>;
+    /// The words of `frame`, lent for as long as its token is, or `None`
+    /// if they may not be lent. Taking the token, borrowed mutably, is what
+    /// makes the loan its holder's alone.
+    fn frame<'f>(&'f mut self, frame: &'f mut Frame) -> Option<&'f mut [u64; FRAME_WORDS]>;
+}
+
+/// Tokens kept with no heap: a stack of frames, each holding in its word
+/// 0 the address of the frame pushed before it, [`NONE`] in the first
+/// one's. Pushing takes a token and writes the link; popping reads the
+/// link of the frame on top and gives its token back. A token taken in
+/// is out of reach until popped, so while a frame is in the chain nothing
+/// but the chain lends it, and only the chain writes its word 0: the link
+/// read back is the address of the frame below, whose token the chain
+/// holds, as long as memory reads back what was written, which is what the
+/// leak test checks. A link that does not read back is refused if it is
+/// no frame's address and otherwise leads to a frame whose words do not.
+pub struct Chain {
+    head: Option<Frame>,
+    length: u64,
+}
+
+impl Chain {
+    /// No frames.
+    pub fn new() -> Chain {
+        Chain {
+            head: None,
+            length: 0,
+        }
+    }
+
+    /// Takes `frame`, writing into its word 0 the address of the frame on
+    /// top, or gives it back if its memory may not be lent.
+    pub fn push(&mut self, memory: &mut impl FrameMemory, mut frame: Frame) -> Result<(), Frame> {
+        let link = self.head.as_ref().map_or(NONE, Frame::address);
+        let Some(words) = memory.frame(&mut frame) else {
+            return Err(frame);
+        };
+        if let Some(first) = words.first_mut() {
+            *first = link;
+        }
+        // The token below goes: its address is in the new top's word 0,
+        // and `pop` makes it again from there.
+        self.head = Some(frame);
+        self.length += 1;
+        Ok(())
+    }
+
+    /// The token of the frame on top, taken out, or `None` if the chain is
+    /// empty; refused when its memory may not be lent
+    /// ([`LeakError::NotLent`]) or its link is not what the frames left
+    /// call for ([`LeakError::Chain`]): a frame's address while some are
+    /// left, [`NONE`] in the last.
+    pub fn pop(&mut self, memory: &mut impl FrameMemory) -> Result<Option<Frame>, LeakError> {
+        let Some(mut frame) = self.head.take() else {
+            return Ok(None);
+        };
+        self.length -= 1;
+        let address = frame.address;
+        let words = memory
+            .frame(&mut frame)
+            .ok_or(LeakError::NotLent(address))?;
+        let link = words.first().copied().unwrap_or(NONE);
+        let left = self.length > 0;
+        // `NONE` is not on a page, so it is never a frame's address.
+        let fits = if left {
+            link.is_multiple_of(PAGE_SIZE)
+        } else {
+            link == NONE
+        };
+        if !fits {
+            return Err(LeakError::Chain(link));
+        }
+        if left {
+            // The address `push` wrote, of the frame whose token it held.
+            self.head = Some(Frame { address: link });
+        }
+        Ok(Some(frame))
+    }
+
+    /// How many frames the chain holds.
+    #[cfg(test)]
+    pub fn held(&self) -> u64 {
+        self.length
+    }
 }
 
 /// A way the leak test failed.
@@ -380,34 +630,36 @@ pub fn pattern(address: u64, index: u64) -> u64 {
     0x1EA4_0000_0000_0000 ^ address.rotate_left(13) ^ index
 }
 
-/// Allocates `count` frames from `tracker`, writes each through `memory` (in
-/// word 0 the address of the frame allocated before it, in the rest
-/// [`pattern`]), then from the last back to the first reads every word
-/// back and frees the frame. The counts with the frames allocated must be
-/// the ones before less them, and after, both running and recounted, the
-/// ones before. Two addresses that reach the same memory show: the
-/// earlier one's words read back as the later one's. A frame handed out
-/// twice shows too: the tracker refuses to free it the second time.
+/// Allocates `count` frames from `frames`, writes each through `memory` (in
+/// word 0 the address of the frame allocated before it, which is how the
+/// [`Chain`] keeps their tokens, in the rest [`pattern`]), then from the
+/// last back to the first reads every word back and frees the frame. The
+/// counts with the frames allocated must be the ones before less them, and
+/// after, both running and recounted, the ones before. Two addresses that
+/// reach the same memory show: the earlier one's words read back as the
+/// later one's. A frame handed out twice shows too: the tracker refuses to
+/// free it the second time.
 pub fn leak_test(
-    tracker: &mut Tracker,
+    frames: &mut Frames,
     memory: &mut impl FrameMemory,
     count: u64,
 ) -> Result<Leak, LeakError> {
-    let before = tracker.counts();
-    let mut last = NONE;
+    let before = frames.counts();
+    let mut chain = Chain::new();
     for position in 0..count {
-        let address = tracker.allocate().ok_or(LeakError::OutOfFrames(position))?;
-        let frame = memory.frame(address).ok_or(LeakError::NotLent(address))?;
-        for (index, word) in (0u64..).zip(frame.iter_mut()) {
-            *word = if index == 0 {
-                last
-            } else {
-                pattern(address, index)
-            };
+        let mut frame = frames.allocate().ok_or(LeakError::OutOfFrames(position))?;
+        let address = frame.address();
+        let words = memory
+            .frame(&mut frame)
+            .ok_or(LeakError::NotLent(address))?;
+        for (index, word) in (0u64..).zip(words.iter_mut()).skip(1) {
+            *word = pattern(address, index);
         }
-        last = address;
+        chain
+            .push(memory, frame)
+            .map_err(|frame| LeakError::NotLent(frame.address()))?;
     }
-    let during = tracker.counts();
+    let during = frames.counts();
     let wanted = Counts {
         free: before.free.wrapping_sub(count),
         in_use: before.in_use.wrapping_add(count),
@@ -416,30 +668,25 @@ pub fn leak_test(
     if during != wanted {
         return Err(LeakError::During);
     }
-    let mut address = last;
     for _ in 0..count {
-        if address == NONE {
-            return Err(LeakError::Chain(address));
-        }
-        let frame = memory.frame(address).ok_or(LeakError::NotLent(address))?;
-        let mut words = (0u64..).zip(frame.iter());
-        let link = words.next().map_or(NONE, |(_, &word)| word);
+        let mut frame = chain.pop(memory)?.ok_or(LeakError::Chain(NONE))?;
+        let address = frame.address();
+        let words = memory
+            .frame(&mut frame)
+            .ok_or(LeakError::NotLent(address))?;
+        let mut words = (0u64..).zip(words.iter()).skip(1);
         if !words.all(|(index, &word)| word == pattern(address, index)) {
             return Err(LeakError::Changed(address));
         }
-        tracker
-            .free(address)
+        frames
+            .free(frame)
             .map_err(|_| LeakError::NotFreed(address))?;
-        address = link;
     }
-    if address != NONE {
-        return Err(LeakError::Chain(address));
-    }
-    let after = tracker.counts();
+    let after = frames.counts();
     if after != before {
         return Err(LeakError::After);
     }
-    let recount = tracker.recount();
+    let recount = frames.recount();
     if recount != after {
         return Err(LeakError::Recount);
     }
@@ -577,7 +824,7 @@ mod tests {
     fn built(list: &[Region], bitmap: &mut Vec<u64>) -> Result<(Plan, Counts), FramesError> {
         let plan = plan_of(list)?;
         bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
-        let tracker = build(&plan, list.iter().copied(), bitmap)?;
+        let tracker = build(Setup::for_test(), &plan, list.iter().copied(), bitmap)?;
         Ok((plan, tracker.counts()))
     }
 
@@ -674,10 +921,11 @@ mod tests {
         let mut bitmap = Vec::new();
         let plan = plan_of(&list).unwrap();
         bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
-        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut tracker =
+            build(Setup::for_test(), &plan, list.iter().copied(), &mut bitmap).unwrap();
         let mut lowest = u64::MAX;
         while let Some(frame) = tracker.allocate() {
-            lowest = lowest.min(frame);
+            lowest = lowest.min(frame.address());
         }
         assert_eq!(lowest, MIB + 4096);
         assert_eq!(tracker.counts().in_use, 0x1000 - 256);
@@ -735,12 +983,13 @@ mod tests {
         assert_eq!(plan.block_pages, 5);
         assert_eq!(plan.block, 3 * MIB);
         let mut bitmap = vec![0; (plan.block_words() - plan.region_words()) as usize];
-        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut tracker =
+            build(Setup::for_test(), &plan, list.iter().copied(), &mut bitmap).unwrap();
         // The lowest free frames: the 1- and 4-page ranges, then the three
         // after the block, then the large range.
         let mut handed = Vec::new();
         for _ in 0..9 {
-            handed.push(tracker.allocate().unwrap());
+            handed.push(tracker.allocate().unwrap().address());
         }
         assert_eq!(
             handed,
@@ -886,13 +1135,13 @@ mod tests {
             kind: Kind::Usable,
         }]);
         assert_eq!(
-            build(&plan, twice, &mut bitmap).map(|_| ()),
+            build(Setup::for_test(), &plan, twice, &mut bitmap).map(|_| ()),
             Err(FramesError::Refused(TrackerError::Overlap, plan.block))
         );
         // A bitmap too small.
         let mut short = vec![0u64; 10];
         assert_eq!(
-            build(&plan, list.iter().copied(), &mut short).map(|_| ()),
+            build(Setup::for_test(), &plan, list.iter().copied(), &mut short).map(|_| ()),
             Err(FramesError::Refused(
                 TrackerError::BitmapTooSmall,
                 plan.base
@@ -901,14 +1150,20 @@ mod tests {
         // A region missing: the counts are not the plan's.
         let fewer = list.iter().copied().filter(|r| r.start != 0xfe00000);
         assert_eq!(
-            build(&plan, fewer, &mut bitmap).map(|_| ()),
+            build(Setup::for_test(), &plan, fewer, &mut bitmap).map(|_| ()),
             Err(FramesError::Counts)
         );
         // A block outside what the tracker covers.
         let mut outside = plan;
         outside.block = plan.base + plan.covered * 4096;
         assert_eq!(
-            build(&outside, list.iter().copied(), &mut bitmap).map(|_| ()),
+            build(
+                Setup::for_test(),
+                &outside,
+                list.iter().copied(),
+                &mut bitmap
+            )
+            .map(|_| ()),
             Err(FramesError::Refused(
                 TrackerError::OutOfRange,
                 outside.block
@@ -918,7 +1173,7 @@ mod tests {
 
     /// Frames as a map from address to words, as the leak test sees them.
     #[derive(Default)]
-    struct Frames {
+    struct Lent {
         words: BTreeMap<u64, [u64; FRAME_WORDS]>,
         /// Addresses that share the frame of another.
         alias: BTreeMap<u64, u64>,
@@ -930,8 +1185,9 @@ mod tests {
         relink: Option<(u64, u64)>,
     }
 
-    impl FrameMemory for Frames {
-        fn frame(&mut self, address: u64) -> Option<&mut [u64; FRAME_WORDS]> {
+    impl FrameMemory for Lent {
+        fn frame<'f>(&'f mut self, frame: &'f mut Frame) -> Option<&'f mut [u64; FRAME_WORDS]> {
+            let address = frame.address();
             if self.refuse == Some(address) {
                 return None;
             }
@@ -948,11 +1204,11 @@ mod tests {
     }
 
     /// The tracker for the 256 MiB machine, in `bitmap`.
-    fn small_tracker(bitmap: &mut Vec<u64>) -> Tracker<'_> {
+    fn small_tracker(bitmap: &mut Vec<u64>) -> Frames<'_> {
         let list = small();
         let plan = plan_of(&list).unwrap();
         bitmap.resize((plan.block_words() - plan.region_words()) as usize, 0);
-        build(&plan, list.iter().copied(), bitmap).unwrap()
+        build(Setup::for_test(), &plan, list.iter().copied(), bitmap).unwrap()
     }
 
     #[test]
@@ -960,7 +1216,7 @@ mod tests {
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
         let before = tracker.counts();
-        let mut frames = Frames::default();
+        let mut frames = Lent::default();
         let leak = leak_test(&mut tracker, &mut frames, LEAK_FRAMES).unwrap();
         assert_eq!(leak.frames, 2048);
         assert_eq!(leak.before, before);
@@ -988,7 +1244,7 @@ mod tests {
         let mut tracker = small_tracker(&mut bitmap);
         // Two addresses lead to the same memory: the earlier one's words
         // read back as the later one's.
-        let mut frames = Frames::default();
+        let mut frames = Lent::default();
         frames.alias.insert(0x110000, 0x120000);
         assert_eq!(
             leak_test(&mut tracker, &mut frames, LEAK_FRAMES),
@@ -1000,9 +1256,20 @@ mod tests {
     fn the_leak_test_finds_lost_writes_and_refused_frames() {
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
-        let mut frames = Frames {
+        let mut frames = Lent {
             lose: Some(300),
-            ..Frames::default()
+            ..Lent::default()
+        };
+        assert_eq!(
+            leak_test(&mut tracker, &mut frames, 3),
+            Err(LeakError::Changed(MIB + 7 * 4096))
+        );
+        // The first word after the link is checked too.
+        let mut bitmap = Vec::new();
+        let mut tracker = small_tracker(&mut bitmap);
+        let mut frames = Lent {
+            lose: Some(1),
+            ..Lent::default()
         };
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 3),
@@ -1011,9 +1278,9 @@ mod tests {
         // A lost link leads to a frame that holds nothing written.
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
-        let mut frames = Frames {
+        let mut frames = Lent {
             lose: Some(0),
-            ..Frames::default()
+            ..Lent::default()
         };
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 3),
@@ -1022,9 +1289,9 @@ mod tests {
         // A first frame whose link leads on: the chain does not end there.
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
-        let mut frames = Frames {
+        let mut frames = Lent {
             relink: Some((MIB + 5 * 4096, 0x900000)),
-            ..Frames::default()
+            ..Lent::default()
         };
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 3),
@@ -1032,9 +1299,9 @@ mod tests {
         );
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
-        let mut frames = Frames {
+        let mut frames = Lent {
             refuse: Some(MIB + 6 * 4096),
-            ..Frames::default()
+            ..Lent::default()
         };
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 3),
@@ -1047,16 +1314,156 @@ mod tests {
         let list = regions(&[(MIB, 4, 1)]);
         let plan = plan_of(&list).unwrap();
         let mut bitmap = vec![0u64; 2];
-        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
-        let mut frames = Frames::default();
+        let mut tracker =
+            build(Setup::for_test(), &plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut frames = Lent::default();
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 4),
             Err(LeakError::OutOfFrames(3))
         );
         // Exactly the free frames is fine.
         let mut bitmap = vec![0u64; 2];
-        let mut tracker = build(&plan, list.iter().copied(), &mut bitmap).unwrap();
+        let mut tracker =
+            build(Setup::for_test(), &plan, list.iter().copied(), &mut bitmap).unwrap();
         assert!(leak_test(&mut tracker, &mut frames, 3).is_ok());
+    }
+
+    #[test]
+    fn the_setup_is_given_once() {
+        let once = Once::new();
+        assert!(once.take().is_some());
+        assert!(once.take().is_none());
+        assert!(once.take().is_none());
+        // The kernel's own flag: no other test takes it.
+        assert!(setup().is_some());
+        assert!(setup().is_none());
+        assert_eq!(
+            reason(FramesError::Again).0,
+            "the frame tracker is set up already"
+        );
+    }
+
+    #[test]
+    fn a_frame_is_handed_out_with_its_token_and_freed_by_it() {
+        let mut bitmap = Vec::new();
+        let mut frames = small_tracker(&mut bitmap);
+        let before = frames.counts();
+        let first = frames.allocate().unwrap();
+        let second = frames.allocate().unwrap();
+        // The lowest free frames, after the block's five.
+        assert_eq!(first.address(), MIB + 5 * 4096);
+        assert_eq!(second.address(), MIB + 6 * 4096);
+        assert_eq!(frames.counts().in_use, before.in_use + 2);
+        frames.free(first).unwrap();
+        assert_eq!(frames.counts().in_use, before.in_use + 1);
+        // The freed frame is the next handed out, with a new token.
+        let again = frames.allocate().unwrap();
+        assert_eq!(again.address(), MIB + 5 * 4096);
+        frames.free(again).unwrap();
+        frames.free(second).unwrap();
+        assert_eq!(frames.counts(), before);
+        assert_eq!(frames.recount(), before);
+        // A token from another tracker is refused by the library, and the
+        // refusal is passed on.
+        let mut other_bitmap = Vec::new();
+        let mut other = small_tracker(&mut other_bitmap);
+        let stray = other.allocate().unwrap();
+        assert_eq!(frames.free(stray), Err(TrackerError::NotInUse));
+        assert_eq!(frames.counts(), before);
+        // With nothing free, no token.
+        let list = regions(&[(MIB, 2, 1)]);
+        let plan = plan_of(&list).unwrap();
+        let mut bitmap = vec![0u64; 2];
+        let mut full = build(Setup::for_test(), &plan, list.iter().copied(), &mut bitmap).unwrap();
+        assert_eq!(full.counts().free, 1);
+        assert!(full.allocate().is_some());
+        assert_eq!(full.allocate(), None);
+    }
+
+    #[test]
+    fn table_frames_keep_their_tokens_in_runs() {
+        let mut bitmap = Vec::new();
+        let mut frames = small_tracker(&mut bitmap);
+        let mut tables = TableFrames::new();
+        // Neighbouring frames are one run.
+        for page in 5..9 {
+            let frame = frames.allocate().unwrap();
+            assert_eq!(tables.keep(frame), Ok(MIB + page * 4096));
+        }
+        assert_eq!(tables.runs(), 1);
+        assert!(tables.holds(MIB + 5 * 4096) && tables.holds(MIB + 8 * 4096));
+        assert!(!tables.holds(MIB + 4 * 4096) && !tables.holds(MIB + 9 * 4096));
+        // The block's frames are not tables.
+        assert!(!tables.holds(MIB));
+        // Frames apart from each other take a run each, until the record
+        // is full: then the token comes back, to be freed.
+        let mut held = Vec::new();
+        for _ in 1..TABLE_RUNS {
+            held.push(frames.allocate().unwrap());
+            let frame = frames.allocate().unwrap();
+            let address = frame.address();
+            assert_eq!(tables.keep(frame), Ok(address));
+        }
+        assert_eq!(tables.runs(), TABLE_RUNS);
+        // 16 runs, as `docs/kernel.md` says.
+        assert_eq!(tables.runs(), 16);
+        held.push(frames.allocate().unwrap());
+        let frame = frames.allocate().unwrap();
+        let address = frame.address();
+        let back = tables.keep(frame).unwrap_err();
+        assert_eq!(back.address(), address);
+        assert!(!tables.holds(address));
+        frames.free(back).unwrap();
+        // One that joins a run still fits.
+        let gap = held.pop().unwrap();
+        assert_eq!(tables.keep(gap), Ok(address - 4096));
+        assert_eq!(tables.runs(), TABLE_RUNS);
+    }
+
+    #[test]
+    fn the_chain_gives_back_its_tokens_last_first() {
+        let mut bitmap = Vec::new();
+        let mut frames = small_tracker(&mut bitmap);
+        let mut lent = Lent::default();
+        let mut chain = Chain::new();
+        assert_eq!(chain.pop(&mut lent), Ok(None));
+        for _ in 0..3 {
+            let frame = frames.allocate().unwrap();
+            chain.push(&mut lent, frame).unwrap();
+        }
+        assert_eq!(chain.held(), 3);
+        // Each frame's word 0 names the one pushed before it.
+        assert_eq!(lent.words[&(MIB + 5 * 4096)][0], NONE);
+        assert_eq!(lent.words[&(MIB + 6 * 4096)][0], MIB + 5 * 4096);
+        assert_eq!(lent.words[&(MIB + 7 * 4096)][0], MIB + 6 * 4096);
+        for page in [7, 6, 5] {
+            let frame = chain.pop(&mut lent).unwrap().unwrap();
+            assert_eq!(frame.address(), MIB + page * 4096);
+            frames.free(frame).unwrap();
+        }
+        assert_eq!(chain.held(), 0);
+        assert_eq!(chain.pop(&mut lent), Ok(None));
+        // A frame that may not be lent comes back from `push`.
+        let frame = frames.allocate().unwrap();
+        lent.refuse = Some(frame.address());
+        let back = chain.push(&mut lent, frame).unwrap_err();
+        assert_eq!(chain.held(), 0);
+        lent.refuse = None;
+        // A link that is no frame's address, or that ends the chain too
+        // soon, is refused.
+        chain.push(&mut lent, back).unwrap();
+        chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
+        let top = MIB + 6 * 4096;
+        lent.relink = Some((top, MIB + 5 * 4096 + 8));
+        assert_eq!(
+            chain.pop(&mut lent),
+            Err(LeakError::Chain(MIB + 5 * 4096 + 8))
+        );
+        let mut chain = Chain::new();
+        chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
+        chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
+        lent.relink = Some((MIB + 8 * 4096, NONE));
+        assert_eq!(chain.pop(&mut lent), Err(LeakError::Chain(NONE)));
     }
 
     #[test]
@@ -1071,6 +1478,7 @@ mod tests {
             FramesError::NotInPlace(0),
             FramesError::Counts,
             FramesError::Recount,
+            FramesError::Again,
         ];
         let mut texts: Vec<_> = errors.map(|error| reason(error).0).to_vec();
         texts.sort();

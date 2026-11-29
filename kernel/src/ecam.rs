@@ -115,18 +115,14 @@ impl Ecam<'_> {
     /// gives its registers and the table frames the mapping took.
     #[inline(never)]
     fn map_whole(&mut self, start: u64) -> Result<(device::Registers, u64), DeviceError> {
-        let block = crate::block(self.memory);
         let reach = self.physical.reach();
-        // SAFETY: the regions are the kernel's copy and the map was proved;
-        // `block` is the tracker's. Used only by `device::map` to map into
-        // `root`, the kernel's own top-level table, under the device area's
-        // entry.
+        // SAFETY: the regions are the kernel's copy and the map was proved.
         let mut tables = unsafe {
             physical::OwnTables::new(
                 self.physical,
                 &mut self.memory.tracker,
+                &mut self.memory.tables,
                 self.memory.regions.regions(),
-                block,
             )
         };
         let registers = device::map(
