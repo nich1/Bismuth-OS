@@ -651,9 +651,11 @@ fn target(
                     }
                     return Err(format!(
                         "{file} is built only for {}'s own target, and xtask compiles it in \
-                         nowhere (no `#[path]` module names it): no host test builds this file, \
-                         so only the boot test (`cargo xtask test`) exercises it. Give --test \
-                         to choose tests anyway",
+                         nowhere that mutate can see (no `#[path]` module it reads names it; it \
+                         does not read one inside an inline `mod {{ }}`, under `cfg_attr` or made \
+                         by a macro): if none does, no host test builds this file and only the \
+                         boot test (`cargo xtask test`) exercises it. Give --test to choose \
+                         tests anyway",
                         package.name
                     ));
                 }

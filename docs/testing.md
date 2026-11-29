@@ -245,8 +245,11 @@ several modules runs the tests of each, as `--package xtask -- <module>
 command finds these by reading the declarations in every file of `xtask`,
 its test code included, with the path in a plain or raw string and with `/`
 or `\` between names, so a new one needs no change to it; it misses one
-inside an inline `mod { ... }`, one under `cfg_attr` and a path a macro
-makes. A file of a package that builds only for its own target (one missing
+inside an inline `mod { ... }`, one under `cfg_attr`, and a path or a
+whole declaration a macro makes. A file whose only declaration is one of
+those is refused as compiled in nowhere that the command can see; a file
+with another declaration it does read runs that module's tests and leaves
+the missed module's out, without saying so. A file of a package that builds only for its own target (one missing
 from `default-members` in `Cargo.toml`: `boot` and `kernel`) that `xtask`
 does not compile in is refused, since no host test builds it and only the
 boot test exercises it. Naming that package with `--package` for a file
