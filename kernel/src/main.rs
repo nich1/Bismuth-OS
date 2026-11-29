@@ -421,6 +421,7 @@ fn leak_test(memory: &mut Memory, physical: &physical::Physical, serial: &serial
     let mut lent = LeakMemory {
         physical,
         regions: memory.regions,
+        plan: memory.plan,
     };
     match frames::leak_test(&mut memory.tracker, &mut lent, frames::LEAK_FRAMES) {
         Ok(leak) => {
@@ -818,10 +819,10 @@ fn track_frames(
     // what it found and is over). From here the block is the tracker's
     // bitmap and the copy of the regions, its frames in use in the tracker
     // and allocated with no token, so nothing lends them again: the
-    // kernel's lenders lend a frame only for its token (`LeakMemory`) or
-    // for a table frame whose token the record of table frames keeps
-    // (`physical::OwnTables`). It is never given back, and the map is
-    // permanent, so `'static`.
+    // kernel's lenders lend a frame only for its token (`LeakMemory`,
+    // which also refuses any frame in the block) or for a table frame
+    // whose token the record of table frames keeps (`physical::OwnTables`).
+    // It is never given back, and the map is permanent, so `'static`.
     let block: &'static mut [u64] =
         unsafe { physical.usable_words(regions(), plan.block, plan.block_words()) }
             .map_err(lend)?;
@@ -839,10 +840,12 @@ fn track_frames(
 }
 
 /// The frames the leak test writes, lent one at a time through the map,
-/// each only for its token.
+/// each only for its token, and only inside what the tracker covers and
+/// never in the block.
 struct LeakMemory<'a> {
     physical: &'a physical::Physical,
     regions: frames::Copied<'static>,
+    plan: frames::Plan,
 }
 
 impl frames::FrameMemory for LeakMemory<'_> {
@@ -850,20 +853,31 @@ impl frames::FrameMemory for LeakMemory<'_> {
         &'f mut self,
         frame: &'f mut frames::Frame,
     ) -> Option<&'f mut [u64; frames::FRAME_WORDS]> {
+        let address = frame.address();
+        let page = bismuth_handoff::PAGE_SIZE;
+        let covered = self.plan.base..self.plan.base + self.plan.covered * page;
+        let block = self.plan.block..self.plan.block + self.plan.block_pages * page;
+        if !covered.contains(&address) || block.contains(&address) {
+            return None;
+        }
         // SAFETY: the regions are the kernel's copy of the hand-off's and
         // the map is proved. `frame` is the frame's only token: the kernel
-        // has one tracker (`frames::setup` lets one be built), which made
-        // it when it handed the frame out and takes it back when the frame
-        // is freed (the leak test's chain only keeps tokens it was given
-        // and gives them back), so nothing else lends this frame; the
-        // block's frames were never given a token, and the table frames'
-        // tokens are in the record of table frames for good. The
-        // slice lives only as long as the token is borrowed here;
-        // `usable_words` checks the frame is usable memory inside the
-        // reach.
+        // has one tracker (`frames::setup` lets one be built), and a token
+        // is made only when it hands the frame out (`Frames::allocate`) and
+        // is consumed when the frame is freed. The leak test's chain makes
+        // a token again only for a frame whose token it took and has not
+        // given back, which it knows from its own record, not from what
+        // the frame's memory reads back; so nothing else lends this frame.
+        // The block's frames were never given a token, and the table
+        // frames' tokens are in the record of table frames for good. Should
+        // a token be wrong all the same, the check above keeps the loan
+        // inside what the tracker covers and out of the block, so never
+        // frame 0 or the bitmap. The slice lives only as long as the token
+        // is borrowed here; `usable_words` checks the frame is usable memory
+        // inside the reach.
         let words: &mut [u64] = unsafe {
             self.physical
-                .usable_words(self.regions.regions(), frame.address(), 512)
+                .usable_words(self.regions.regions(), address, 512)
         }
         .ok()?;
         words.try_into().ok()

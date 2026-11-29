@@ -556,10 +556,10 @@ pub const MAPPINGS: usize = 32;
 /// The part of the device area not handed out yet: from `next` to
 /// [`DEVICE_END`], and the physical ranges mapped into the rest so far,
 /// whole pages, so that no device is mapped twice. Addresses go upward and
-/// are never handed out twice; nothing is ever unmapped. Not `Copy`: a copy
-/// would be a second record, and what was mapped through one would be
-/// missing from the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// are never handed out twice; nothing is ever unmapped. Not `Copy` or
+/// `Clone`: a copy would be a second record, and what was mapped through
+/// one would be missing from the other.
+#[derive(Debug, PartialEq, Eq)]
 pub struct DeviceArea {
     next: u64,
     mapped: Ranges<MAPPINGS>,
@@ -1477,7 +1477,8 @@ mod tests {
         let same = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
         let other = plan_of(&area, 0xFEC0_0000, 4096).unwrap();
         commit(&mut area, &first).unwrap();
-        let recorded = area.clone();
+        // `DeviceArea` is not `Clone`: what it holds, copied by field.
+        let recorded = (area.next, area.mapped.clone());
         // Its addresses were handed out since.
         assert_eq!(commit(&mut area, &other), Err(DeviceError::NoRoom(1)));
         // Its pages were recorded since, though its addresses are free.
@@ -1508,7 +1509,7 @@ mod tests {
             Err(DeviceError::Wraps(u64::MAX - 0xFFF))
         );
         // None of them changed anything.
-        assert_eq!(area, recorded);
+        assert_eq!((area.next, area.mapped), recorded);
     }
 
     #[test]

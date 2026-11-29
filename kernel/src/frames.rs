@@ -27,11 +27,16 @@
 //!
 //! Who may use a frame is a type's job, not a comment's. The tracker is
 //! kept inside [`Frames`], which hands out a [`Frame`] for each frame it
-//! allocates: the frame's only token, neither `Copy` nor `Clone`, made
-//! nowhere else, and taken back by [`Frames::free`], which consumes it. So
+//! allocates: the frame's only token, neither `Copy` nor `Clone`, and taken
+//! back by [`Frames::free`], which consumes it. The one other place a token
+//! is made is [`Chain::pop`], which makes one again only for a frame whose
+//! token the chain took and has not given back, as its own record says: an
+//! address read back from memory is data, never a token by itself. So
 //! whoever holds a frame's token is the frame's one user, and the kernel's
 //! lenders lend a frame's memory only for its token (`FrameMemory`), or
-//! for a table frame whose token [`TableFrames`] keeps for good. That holds
+//! for a table frame whose token [`TableFrames`] keeps for good; the leak
+//! test's lender also refuses any frame outside what the tracker covers or
+//! in the block, a last check should a token ever be wrong. That holds
 //! only if there is one tracker over the memory: [`build`] is the one way
 //! to make a [`Frames`], and it takes the [`Setup`] that [`setup`] gives
 //! once, guarded by an atomic flag. The token lives here, in the kernel,
@@ -137,8 +142,10 @@ pub fn reason(error: FramesError) -> (&'static str, Option<Value>) {
 
 /// A frame of 4 KiB the tracker handed out, and the only token for it:
 /// not `Copy` or `Clone`, made only by [`Frames::allocate`] (and by
-/// [`Chain::pop`], which gives back one [`Chain::push`] took), and
-/// consumed by [`Frames::free`]. Lending the frame's memory takes it.
+/// [`Chain::pop`], again, only for a frame whose token [`Chain::push`]
+/// took and the chain has not given back, never from an address memory
+/// reads back alone), and consumed by [`Frames::free`]. Lending the
+/// frame's memory takes it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     address: u64,
@@ -240,8 +247,9 @@ pub const TABLE_RUNS: usize = 16;
 /// The frames the kernel's own address tables live in, their tokens kept
 /// for good: a table stays in use for as long as the kernel runs, so its
 /// frame is never freed or lent for anything else. Records them as runs of
-/// neighbouring frames, at most [`TABLE_RUNS`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// neighbouring frames, at most [`TABLE_RUNS`]. Not `Copy` or `Clone`: it
+/// keeps tokens, and a copy would be a second record of them.
+#[derive(Debug, PartialEq, Eq)]
 pub struct TableFrames {
     kept: Ranges<TABLE_RUNS>,
 }
@@ -489,42 +497,84 @@ pub trait FrameMemory {
     fn frame<'f>(&'f mut self, frame: &'f mut Frame) -> Option<&'f mut [u64; FRAME_WORDS]>;
 }
 
+/// How many separate runs of frames a [`Chain`] records: the leak test's
+/// frames are the lowest free ones, so they lie in runs between the gaps of
+/// the regions, four on QEMU's machines.
+pub const CHAIN_RUNS: usize = 16;
+
 /// Tokens kept with no heap: a stack of frames, each holding in its word
 /// 0 the address of the frame pushed before it, [`NONE`] in the first
 /// one's. Pushing takes a token and writes the link; popping reads the
-/// link of the frame on top and gives its token back. A token taken in
-/// is out of reach until popped, so while a frame is in the chain nothing
-/// but the chain lends it, and only the chain writes its word 0: the link
-/// read back is the address of the frame below, whose token the chain
-/// holds, as long as memory reads back what was written, which is what the
-/// leak test checks. A link that does not read back is refused if it is
-/// no frame's address and otherwise leads to a frame whose words do not.
+/// link of the frame on top and gives its token back.
+///
+/// A link read back is data, not a token: memory that does not read back
+/// what was written, which is what the leak test looks for, can hold any
+/// address there. So the chain keeps its own record of the frames it took,
+/// as runs of neighbouring frames, at most [`CHAIN_RUNS`], and makes a
+/// token from a link only for a frame it took and has not given back. It
+/// fills first and then empties: each frame pushed lies above every frame
+/// taken before it (the tracker hands out the lowest free frame, so the
+/// leak test's do), and once a frame is popped no frame is pushed. So the
+/// frames on the chain rise from the first to the top, and every frame
+/// popped lies at or above the one being popped: a link is followed only
+/// if it is on a page, below the frame it was read from, and in the
+/// record, which makes it a frame the chain still holds. Any other link is
+/// refused ([`LeakError::Chain`]) and never followed; the frames still on
+/// the chain are then out of reach for good, and stay in use in the
+/// tracker: a leak, reported, never a frame lent twice. A link to a frame
+/// further down is followed, and the frames it skips are left the same
+/// way: the chain then runs out with frames left, which is refused too.
 pub struct Chain {
     head: Option<Frame>,
     length: u64,
+    taken: Ranges<CHAIN_RUNS>,
+    emptying: bool,
+    broken: Option<u64>,
 }
 
 impl Chain {
     /// No frames.
-    pub fn new() -> Chain {
+    pub const fn new() -> Chain {
         Chain {
             head: None,
             length: 0,
+            taken: Ranges::new(),
+            emptying: false,
+            broken: None,
         }
     }
 
     /// Takes `frame`, writing into its word 0 the address of the frame on
-    /// top, or gives it back if its memory may not be lent.
-    pub fn push(&mut self, memory: &mut impl FrameMemory, mut frame: Frame) -> Result<(), Frame> {
+    /// top, or gives it back with the reason: [`LeakError::NotKept`] if it
+    /// does not lie above every frame taken before, a frame has been popped
+    /// already, or the record has no room for it; [`LeakError::NotLent`] if
+    /// its memory may not be lent. The chain does not change when it is
+    /// given back.
+    pub fn push(
+        &mut self,
+        memory: &mut impl FrameMemory,
+        mut frame: Frame,
+    ) -> Result<(), (LeakError, Frame)> {
+        let address = frame.address;
+        let end = address.checked_add(PAGE_SIZE).unwrap_or(address);
+        let above = self.taken.overlap(address, u64::MAX).is_none();
+        if self.emptying || !above {
+            return Err((LeakError::NotKept(address), frame));
+        }
         let link = self.head.as_ref().map_or(NONE, Frame::address);
         let Some(words) = memory.frame(&mut frame) else {
-            return Err(frame);
+            return Err((LeakError::NotLent(address), frame));
         };
         if let Some(first) = words.first_mut() {
             *first = link;
         }
+        // Recorded only once its link is written: a frame given back is
+        // never in the record.
+        if self.taken.add(address, end).is_err() {
+            return Err((LeakError::NotKept(address), frame));
+        }
         // The token below goes: its address is in the new top's word 0,
-        // and `pop` makes it again from there.
+        // and the record holds it, so `pop` makes it again from there.
         self.head = Some(frame);
         self.length += 1;
         Ok(())
@@ -532,13 +582,21 @@ impl Chain {
 
     /// The token of the frame on top, taken out, or `None` if the chain is
     /// empty; refused when its memory may not be lent
-    /// ([`LeakError::NotLent`]) or its link is not what the frames left
-    /// call for ([`LeakError::Chain`]): a frame's address while some are
-    /// left, [`NONE`] in the last.
+    /// ([`LeakError::NotLent`]). Its link must be what the frames left call
+    /// for: while some are left, a frame below this one that the chain
+    /// took, [`NONE`] in the last. If it is not, the frame's own token is
+    /// still given, so that its words can be checked, but the link is not
+    /// followed: this and every later call is refused
+    /// ([`LeakError::Chain`], with the link), and the frames left are out
+    /// of reach, the chain giving no token for them.
     pub fn pop(&mut self, memory: &mut impl FrameMemory) -> Result<Option<Frame>, LeakError> {
+        if let Some(link) = self.broken {
+            return Err(LeakError::Chain(link));
+        }
         let Some(mut frame) = self.head.take() else {
             return Ok(None);
         };
+        self.emptying = true;
         self.length -= 1;
         let address = frame.address;
         let words = memory
@@ -548,15 +606,16 @@ impl Chain {
         let left = self.length > 0;
         // `NONE` is not on a page, so it is never a frame's address.
         let fits = if left {
-            link.is_multiple_of(PAGE_SIZE)
+            link.is_multiple_of(PAGE_SIZE) && link < address && self.taken.holds(link)
         } else {
             link == NONE
         };
         if !fits {
-            return Err(LeakError::Chain(link));
-        }
-        if left {
-            // The address `push` wrote, of the frame whose token it held.
+            self.broken = Some(link);
+        } else if left {
+            // A frame the chain took (the record holds it) and has not
+            // given back (every frame popped lies at or above `address`),
+            // so its token is the one `push` took.
             self.head = Some(Frame { address: link });
         }
         Ok(Some(frame))
@@ -581,8 +640,12 @@ pub enum LeakError {
     /// Freeing the frame at this address was refused.
     NotFreed(u64),
     /// The frames written do not link back to the first one: the chain
-    /// ends early, or at this address.
+    /// ends early, or at this address, which is no frame the chain holds.
+    /// The frames left on it stay in use.
     Chain(u64),
+    /// The chain could not take the frame at this address: it lies below
+    /// one taken before, or the chain's record is full.
+    NotKept(u64),
     /// With the frames allocated, the counts are not the ones before less
     /// them.
     During,
@@ -600,7 +663,14 @@ pub fn leak_reason(error: LeakError) -> (&'static str, Option<Value>) {
         LeakError::NotLent(at) => ("a frame may not be written at", Some(Value::Address(at))),
         LeakError::Changed(at) => ("a frame did not read back at", Some(Value::Address(at))),
         LeakError::NotFreed(at) => ("freeing a frame was refused at", Some(Value::Address(at))),
-        LeakError::Chain(at) => ("the frames do not link back at", Some(Value::Address(at))),
+        LeakError::Chain(at) => (
+            "the frames do not link back, those left stay in use, at",
+            Some(Value::Address(at)),
+        ),
+        LeakError::NotKept(at) => (
+            "the chain cannot keep the frame at",
+            Some(Value::Address(at)),
+        ),
         LeakError::During => ("the counts with the frames allocated are wrong", None),
         LeakError::After => ("the counts after freeing differ from before", None),
         LeakError::Recount => ("the recount differs from the counts", None),
@@ -655,9 +725,7 @@ pub fn leak_test(
         for (index, word) in (0u64..).zip(words.iter_mut()).skip(1) {
             *word = pattern(address, index);
         }
-        chain
-            .push(memory, frame)
-            .map_err(|frame| LeakError::NotLent(frame.address()))?;
+        chain.push(memory, frame).map_err(|(error, _)| error)?;
     }
     let during = frames.counts();
     let wanted = Counts {
@@ -681,6 +749,11 @@ pub fn leak_test(
         frames
             .free(frame)
             .map_err(|_| LeakError::NotFreed(address))?;
+    }
+    // The first frame's link must have ended the chain: a pop past it is
+    // refused if it did not.
+    if let Some(frame) = chain.pop(memory)? {
+        return Err(LeakError::Chain(frame.address()));
     }
     let after = frames.counts();
     if after != before {
@@ -1183,11 +1256,14 @@ mod tests {
         lose: Option<usize>,
         /// A frame whose link is changed to another address when lent.
         relink: Option<(u64, u64)>,
+        /// Every address asked for, in order.
+        asked: Vec<u64>,
     }
 
     impl FrameMemory for Lent {
         fn frame<'f>(&'f mut self, frame: &'f mut Frame) -> Option<&'f mut [u64; FRAME_WORDS]> {
             let address = frame.address();
+            self.asked.push(address);
             if self.refuse == Some(address) {
                 return None;
             }
@@ -1275,7 +1351,7 @@ mod tests {
             leak_test(&mut tracker, &mut frames, 3),
             Err(LeakError::Changed(MIB + 7 * 4096))
         );
-        // A lost link leads to a frame that holds nothing written.
+        // A lost link is no frame the chain holds, and is not followed.
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
         let mut frames = Lent {
@@ -1284,8 +1360,9 @@ mod tests {
         };
         assert_eq!(
             leak_test(&mut tracker, &mut frames, 3),
-            Err(LeakError::Changed(0))
+            Err(LeakError::Chain(0))
         );
+        assert!(!frames.asked.contains(&0));
         // A first frame whose link leads on: the chain does not end there.
         let mut bitmap = Vec::new();
         let mut tracker = small_tracker(&mut bitmap);
@@ -1443,27 +1520,131 @@ mod tests {
         }
         assert_eq!(chain.held(), 0);
         assert_eq!(chain.pop(&mut lent), Ok(None));
-        // A frame that may not be lent comes back from `push`.
+        // Once emptying, it takes no frame, even one above all it took.
         let frame = frames.allocate().unwrap();
+        let mut more: Vec<_> = (0..3).map(|_| frames.allocate().unwrap()).collect();
+        let (error, above) = chain.push(&mut lent, more.pop().unwrap()).unwrap_err();
+        assert_eq!(error, LeakError::NotKept(MIB + 8 * 4096));
+        more.push(above);
+        for frame in more {
+            frames.free(frame).unwrap();
+        }
+        // A frame that may not be lent comes back from `push`.
+        let mut chain = Chain::new();
         lent.refuse = Some(frame.address());
-        let back = chain.push(&mut lent, frame).unwrap_err();
+        let (error, back) = chain.push(&mut lent, frame).unwrap_err();
+        assert_eq!(error, LeakError::NotLent(MIB + 5 * 4096));
         assert_eq!(chain.held(), 0);
         lent.refuse = None;
         // A link that is no frame's address, or that ends the chain too
-        // soon, is refused.
+        // soon, is refused: the frame it was read from comes back, and
+        // every pop after is refused.
         chain.push(&mut lent, back).unwrap();
         chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
         let top = MIB + 6 * 4096;
         lent.relink = Some((top, MIB + 5 * 4096 + 8));
-        assert_eq!(
-            chain.pop(&mut lent),
-            Err(LeakError::Chain(MIB + 5 * 4096 + 8))
-        );
+        assert_eq!(chain.pop(&mut lent).unwrap().unwrap().address(), top);
+        for _ in 0..2 {
+            assert_eq!(
+                chain.pop(&mut lent),
+                Err(LeakError::Chain(MIB + 5 * 4096 + 8))
+            );
+        }
         let mut chain = Chain::new();
         chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
         chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
         lent.relink = Some((MIB + 8 * 4096, NONE));
+        assert!(chain.pop(&mut lent).unwrap().is_some());
         assert_eq!(chain.pop(&mut lent), Err(LeakError::Chain(NONE)));
+        lent.relink = None;
+        // A frame below one taken before is refused, and nothing changes.
+        let mut chain = Chain::new();
+        let low = frames.allocate().unwrap();
+        let high = frames.allocate().unwrap();
+        let (low_address, high_address) = (low.address(), high.address());
+        chain.push(&mut lent, high).unwrap();
+        let (error, _) = chain.push(&mut lent, low).unwrap_err();
+        assert_eq!(error, LeakError::NotKept(low_address));
+        assert_eq!(chain.held(), 1);
+        assert_eq!(
+            chain.pop(&mut lent).unwrap().unwrap().address(),
+            high_address
+        );
+        // Frames apart from each other take a run each, until the record
+        // is full.
+        let mut chain = Chain::new();
+        for _ in 0..CHAIN_RUNS {
+            frames.allocate().unwrap();
+            chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
+        }
+        // One that joins the last run still fits; one apart does not.
+        chain.push(&mut lent, frames.allocate().unwrap()).unwrap();
+        frames.allocate().unwrap();
+        let apart = frames.allocate().unwrap();
+        let address = apart.address();
+        let (error, _) = chain.push(&mut lent, apart).unwrap_err();
+        assert_eq!(error, LeakError::NotKept(address));
+        assert_eq!(chain.held(), CHAIN_RUNS as u64 + 1);
+        // 16 runs, as `docs/kernel.md` says.
+        assert_eq!(CHAIN_RUNS, 16);
+    }
+
+    #[test]
+    fn a_link_that_does_not_read_back_makes_no_token() {
+        // A table frame first, its token kept, then the leak test's three
+        // frames after it: `first`, `second`, `top`.
+        let first = MIB + 6 * 4096;
+        let second = first + 4096;
+        let top = second + 4096;
+        let table = MIB + 5 * 4096;
+        let outside = {
+            let plan = plan_of(&small()).unwrap();
+            plan.base + plan.covered * 4096
+        };
+        // The frame whose word 0 is changed, the address it is changed to,
+        // and the error the test ends in.
+        let cases = [
+            // The tracker's block.
+            (top, MIB, LeakError::Chain(MIB)),
+            // A table frame the record holds.
+            (top, table, LeakError::Chain(table)),
+            // Frame 0.
+            (top, 0, LeakError::Chain(0)),
+            // A frame that is free.
+            (top, MIB + 100 * 4096, LeakError::Chain(MIB + 100 * 4096)),
+            // A frame outside what the tracker covers.
+            (top, outside, LeakError::Chain(outside)),
+            // The frame itself, and one popped already: cycles.
+            (top, top, LeakError::Chain(top)),
+            (second, top, LeakError::Chain(top)),
+            // A frame of the chain further down: `second` is skipped, so
+            // the chain ends with a frame left.
+            (top, first, LeakError::Chain(NONE)),
+        ];
+        for (at, link, error) in cases {
+            let mut bitmap = Vec::new();
+            let mut frames = small_tracker(&mut bitmap);
+            let mut tables = TableFrames::new();
+            assert_eq!(tables.keep(frames.allocate().unwrap()), Ok(table));
+            let before = frames.counts();
+            let mut lent = Lent {
+                relink: Some((at, link)),
+                ..Lent::default()
+            };
+            assert_eq!(
+                leak_test(&mut frames, &mut lent, 3),
+                Err(error),
+                "{link:#x}"
+            );
+            // Nothing outside the chain's own frames was asked for.
+            assert!(
+                lent.asked.iter().all(|a| [first, second, top].contains(a)),
+                "{link:#x}: {:x?}",
+                lent.asked
+            );
+            // The frames not given back stay in use: a leak, reported.
+            assert!(frames.counts().in_use > before.in_use, "{link:#x}");
+        }
     }
 
     #[test]
@@ -1490,6 +1671,7 @@ mod tests {
             LeakError::Changed(0),
             LeakError::NotFreed(0),
             LeakError::Chain(0),
+            LeakError::NotKept(0),
             LeakError::During,
             LeakError::After,
             LeakError::Recount,

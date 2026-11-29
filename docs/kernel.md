@@ -320,7 +320,8 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-12,928 bytes (12,944 with 5 GiB; 12,144 and 12,160 before the device
+12,928 bytes, with 256 MiB and with 5 GiB alike (12,944 in the
+`fault-read-hole` kernel, a build of its own; 12,144 and 12,160 before the device
 area's record of what it mapped and the record of the kernel's table
 frames, 520 and 264 bytes, joined that frame; 11,888 with the timer and the walk but
 not the screen, whose step, merged in after them, grew `kernel_main`'s
@@ -615,11 +616,25 @@ the frame. The 2048 tokens are kept with no heap and no stack array, in
 the frames themselves (`frames::Chain`): pushing a token writes into the
 frame's first word the address of the frame pushed before it, and
 popping reads the top frame's link back and makes the token below again
-from it. While a frame is in the chain its token is out of reach, so
-only the chain writes that word; a link that does not read back is
-refused if it is not on a page (`the frames do not link back at ...`),
-and otherwise leads to a frame whose words do not read back either. A
-frame that is not real memory does not read back; two
+from it. A link read back is data, not a token: memory that does not
+read back what was written can hold any address there, the block's, a
+table frame's, frame 0's. So the chain also keeps a record of its own,
+not in the frames, of the frames it took, as runs of neighbouring frames
+(at most 16, `frames::CHAIN_RUNS`; the 2048 frames take four on QEMU's
+machines). It fills and then empties: each frame pushed lies above every
+one taken before (the tracker hands out the lowest free frame), and none
+is pushed once one is popped. So a link names a frame the chain still
+holds exactly when it is on a page, below the frame it was read from, and
+in the record, and only such a link is followed. Any other is refused
+(`the frames do not link back, those left stay in use, at ...`) once the
+frame it was read from has been checked and freed: the frames still on
+the chain are never lent again and stay in use, a leak the line reports.
+A link to a frame further down is followed and skips the frames between;
+the chain then ends with frames left, which is refused the same way. The
+lender (`LeakMemory` in `main.rs`) also refuses any frame outside what
+the tracker covers or in the block (`a frame may not be written at
+...`), a last check should a token ever be wrong. A frame that is not
+real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
 frame handed out twice is refused when it is freed the second time. The counts with the frames allocated
 must be the ones before less 2048 free and 2048 more in use, and after,
@@ -667,7 +682,8 @@ the guard is tested on the development machine). `BISMUTH KERNEL LEAK
 TEST ERROR: ` and:
 `no free frame after <n>`, `a frame may not be written at <address>`, `a
 frame did not read back at <address>`, `freeing a frame was refused at
-<address>`, `the frames do not link back at <address>`, `the counts with
+<address>`, `the frames do not link back, those left stay in use, at
+<address>`, `the chain cannot keep the frame at <address>`, `the counts with
 the frames allocated are wrong`, `the counts after freeing differ from
 before`, `the recount differs from the counts`. The `frames-no-room`
 scenario shows one: its kernel cuts every usable region to 4 pages before
@@ -1372,7 +1388,7 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=9632`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11440`
 
 the clock, the measured rate after the divisor, how many measurements
 were taken, how many of them were set aside for a wide bracket and
@@ -1805,7 +1821,7 @@ them); with the timer's step before the walk it was 15,624, and 15,640
 in the `fault-read-hole` kernel; with the screen's step in the kernel
 too, 15,880, and 15,896 in the `fault-read-hole` kernel; with the
 records of device mappings and table frames in `kernel_main`'s frame,
-16,616 and 16,632. It includes the frame of `kernel_main` and the
+16,616, and 16,632 in the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
