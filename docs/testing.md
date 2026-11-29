@@ -62,14 +62,17 @@ frame tracker's line, the line for its switch to its own address table,
 the line for its first device mapping and its leak test's line, with the
 frames the tables took held to the tracker's counts, then its interrupt
 controllers' lines and its timer's line: the HPET and the interval timer
-agreeing, the tick count exact, the timer's rate within 5% of QEMU's,
-and the ticks' time held from below to the kernel's own floor of 70% and
-from above only to 2 s, since under QEMU without acceleration how late
-the ticks arrive depends on the host, not the kernel (over twelve boot test
-runs, seven of them with three more QEMU boots and a release build running
-alongside: rate 0.6% below to 5.7% above nominal, the highest once past
-the 5% and failing that run under load, ten ticks from 97 to
-159 ms, every comparison of the clocks agreeing on its first attempt;
+agreeing, the tick count exact, the timer's rate within 5% of QEMU's
+with from 2 to 5 measurements behind it, agreeing or not, and the ticks'
+time held from below to the kernel's own floor of 70% and from above
+only to 2 s, since under QEMU without acceleration how late the ticks
+arrive depends on the host, not the kernel (over twelve boot test runs,
+seven of them with three more QEMU boots and a release build running
+alongside: rate 0.6% below to 5.7% above nominal with the calibration's
+single measurement of then, the highest once past the 5% and failing
+that run under load; 0.12% below to 0.13% above over 210 loaded boots
+with its measurements now; ten ticks from 97 to 159 ms, every
+comparison of the clocks agreeing on its first attempt;
 `docs/kernel.md`, "Calibrating the timer"). `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
 fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)

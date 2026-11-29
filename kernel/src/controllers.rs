@@ -25,7 +25,7 @@ use crate::device::Registers;
 use crate::space::DeviceError;
 use crate::timing::{
     self, Clock, ClockCheck, ClockReport, Counter, InterruptError, IoController, LocalReport,
-    Tally, TimerError, TimerReport,
+    Measurement, Tally, TimerError, TimerReport,
 };
 use crate::{cpu, port, vectors};
 
@@ -628,7 +628,8 @@ fn start_pit() {
 
 /// Refuses any vector in service or requested at the local controller,
 /// then measures the local timer, left one-shot and masked by [`local`],
-/// against `reference`, then lets `timing::TICKS` periodic ticks arrive at
+/// against `reference` ([`measure`]) until two measurements agree or there
+/// are `timing::MEASUREMENTS` (`timing::settle`), then lets `timing::TICKS` periodic ticks arrive at
 /// `timing::ASKED_HZ` with interrupts on (`timing::count_ticks`), takes one
 /// more with every register holding a known value
 /// (`vectors::check_tick_return`), turns interrupts off and stops the
@@ -654,20 +655,22 @@ pub unsafe fn calibrate_and_tick(
     // offset is a register `timing` names.
     let idle = unsafe { check_idle(lapic) };
     idle?;
-    let stretch = timing::calibration_ticks(reference.rate)?;
-    let mut tally = Tally::new(reference.counter, reference.read());
-    // SAFETY: as above.
-    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, timing::CALIBRATION_COUNT) }?;
-    let start_after = tally.advance(reference.read())?;
-    let end_before = reference.wait(&mut tally, stretch)?;
-    // SAFETY: as above.
-    let current = unsafe { read(lapic, local::TIMER_CURRENT_COUNT) }?;
-    let end_after = tally.advance(reference.read())?;
-    // SAFETY: as above.
-    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, 0) }?;
-    let ticks = timing::between_middles(start_after, end_before, end_after);
-    let rate = timing::calibrated_rate(current, ticks, reference.rate)?;
-    let count = timing::periodic_count(rate, timing::ASKED_HZ)?;
+    // Up to `timing::MEASUREMENTS`, until two agree (`timing::settle`).
+    let mut taken = [Measurement::default(); timing::MEASUREMENTS];
+    let mut settled = None;
+    for number in 0..taken.len() {
+        // SAFETY: as above.
+        let measured = unsafe { measure(lapic, reference) }?;
+        if let Some(slot) = taken.get_mut(number) {
+            *slot = measured;
+        }
+        settled = timing::settle(taken.get(..=number).unwrap_or_default());
+        if settled.is_some_and(|calibration| calibration.agreed) {
+            break;
+        }
+    }
+    let calibration = settled.ok_or(TimerError::ZeroCount)?;
+    let count = timing::periodic_count(calibration.rate, timing::ASKED_HZ)?;
 
     // SAFETY: `lapic` is this processor's local controller's mapping.
     unsafe { vectors::arm_end_of_interrupt(lapic) }?;
@@ -709,12 +712,45 @@ pub unsafe fn calibrate_and_tick(
     timing::check_elapsed(ticks, timing::ASKED_HZ, elapsed)?;
     Ok(TimerReport {
         clock: reference.clock,
-        rate,
+        calibration,
         count,
         ticks,
         elapsed,
         stack: 0,
     })
+}
+
+/// One measurement of the local timer, left one-shot and masked, against
+/// `reference` (`timing::measurement`): reads the reference, writes the
+/// initial count `timing::CALIBRATION_COUNT`, which starts the count, and
+/// reads the reference again; waits `timing::CALIBRATION_NS` of it, a
+/// counted wait; reads the reference, the current count and the reference
+/// again; and stops the timer.
+///
+/// # Safety
+///
+/// As for [`calibrate_and_tick`].
+unsafe fn measure(lapic: &Registers, reference: &Reference) -> Result<Measurement, Failure> {
+    let stretch = timing::calibration_ticks(reference.rate)?;
+    let mut tally = Tally::new(reference.counter, reference.read());
+    // SAFETY: (this and every `read` and `write` below) by the contract
+    // `lapic` is this processor's local controller, set up, and each
+    // offset is a register `timing` names.
+    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, timing::CALIBRATION_COUNT) }?;
+    let start_after = tally.advance(reference.read())?;
+    let end_before = reference.wait(&mut tally, stretch)?;
+    // SAFETY: as above.
+    let current = unsafe { read(lapic, local::TIMER_CURRENT_COUNT) }?;
+    let end_after = tally.advance(reference.read())?;
+    // SAFETY: as above.
+    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, 0) }?;
+    Ok(timing::measurement(
+        current,
+        start_after,
+        end_before,
+        end_after,
+        reference.rate,
+    )?)
 }
 
 /// Masks the timer's entry and stops it.

@@ -1,6 +1,6 @@
 boot image bytes: 211456
-kernel file bytes: 313154
-kernel loaded pages: 92
+kernel file bytes: 327959
+kernel loaded pages: 95
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -108,7 +108,7 @@ unsafe blocks in gpt/src/tests.rs: 0
 unsafe blocks in handoff/src/lib.rs: 0
 unsafe blocks in handoff/src/tests.rs: 0
 unsafe blocks in kernel/src/acpi.rs: 0
-unsafe blocks in kernel/src/controllers.rs: 37
+unsafe blocks in kernel/src/controllers.rs: 38
 unsafe blocks in kernel/src/cpu.rs: 14
 unsafe blocks in kernel/src/deliberate.rs: 12
 unsafe blocks in kernel/src/device.rs: 2
@@ -244,7 +244,7 @@ unsafe fn declarations in gpt/src/tests.rs: 0
 unsafe fn declarations in handoff/src/lib.rs: 0
 unsafe fn declarations in handoff/src/tests.rs: 0
 unsafe fn declarations in kernel/src/acpi.rs: 0
-unsafe fn declarations in kernel/src/controllers.rs: 10
+unsafe fn declarations in kernel/src/controllers.rs: 11
 unsafe fn declarations in kernel/src/cpu.rs: 3
 unsafe fn declarations in kernel/src/deliberate.rs: 0
 unsafe fn declarations in kernel/src/device.rs: 2

@@ -881,6 +881,11 @@ enum Reference {
 const QEMU_TIMER_HZ: u64 = 62_500_000;
 /// How far the measured rate may be from it, in percent either way.
 const TIMER_RATE_PERCENT: u64 = 5;
+/// The most measurements the kernel's calibration takes; it takes at
+/// least two, since one alone cannot agree with another
+/// (`kernel/src/timing.rs`). Whether two agreed is not held to: with none
+/// agreeing the kernel reports their median, still held to the rate above.
+const TIMER_MEASUREMENTS: u64 = 5;
 /// The rate the kernel asks its periodic timer for and the ticks it lets
 /// arrive (`kernel/src/timing.rs`).
 const TIMER_ASKED_HZ: u64 = 100;
@@ -909,7 +914,9 @@ const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 /// its three timers' interrupts turned off, and checked against the
 /// interval timer within the kernel's attempts; or the interval timer,
 /// with nothing to check it against. Then the timer's measured rate and
-/// its periodic count held to the rate above, the rate asked and exactly
+/// its periodic count held to the rate above, how many measurements it
+/// took and how many were set aside, any count in range, and whether two
+/// agreed, either way; the rate asked and exactly
 /// the ticks asked, their time held from below to the kernel's floor and
 /// from above only loosely, and the stack.
 fn timer_lines(reference: Reference) -> [String; 5] {
@@ -940,8 +947,9 @@ fn timer_lines(reference: Reference) -> [String; 5] {
         IOAPIC_LINE.to_string(),
         clock,
         format!(
-            "BISMUTH KERNEL TIMER clock={name} lapic=[{low}..={high}] divide=16 \
-             asked={TIMER_ASKED_HZ} count=[{}..={}] ticks={TIMER_TICKS} \
+            "BISMUTH KERNEL TIMER clock={name} lapic=[{low}..={high}] \
+             measured=[2..={TIMER_MEASUREMENTS}] wide=[0..={TIMER_MEASUREMENTS}] \
+             agreed=[0..=1] divide=16 asked={TIMER_ASKED_HZ} count=[{}..={}] ticks={TIMER_TICKS} \
              elapsed=[{shortest}..={longest}]us stack=[1..={TIMER_STACK_LIMIT}]",
             low / TIMER_ASKED_HZ,
             high / TIMER_ASKED_HZ
@@ -3605,9 +3613,9 @@ mod tests {
             );
             assert_eq!(
                 scenario.lines[21],
-                "BISMUTH KERNEL TIMER clock=hpet lapic=[59375000..=65625000] divide=16 \
-                 asked=100 count=[593750..=656250] ticks=10 elapsed=[70000..=2000000]us \
-                 stack=[1..=16384]"
+                "BISMUTH KERNEL TIMER clock=hpet lapic=[59375000..=65625000] measured=[2..=5] \
+                 wide=[0..=5] agreed=[0..=1] divide=16 asked=100 count=[593750..=656250] \
+                 ticks=10 elapsed=[70000..=2000000]us stack=[1..=16384]"
             );
             assert_eq!(scenario.lines[22], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);

@@ -833,16 +833,21 @@ started=1 timers=3 checked=... hpet=...ns pit=...ns` with the HPET and
 the interval timer agreeing within the kernel's three attempts and each
 time from 9,900,000 to 1,000,000,000 ns (the stretch is 10 ms of the
 HPET, longer by however long a loaded host makes it last; 10,015,500 to
-16,101,100 ns of the HPET seen); and `BISMUTH KERNEL TIMER clock=hpet lapic=... divide=16 asked=100
-count=... ticks=10 elapsed=...us stack=...` with the rate within 5% of
-62,500,000 Hz (59,375,000 to 65,625,000; 62,105,555 to 66,035,689 seen, on a loaded host; the highest,
-5.7% above, failed the test once in twelve runs: `docs/kernel.md`,
-"Calibrating the timer", "Measured"), the
+16,101,100 ns of the HPET seen); and `BISMUTH KERNEL TIMER clock=hpet
+lapic=... measured=... wide=... agreed=... divide=16 asked=100 count=...
+ticks=10 elapsed=...us stack=...` with the rate within 5% of 62,500,000 Hz
+(59,375,000 to 65,625,000; 62,425,698 to 62,582,468 seen on a loaded
+host, against 62,105,555 to 66,035,689 with the single measurement
+before, whose highest, 5.7% above, failed the test once in twelve runs:
+`docs/kernel.md`, "Calibrating the timer", "Measured"), from 2 to 5 measurements, any number of them set
+aside, and whether two agreed either way (with none agreeing the kernel
+reports their median, still held to the 5%), the
 periodic count the same range over 100, exactly 10 ticks, from 70,000 to
 2,000,000 µs for them (from below the kernel's own floor of 70%; from
 above only loosely, since under QEMU without acceleration their time
 depends on the host: 96,996 to 158,565 µs seen), and from 1 to 16,384 bytes
-of stack (8,928 to 9,056 seen).
+of stack (8,928 to 9,056 seen with one measurement, 9,632 to 9,664
+with several).
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -887,7 +892,8 @@ get a page fault for fetching from it; `fault-interrupts-on` faults with
 interrupts on and the timer ticking. Without hardware
 acceleration on the development machine, a 5 GiB boot that reaches the
 kernel's end takes about 6 s, against 3 s for 256 MiB (each about 0.2 s
-of it the calibration and the ticks), most of the
+of it the calibration and the ticks, the calibration's measurements
+20 to 50 ms of that), most of the
 difference the kernel's frame tracker setting up over more memory
 (`docs/kernel.md`, "Free memory"); one that stops before it takes about
 2.3 s. They were not timed on the code host's machines.

@@ -1207,6 +1207,32 @@ out, or a rate that rounds to zero is refused. The periodic initial count
 for 100 Hz is the rate over 100, rounded to the nearest, from 1 to
 2^32 - 1 (`timing::periodic_count`).
 
+**More than one measurement.** One measurement alone is wrong whenever
+the host stalls the guest inside one of its brackets: the middle of that
+bracket is then far from the moment the count started or was read, and
+the rate is off by up to half the bracket over the 10 ms. A stall
+anywhere else does not matter, since QEMU's HPET, interval timer and local
+timer all follow the host's clock (with QEMU suspended from the host a
+millisecond at a time during the calibration, every measurement whose
+brackets stayed narrow came within 0.13% of nominal). Under QEMU the first
+measurement's brackets are always wide, 0.19 to 0.59 ms on a loaded host
+without forced stalls (0.18 to 0.49 ms on an idle one, against 14 to
+34 µs for the later ones), and it reads up to 2.3% high: likely QEMU
+translating the code it runs for the first time, inside the start
+bracket. That was the old single measurement, and why the rate used to
+read up to 3% high on a loaded host, and 5.7% once. So the kernel measures up to
+`timing::MEASUREMENTS`, 5, times, until two agree (`timing::settle`):
+a measurement whose two brackets together are wider than
+`timing::WIDEST_BRACKET_NS`, 100 µs (so at most 0.5% of error), is set
+aside; of the rest, the first two to agree within
+`timing::AGREE_PER_10000`, 0.5% of the lower, give their mean. If no two
+agree by the fifth, the rate is the median of those not set aside (of all
+of them if every one was), the line says `agreed=0`, and the kernel goes
+on. Each measurement is one 10 ms wait of the reference with its own
+bound, so the calibration takes 20 ms at the least and 50 ms at the most
+where it used to take 10; under QEMU it took three (30 ms) on most boots,
+the first being set aside.
+
 **The ticks.** First the local controller's in-service and request
 registers are read (eight words each, at 100h and 200h; SDM vol. 3A,
 "Interrupt, Task, and Processor Priority", from memory): a vector the
@@ -1244,16 +1270,19 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62990722 divide=16 asked=100 count=629907 ticks=10 elapsed=100533us stack=8928`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=9632`
 
-the clock, the measured rate after the divisor, the divisor, the rate
-asked, the periodic count, the ticks counted after the first, their time
-in microseconds, and how deep the stack went from before the calibration
-to after the last tick, interrupt frames included, measured as the
-proof's figure is (from the stack's top, so it includes `kernel_main`'s
-and `start_timer`'s frames). It grew from 6,720 to about 8,930 bytes
-with the register tests, whose arrays and `hlt` interrupt frame sit on
-it.
+the clock, the measured rate after the divisor, how many measurements
+were taken, how many of them were set aside for a wide bracket and
+whether two agreed, the divisor, the rate asked, the periodic count, the
+ticks counted after the first, their time in microseconds, and how deep
+the stack went from before the calibration to after the last tick,
+interrupt frames included, measured as the proof's figure is (from the
+stack's top, so it includes `kernel_main`'s and `start_timer`'s frames).
+It grew from 6,720 to about 8,930 bytes with the register tests, whose
+arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
+calibration's several measurements (`calibrate_and_tick` keeps them for
+`timing::settle`).
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1265,7 +1294,7 @@ the timer also end at their reference time. The bounds as they stand:
 |---|---|---|---|---|
 | The clock moving at all | - | 100,000 reads | `did not move in 100000 reads` | - |
 | The HPET against the interval timer, each attempt | 10 ms of the HPET | 200,000 | `stopped: ... 100000 times in a row` | `a wait reached its bound of 200000 turns` |
-| The calibration | 10 ms | 200,000 | the same | the same, in under a second |
+| Each of the calibration's measurements, at most 5 | 10 ms | 200,000 | the same | the same, in under a second |
 | The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
 | The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
 
@@ -1292,19 +1321,27 @@ reference time (`no tick within 2000000 us`), which the `timer-masked`
 scenario shows: its kernel leaves the timer's entry masked.
 
 **Measured.** On the development machine (QEMU 11.1 without
-acceleration, debug kernel, a 12-core host), over twelve runs of the boot
-test (six of them inside `cargo xtask check`), 204 boots that reached
-the `TIMER` line, seven of the runs with three
-more QEMU boots of the normal disk and a release build of the workspace
-running alongside the whole time: the rate from 62,105,555 to 66,035,689 Hz, 0.6%
-below to 5.7% above QEMU's nominal 1 GHz over 16 (62,500,000), with the
-HPET and the interval timer alike; the verifiers of the earlier round saw
-up to 63,372,147 Hz. Every other boot was within the boot test's 5%,
-the next highest 4.4% above, but the highest failed that run (in
-`fault-run-map`, under load), so on a loaded host the rate check is
-still flaky, rarely; the likely cause, not confirmed, is a stall between the write that starts the count
-and the reading after it, which counts half and makes the rate read
-high. The ten ticks took from 96,996 to
+acceleration, debug kernel, a 12-core host). With one measurement, as
+before this change: over twelve runs of the boot test, 204 boots, seven
+of the runs with three more QEMU boots of the normal disk and a release
+build of the workspace running alongside the whole time ("loaded" below),
+the rate ran from 62,105,555 to 66,035,689 Hz, 0.6% below to 5.7% above
+QEMU's nominal 1 GHz over 16 (62,500,000); the highest failed the boot
+test's 5% once. In 150 more loaded boots it ran from 0.04% to 2.98%
+above; with QEMU suspended from the host for 1 ms in every 1.2 ms from
+the `PIC` line to the `TIMER` line (forcing stalls into the calibration),
+from 20.6% below to 43.5% above over 60 boots with the HPET, 31 of them
+past 5%, and from 10.2% below to 19.5% above over 30 with the interval
+timer. With the measurements of this change, on the same disk and load:
+over 210 loaded boots, from 0.12% below to 0.13% above (62,425,698 to
+62,582,468 Hz); with forced stalls, from 0.07% below to 0.07% above over
+100 boots with the HPET and from 0.06% below to 0.08% above over 50 with
+the interval timer. Every boot set the first measurement aside; loaded,
+205 of the 210 took three measurements and 5 took four; with forced
+stalls most took three and some four or five, and three of the 150
+reported `agreed=0` (five measurements, four set aside, the one left
+within 0.06% of nominal). Two measurements with narrow brackets in one
+boot were never more than 0.27% apart. The ten ticks took from 96,996 to
 158,565 µs here, and up to 162 ms and 170,007 µs on loaded hosts before
 this round, when the kernel still refused them; with even one other QEMU
 running, most boots took about 155 ms, the ticks coming about 15.5 ms
@@ -1315,7 +1352,8 @@ middle over the comparison ran from 10,015,500 to 16,101,100 ns (the
 stretch lasting longer when the host stalls the guest), and the interval
 timer's time was from 6.6% below to 2.2% above it on a loaded host,
 within 0.1% on an idle one; every comparison agreed on its first
-attempt. The `stack=` figure was from 8,928 to 9,056 bytes.
+attempt. The `stack=` figure was from 8,928 to 9,056 bytes before this
+change and from 9,632 to 9,664 with it.
 
 **When it goes wrong.** `BISMUTH KERNEL TIMER ERROR: ` and one of: `the
 HPET's period is zero or above 100 ns: capabilities=<value>`, `the
@@ -1389,7 +1427,8 @@ five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
 on the `TIMER` line, from 8,928 to 9,040 bytes from the stack's top over
-the boot test's scenarios (6,720 before the register tests), includes it,
+the boot test's scenarios (6,720 before the register tests; 9,632 to
+9,664 since the calibration takes several measurements), includes it,
 and the boot test holds it to 16 KiB.
 
 **A fault inside the handler, or with interrupts on.** A fault is

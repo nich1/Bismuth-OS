@@ -13,7 +13,7 @@
 //! clocks' counters, wrapping, and the refusal of one that goes backwards
 //! or stops; the comparison of the HPET with the interval timer; the
 //! counted waits and the counting of the ticks; the calibration
-//! arithmetic; the periodic count; the floor the ticks' time is held to;
+//! arithmetic and the choice among its measurements; the periodic count; the floor the ticks' time is held to;
 //! and the lines. `kernel/src/controllers.rs` makes the reads and writes.
 //!
 //! This file has no hardware code, so `xtask` also compiles it on the
@@ -814,6 +814,132 @@ pub fn between_middles(start_after: u64, end_before: u64, end_after: u64) -> u64
         / 2
 }
 
+/// The most measurements the calibration takes: 5, at 10 ms each.
+pub const MEASUREMENTS: usize = 5;
+/// How far apart two measurements may be and still agree, in parts per
+/// ten thousand of the lower: 0.5%, as much as a bracket at
+/// [`WIDEST_BRACKET_NS`] can move one. Under QEMU on a loaded host two
+/// measurements of one boot with narrow brackets came within 0.27% of
+/// each other, while a stall inside a bracket moved one by 0.3% to 190%
+/// (`docs/kernel.md`, "Calibrating the timer").
+pub const AGREE_PER_10000: u64 = 50;
+/// The widest the two brackets of a measurement may be together, in
+/// nanoseconds of the reference: 100 µs. The middles put the error a
+/// bracket can make at half its width, so at most 0.5% of the 10 ms. Under
+/// QEMU on a loaded host they were mostly about 23 µs with the HPET
+/// (15 µs at the least) and about 60 µs with the interval timer; past
+/// 100 µs on about one measurement in seventy-five after the first, each
+/// 0.5% to 1.2% off, and always on the first, 0.19 to 0.59 ms; and a
+/// millisecond or more with a host stall inside one.
+pub const WIDEST_BRACKET_NS: u64 = 100_000;
+
+/// One measurement of the local timer: its rate, in Hz, and how wide its
+/// two brackets were together, in nanoseconds of the reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Measurement {
+    pub rate: u64,
+    pub bracket: u64,
+}
+
+/// One measurement from its readings, as [`calibrated_rate`] and
+/// [`between_middles`] take them: the start bracketed by readings 0 and
+/// `start_after`, the end by `end_before` and `end_after`, of a reference of
+/// rate `reference`; the brackets' width is `start_after` plus
+/// `end_after - end_before`, rounded up to nanoseconds.
+pub fn measurement(
+    current: u32,
+    start_after: u64,
+    end_before: u64,
+    end_after: u64,
+    reference: Rate,
+) -> Result<Measurement, TimerError> {
+    let ticks = between_middles(start_after, end_before, end_after);
+    let rate = calibrated_rate(current, ticks, reference)?;
+    let width = start_after.saturating_add(end_after.saturating_sub(end_before));
+    let bracket = reference
+        .to_nanoseconds(width, Rounding::Up)
+        .unwrap_or(u64::MAX);
+    Ok(Measurement { rate, bracket })
+}
+
+/// What the calibration settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Calibration {
+    /// The rate reported, in Hz.
+    pub rate: u64,
+    /// How many measurements were taken.
+    pub measured: u64,
+    /// How many of them were set aside for a bracket wider than
+    /// [`WIDEST_BRACKET_NS`].
+    pub wide: u64,
+    /// Whether two measurements agreed: if not, the rate is the median.
+    pub agreed: bool,
+}
+
+/// Whether the rates `a` and `b` agree within [`AGREE_PER_10000`].
+pub fn agree(a: u64, b: u64) -> bool {
+    let (low, high) = (a.min(b), a.max(b));
+    u128::from(high - low) * 10_000 <= u128::from(low) * u128::from(AGREE_PER_10000)
+}
+
+/// What the calibration reports from the first [`MEASUREMENTS`] of
+/// `measurements`, oldest first: those with a bracket wider than
+/// [`WIDEST_BRACKET_NS`] set aside; of the rest, the first two to agree,
+/// taking the measurements in order and each against those before it,
+/// give their mean, rounded down, and `agreed`. If no two agree, the
+/// median of the rest (the mean of the two middle ones, rounded down, when
+/// there is an even number), or of all of them when every one was set
+/// aside. `None` when there are none. The kernel takes measurements until
+/// this agrees or there are [`MEASUREMENTS`].
+pub fn settle(measurements: &[Measurement]) -> Option<Calibration> {
+    let taken = &measurements[..measurements.len().min(MEASUREMENTS)];
+    let narrow = |m: &&Measurement| m.bracket <= WIDEST_BRACKET_NS;
+    let mean = |a: u64, b: u64| a / 2 + b / 2 + (a % 2 + b % 2) / 2;
+    let wide = taken.len() - taken.iter().filter(narrow).count();
+    let calibration = |rate, agreed| Calibration {
+        rate,
+        measured: taken.len() as u64,
+        wide: wide as u64,
+        agreed,
+    };
+    for (later, b) in taken.iter().enumerate().filter(|(_, m)| narrow(m)) {
+        if let Some(a) = taken[..later]
+            .iter()
+            .filter(narrow)
+            .find(|a| agree(a.rate, b.rate))
+        {
+            return Some(calibration(mean(a.rate, b.rate), true));
+        }
+    }
+    let every = wide == taken.len();
+    let mut rates = [0; MEASUREMENTS];
+    let mut count = 0;
+    for (slot, m) in rates
+        .iter_mut()
+        .zip(taken.iter().filter(|m| every || narrow(m)))
+    {
+        *slot = m.rate;
+        count += 1;
+    }
+    let rates = rates.get_mut(..count)?;
+    // An insertion sort: at most five, and far smaller in the kernel file
+    // than the library's sort.
+    for unsorted in 1..rates.len() {
+        let mut at = unsorted;
+        while at > 0 && rates[at - 1] > rates[at] {
+            rates.swap(at - 1, at);
+            at -= 1;
+        }
+    }
+    let middle = |at: usize| rates.get(at).copied();
+    let median = if count % 2 == 1 {
+        middle(count / 2)?
+    } else {
+        mean(middle(count.checked_sub(2)? / 2)?, middle(count / 2)?)
+    };
+    Some(calibration(median, false))
+}
+
 /// The rate the periodic timer is asked for: 100 Hz.
 pub const ASKED_HZ: u64 = 100;
 /// The ticks the kernel lets arrive: 10, so 100 ms at [`ASKED_HZ`].
@@ -1157,8 +1283,9 @@ pub fn fallback_line(error: TimerError) -> Line {
 pub struct TimerReport {
     /// The reference clock.
     pub clock: Clock,
-    /// The local timer's measured rate, in Hz, after the divisor.
-    pub rate: u64,
+    /// The local timer's measured rate, in Hz, after the divisor, and how
+    /// it was settled on.
+    pub calibration: Calibration,
     /// The periodic initial count.
     pub count: u32,
     /// The ticks counted.
@@ -1170,13 +1297,21 @@ pub struct TimerReport {
     pub stack: u64,
 }
 
-/// `BISMUTH KERNEL TIMER clock=<name> lapic=<Hz> divide=16 asked=<Hz>
-/// count=<n> ticks=<n> elapsed=<us>us stack=<bytes>`.
+/// `BISMUTH KERNEL TIMER clock=<name> lapic=<Hz> measured=<n> wide=<n>
+/// agreed=<0 or 1> divide=16 asked=<Hz> count=<n> ticks=<n>
+/// elapsed=<us>us stack=<bytes>`.
 pub fn timer_line(report: &TimerReport) -> Line {
+    let calibration = &report.calibration;
     let mut line = Line::new("BISMUTH KERNEL TIMER clock=");
     line.push(report.clock.name())
         .push(" lapic=")
-        .push_decimal(report.rate)
+        .push_decimal(calibration.rate)
+        .push(" measured=")
+        .push_decimal(calibration.measured)
+        .push(" wide=")
+        .push_decimal(calibration.wide)
+        .push(" agreed=")
+        .push(if calibration.agreed { "1" } else { "0" })
         .push(" divide=")
         .push_decimal(u64::from(DIVISOR))
         .push(" asked=")
@@ -2037,6 +2172,209 @@ mod tests {
         assert_eq!(between_middles(0, 7, 7), 7);
     }
 
+    /// A measurement of `rate` Hz with a bracket of `bracket` ns.
+    fn m(rate: u64, bracket: u64) -> Measurement {
+        Measurement { rate, bracket }
+    }
+
+    /// What [`settle`] gives for `rates`, each with a narrow bracket.
+    fn settled(rates: &[u64]) -> Option<Calibration> {
+        let taken: Vec<_> = rates.iter().map(|&rate| m(rate, 8_000)).collect();
+        settle(&taken)
+    }
+
+    fn agreed(rate: u64, measured: u64, wide: u64) -> Option<Calibration> {
+        Some(Calibration {
+            rate,
+            measured,
+            wide,
+            agreed: true,
+        })
+    }
+
+    fn median(rate: u64, measured: u64, wide: u64) -> Option<Calibration> {
+        Some(Calibration {
+            rate,
+            measured,
+            wide,
+            agreed: false,
+        })
+    }
+
+    #[test]
+    fn a_measurement_is_its_rate_and_the_width_of_its_brackets() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        // Start bracketed by 0 and 4, end by 1_000_000 and 1_000_006: ten
+        // HPET ticks of bracket, 100 ns; 1_000_001 ticks between the
+        // middles.
+        assert_eq!(
+            measurement(u32::MAX - 625_000, 4, 1_000_000, 1_000_006, hpet),
+            Ok(m(62_499_938, 100))
+        );
+        // The interval timer's ticks round up to whole nanoseconds.
+        let pit = bismuth_timers::pit::RATE;
+        assert_eq!(
+            measurement(u32::MAX - 625_000, 1, 11_932, 11_932, pit).map(|m| m.bracket),
+            Ok(839)
+        );
+        // A stall after the start's first reading: the bracket says so.
+        assert_eq!(
+            measurement(u32::MAX - 625_000, 100_000, 1_100_000, 1_100_004, hpet).map(|m| m.bracket),
+            Ok(1_000_040)
+        );
+        // Its refusals are those of the rate.
+        assert_eq!(
+            measurement(0, 4, 1_000_000, 1_000_006, hpet),
+            Err(TimerError::RanOut)
+        );
+        assert_eq!(
+            measurement(u32::MAX, 4, 1_000_000, 1_000_006, hpet),
+            Err(TimerError::ZeroCount)
+        );
+    }
+
+    #[test]
+    fn two_measurements_that_agree_settle_the_rate() {
+        // All agree: the first two, their mean.
+        assert_eq!(
+            settled(&[62_900_000, 63_000_000, 62_950_000]),
+            agreed(62_950_000, 3, 0)
+        );
+        assert_eq!(settled(&[62_900_000, 63_000_000]), agreed(62_950_000, 2, 0));
+        // One alone is not corroborated: itself, as the median.
+        assert_eq!(settled(&[62_900_000]), median(62_900_000, 1, 0));
+        // One outlier first, in the middle, last.
+        assert_eq!(
+            settled(&[66_035_689, 62_900_000, 63_000_000]),
+            agreed(62_950_000, 3, 0)
+        );
+        assert_eq!(
+            settled(&[62_900_000, 59_674_197, 63_000_000]),
+            agreed(62_950_000, 3, 0)
+        );
+        assert_eq!(
+            settled(&[62_900_000, 63_000_000, 66_035_689]),
+            agreed(62_950_000, 3, 0)
+        );
+        // Two outliers; two outliers that agree with each other come first
+        // and win, which is why a stall is first looked for in the
+        // brackets.
+        assert_eq!(
+            settled(&[59_674_197, 59_700_000, 63_000_000]),
+            agreed(59_687_098, 3, 0)
+        );
+        assert_eq!(
+            settled(&[66_035_689, 62_900_000, 59_674_197, 63_000_000]),
+            agreed(62_950_000, 4, 0)
+        );
+        assert_eq!(
+            settled(&[62_900_000, 66_035_689, 59_674_197, 63_000_000]),
+            agreed(62_950_000, 4, 0)
+        );
+        // A later measurement agreeing with two earlier ones pairs with the
+        // first of them.
+        assert_eq!(
+            settled(&[62_900_000, 63_300_000, 63_100_000]),
+            agreed(63_000_000, 3, 0)
+        );
+    }
+
+    #[test]
+    fn with_no_two_agreeing_the_rate_is_the_median() {
+        // Five apart: the middle one.
+        assert_eq!(
+            settled(&[66_000_000, 60_000_000, 63_000_000, 64_000_000, 62_000_000]),
+            median(63_000_000, 5, 0)
+        );
+        // Only the first five count.
+        assert_eq!(
+            settled(&[
+                66_000_000, 60_000_000, 63_000_000, 64_000_000, 62_000_000, 63_000_001
+            ]),
+            median(63_000_000, 5, 0)
+        );
+        // An even number: the mean of the middle two.
+        assert_eq!(
+            settled(&[66_000_000, 60_000_000, 63_000_000, 64_000_000]),
+            median(63_500_000, 4, 0)
+        );
+        assert_eq!(settled(&[]), None);
+    }
+
+    #[test]
+    fn a_measurement_with_a_wide_bracket_is_set_aside() {
+        let wide = WIDEST_BRACKET_NS + 1;
+        // At the bound: kept; one past it: set aside, so a stalled pair
+        // that agrees cannot settle the rate.
+        assert_eq!(
+            settle(&[m(62_900_000, WIDEST_BRACKET_NS), m(63_000_000, 8_000)]),
+            agreed(62_950_000, 2, 0)
+        );
+        assert_eq!(
+            settle(&[
+                m(59_674_197, wide),
+                m(59_700_000, wide),
+                m(62_900_000, 8_000),
+                m(63_000_000, 8_000),
+            ]),
+            agreed(62_950_000, 4, 2)
+        );
+        // Set aside even when it would agree, before or after.
+        assert_eq!(
+            settle(&[m(62_900_000, 8_000), m(63_000_000, u64::MAX)]),
+            median(62_900_000, 2, 1)
+        );
+        assert_eq!(
+            settle(&[m(63_000_000, wide), m(62_900_000, 8_000)]),
+            median(62_900_000, 2, 1)
+        );
+        // The median is of the narrow ones.
+        assert_eq!(
+            settle(&[
+                m(10, wide),
+                m(60_000_000, 8_000),
+                m(63_000_000, 8_000),
+                m(66_000_000, 8_000),
+                m(20, wide),
+            ]),
+            median(63_000_000, 5, 2)
+        );
+        // Every one wide: the median of them all.
+        assert_eq!(
+            settle(&[
+                m(66_000_000, wide),
+                m(60_000_000, wide),
+                m(63_000_000, wide)
+            ]),
+            median(63_000_000, 3, 3)
+        );
+        assert_eq!(MEASUREMENTS, 5);
+    }
+
+    #[test]
+    fn agreement_is_relative_and_holds_at_the_extremes() {
+        // 0.5% of the lower: 62_500_000 and 62_812_500 agree, one more Hz
+        // does not; in either order.
+        assert!(agree(62_500_000, 62_812_500));
+        assert!(agree(62_812_500, 62_500_000));
+        assert!(!agree(62_500_000, 62_812_501));
+        assert!(!agree(62_812_501, 62_500_000));
+        assert!(agree(0, 0));
+        assert!(!agree(0, 1));
+        assert!(agree(u64::MAX, u64::MAX));
+        assert!(agree(u64::MAX - u64::MAX / 201, u64::MAX));
+        assert!(!agree(u64::MAX - u64::MAX / 200, u64::MAX));
+        assert!(!agree(1, u64::MAX));
+        // The mean of the largest rates does not overflow, and rounds down.
+        assert_eq!(
+            settled(&[u64::MAX, u64::MAX - 1]),
+            agreed(u64::MAX - 1, 2, 0)
+        );
+        assert_eq!(settled(&[u64::MAX, 1]), median(u64::MAX / 2 + 1, 2, 0));
+        assert_eq!(settled(&[3, 3]), agreed(3, 2, 0));
+        assert_eq!(settled(&[0, 0]), agreed(0, 2, 0));
+    }
+
     #[test]
     fn the_periodic_count_is_the_rate_over_the_rate_asked() {
         assert_eq!(periodic_count(62_500_000, 100), Ok(625_000));
@@ -2171,9 +2509,14 @@ mod tests {
                 .as_str()
                 .ends_with("pit=18446744073709551615ns")
         );
-        let timer = TimerReport {
+        let mut timer = TimerReport {
             clock: Clock::Hpet(0xFED0_0000),
-            rate: 62_500_000,
+            calibration: Calibration {
+                rate: 62_500_000,
+                measured: 2,
+                wide: 0,
+                agreed: true,
+            },
             count: 625_000,
             ticks: 10,
             elapsed: 100_012_345,
@@ -2181,8 +2524,21 @@ mod tests {
         };
         assert_eq!(
             timer_line(&timer).as_str(),
-            "BISMUTH KERNEL TIMER clock=hpet lapic=62500000 divide=16 asked=100 count=625000 \
-             ticks=10 elapsed=100012us stack=1234"
+            "BISMUTH KERNEL TIMER clock=hpet lapic=62500000 measured=2 wide=0 agreed=1 \
+             divide=16 asked=100 count=625000 ticks=10 elapsed=100012us stack=1234"
+        );
+        timer.calibration = Calibration {
+            rate: 63_000_000,
+            measured: MEASUREMENTS as u64,
+            wide: 3,
+            agreed: false,
+        };
+        timer.elapsed = 2_000_000_000;
+        timer.stack = 16_384;
+        assert_eq!(
+            timer_line(&timer).as_str(),
+            "BISMUTH KERNEL TIMER clock=hpet lapic=63000000 measured=5 wide=3 agreed=0 \
+             divide=16 asked=100 count=625000 ticks=10 elapsed=2000000us stack=16384"
         );
         assert_eq!(
             timer_error_line(TimerError::NoTick(2_000_000)).as_str(),
