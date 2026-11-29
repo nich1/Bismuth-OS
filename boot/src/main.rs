@@ -98,12 +98,17 @@ pub unsafe extern "efiapi" fn efi_main(
         damage_table(found, *b"MCFG")
     };
     #[cfg(feature = "damage-madt-copy")]
-    // SAFETY: as for `damage-madt`.
+    // SAFETY: as for `damage-madt`. The first listed table, which the copy
+    // is written over (QEMU's FADT), is read afterwards by the kernel, as
+    // a MADT, which is what the feature is for; nothing in the boot stage
+    // or the kernel reads a FADT. That the firmware does not read it again
+    // before the kernel runs is not established; under QEMU the boot is
+    // normal. A test feature only, never in a normal build.
     unsafe {
         damage_madt_copy(found)
     };
     #[cfg(feature = "move-listed-table")]
-    // SAFETY: as for `damage_madt`.
+    // SAFETY: as for `damage-madt`.
     unsafe {
         move_listed_table(found)
     };
