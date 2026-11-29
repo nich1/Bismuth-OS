@@ -993,9 +993,21 @@ tested through `xtask`. In order:
    and LINT1; and the error status register written with 0, then read
    ("Error Handling"). Every register is read back: a local vector table
    entry must be what was written but for its delivery-status and
-   remote-IRR bits, the others exactly. The thermal and performance
-   counter entries are not touched; they reset masked, and the firmware
-   is not known to unmask them.
+   remote-IRR bits, the others exactly.
+
+   **The other entries**, which the kernel does not use but real firmware
+   may have armed, are masked next: as many as the version register's
+   count of entries (bits 23:16, plus one) says exist, the performance
+   counters' entry (340h) from five entries (the P6 family), the thermal
+   sensor's (330h) from six (the Pentium 4) and the corrected machine
+   check's (2F0h) from seven (from the Nehalem microarchitecture on; SDM
+   vol. 3A, "Local APIC Register Address Map", "Local Vector Table" and
+   "Local APIC Version Register", the offsets and the rule written from
+   memory of the manual). Each is read, written back with its mask bit set
+   and its vector and delivery mode as the firmware left them, and must
+   read back so but for its status bit (`timing::other_entries`,
+   `timing::masked_entry`). QEMU's controller has six entries, so two:
+   `others=2`.
 
    **LINT0 and LINT1** follow the MADT's local APIC NMI entries (type 4,
    ACPI 6.5, section 5.2.12.7): one applies to this processor if its UID
@@ -1012,11 +1024,18 @@ tested through `xtask`. In order:
    fault report on its own stack, as before.
 
    **The return path's own test.** Then, interrupts still off, the kernel
-   raises `int 255` with a known value in each of `rax`, `rcx`, `rdx`,
-   `rsi`, `rdi` and `r8` to `r15`, and requires the spurious count one
-   higher and every register as it was (`vectors::check_return_path`).
-   Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
-   timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0
+   loads every general register but `rsp` with a known value in one
+   `asm!` block (saving and restoring `rbx` and `rbp` itself, which cannot
+   be operands), sets every arithmetic flag, raises `int 255`, and
+   requires every register, the stack pointer and the flags back as they
+   were, the spurious count one higher, and the handler's count of ends
+   of interrupt unchanged: the spurious vector must send none
+   (`vectors::check_return_path`). The path gives the registers it saved
+   a pattern before restoring them, so a register it stopped saving comes
+   back wrong whatever the handler happened to leave in it. The same test
+   runs again across a real tick once the ticks are counted ("The ticks"
+   below). Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
+   timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2
    returned=1`.
 3. **The I/O controllers.** Each the MADT lists (type 1, from the table's
    entries, not the summary, which keeps only the first) is mapped, its
@@ -1046,11 +1065,16 @@ interrupt controller is at <address>, the ACPI tables say <address>`,
 `an NMI entry names local input <n>`, `an NMI entry has reserved flags`,
 `the local register at <offset> read back <value>`, `the legacy
 controllers' masks read back <value>,<value>`, `int 255 did not return as
-it must`, `the I/O interrupt controller at <address> states more inputs
-than 120: <n>`, `the I/O interrupt controller at <address> did not mask
-input <n>`; a mapping refused prints the `DEVICE ERROR` line. The kernel
-stops with its failure code. On QEMU none of these comes; they are
-tested on the development machine.
+it must`, `a timer tick did not return as it must`, `before interrupts
+are on: in-service=<vectors> requested=<vectors>` (each list at most six
+vectors, then `,...`, or `none`), `the I/O interrupt controller at
+<address> states more inputs than 120: <n>`, `the I/O interrupt
+controller at <address> did not mask input <n>`; a mapping refused prints
+the `DEVICE ERROR` line. The kernel stops with its failure code. On QEMU
+none of these comes; they are tested on the development machine, and
+the return path's two tests and the in-service check were shown in QEMU
+with temporary changes (a register's save dropped, an end of interrupt
+sent for the spurious vector, a self-interrupt left requested).
 
 ## Calibrating the timer
 
@@ -1064,23 +1088,74 @@ values that `timing::Tally` adds up, wrapping: the HPET's main counter
 up, 64 or 32 bits; channel 2 down, 16 bits.
 
 **The HPET.** From the HPET table (`bismuth_timers::hpet::Description`),
-its base must be non-zero, on a 4 KiB boundary and its 400h bytes of
-registers must not wrap (`timing::check_hpet_base`; the library's reader
-does not check these). It is mapped as a device, 400h bytes. Its
-capabilities register is read, and its period must be from 1 fs to the
-specification's limit of 100 ns (`Capabilities::read`; IA-PC HPET 1.0a,
-section 2.3, "General Capabilities and ID Register"); QEMU's reads
-`0x009896808086a201`: 10 ns, a 64-bit counter. If its configuration says
-the counter is halted (ENABLE_CNF clear; QEMU's firmware leaves it so:
-`started=1`), the kernel sets ENABLE_CNF, keeping the other bits as read.
-It never writes the main counter, which would need it halted first: only
-differences are used. A 64-bit counter is read in halves, high, low,
-high, and if the two highs differ the low half again
-(`timing::counter_from_halves`); a 32-bit one's readings are taken far
-less than 2^32 ticks apart (42.9 s at 100 MHz). Its timers'
-interrupt-enable bits are not touched: every input they could reach is
-masked. Line: `BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000
-bits=64 started=1`.
+its base must be non-zero and on a 4 KiB boundary
+(`timing::hpet_table`, `timing::check_hpet_base`; the library's reader
+does not check these). A page-aligned base leaves the registers inside
+its page, so they cannot wrap past the top of the address range; a base
+past the processor's physical addresses is refused by the device
+mapping. A table the reader refuses, or a base refused here, is a
+malformed table: the kernel says so in `BISMUTH KERNEL CLOCK FALLBACK to
+the interval timer: <reason>` and uses the interval timer instead (shown
+in QEMU with the table cut to 40 bytes: `the HPET table is refused`). The
+HPET is mapped as a device, 500h bytes: its general registers and as
+many as 32 timers' at 100h + 20h × N, which pass the 400h of the
+library's `REGISTERS_SIZE` from the 25th timer on, all inside its page.
+Its capabilities register is read, and its period must be from 1 fs to
+the specification's limit of 100 ns (`Capabilities::read`; IA-PC HPET
+1.0a, section 2.3, "General Capabilities and ID Register"); QEMU's reads
+`0x009896808086a201`: 10 ns, a 64-bit counter, three timers.
+
+**Its timers' interrupts are turned off** before its counter can run, so
+that none the firmware left enabled can fire: a timer set for message
+delivery reaches the processor without passing an I/O controller input,
+so masking those inputs does not stop it. For every timer the
+capabilities register says exists (bits 12:8, plus one), the
+configuration and capability register is read and written back with
+Tn_INT_ENB_CNF (bit 2) clear and every other bit as read
+(`timing::hpet_timer_off`), and must read back so. The value is the
+library's `TimerConfiguration::apply` of what was read with only the
+enable cleared; `apply` refuses a route the timer cannot take, and QEMU's
+timers reset to one (`0x00ff010400000030`: route 0, which their routes
+`0x00ff0104` leave out, unused while the interrupt is off), so for such
+a value it is what was read with bit 2 cleared, which is what `apply`
+gives whenever it accepts.
+
+If its configuration says the counter is halted (ENABLE_CNF clear;
+QEMU's firmware leaves it so: `started=1`), the kernel sets ENABLE_CNF,
+keeping the other bits as read. It never writes the main counter, which
+would need it halted first: only differences are used. A 64-bit counter
+is read in halves, high, low, high, and if the two highs differ the low
+half again (`timing::counter_from_halves`); a 32-bit one's readings are
+taken far less than 2^32 ticks apart (42.9 s at 100 MHz).
+
+**Checked against the interval timer.** A clock whose stated rate is
+wrong makes the calibration wrong, and the ticks' time, measured by the
+same clock, agrees with it: with the HPET's stated period doubled (a
+temporary change), the kernel ticked at 200 Hz while saying 100, and its
+check of the ticks passed. So where there are both, the kernel counts
+one against the other before calibrating: it sets the interval timer's
+channel 2 counting (as below) and, if it moves, counts it over 10 ms of
+the HPET (`timing::CHECK_NS`), reading the HPET just before and just
+after each of its readings. The two agree if the interval timer's time
+lies within the HPET's bracket widened by `timing::CLOCK_TOLERANCE_PERCENT`,
+1%, either way (`timing::check_clocks`), so a delay between readings
+widens the bracket rather than making a disagreement. A host that stalls
+the guest for longer than one turn of the interval timer's 16-bit count
+(54.9 ms) between two of its readings makes it lose that turn, which one
+attempt cannot tell from a wrong clock, so the comparison is made up to
+`timing::CHECK_ATTEMPTS`, 3, times; a wrong clock disagrees every time.
+They are emulated from the same clock in QEMU: on an idle host the
+interval timer's time was within 0.1% of the middle of the HPET's
+bracket, and on a loaded one, where stalls widen the bracket, they
+agreed on the first attempt on every boot seen ("Measured" below). With
+the doubled period the kernel now stops with `the HPET and the interval
+timer disagree: hpet=10008800ns pit=5003429ns over the same stretch`.
+Where the interval timer does not move, or with only the interval timer,
+there is nothing to check against, and the line says `checked=0`. Line:
+`BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64
+started=1 timers=3 checked=1 hpet=10024700ns pit=10014400ns`: the
+attempt they agreed on, the middle of the HPET's bracket and the
+interval timer's time.
 
 **The interval timer**, when no HPET table is listed: channel 2 is set
 counting down from 65536 over and over in rate-generator mode (mode 2),
@@ -1094,14 +1169,26 @@ microseconds apart. A free-running count serves both the calibration and
 the 100 ms the ticks take, longer than one 16-bit count lasts; so the
 rule that a one-shot count of N times between N and N + 1 periods does
 not apply here, though each reading is still off by up to one tick.
-Line: `BISMUTH KERNEL CLOCK pit channel=2`. QEMU leaves its HPET out with
+Line: `BISMUTH KERNEL CLOCK pit channel=2 checked=0`. QEMU leaves its HPET out with
 `-machine hpet=off` (QEMU 11.1 lists the option under `-machine q35,help`),
 which the `no-hpet` scenario uses; `hpet=off,pit=off` leaves the interval
 timer out too, for the `no-clock` scenario.
 
 Either clock must be seen to move within `timing::ADVANCE_READS`
 (100,000) reads, or the kernel says `the reference clock did not move in
-100000 reads`.
+100000 reads`. After that, every reading goes through `timing::Tally`,
+which refuses a clock that goes backwards (`the reference clock went
+backwards: from <reading> to <reading>`): a 64-bit counter read lower
+than before, or a 32-bit one that moved by half its range or more
+between two readings microseconds apart. The interval timer's 16-bit
+count cannot show its direction, since any reading is a step down from
+the last modulo 65536; against the HPET a wrong one would disagree. It
+also refuses a clock that reads the same `timing::STALL_READS` (100,000)
+times in a row during a wait (`the reference clock stopped: it read the
+same 100000 times in a row`). Both were shown in QEMU with temporary
+changes: an HPET read as 2^64 - 1 less its count, which before this
+check ended in `no tick within 50000 us`, and a clock that stops once
+the calibration starts.
 
 **The measurement.** The timer's entry is one-shot and masked, divided by
 16 (step 2 above); it counts down while masked (QEMU confirms: the
@@ -1120,58 +1207,131 @@ out, or a rate that rounds to zero is refused. The periodic initial count
 for 100 Hz is the rate over 100, rounded to the nearest, from 1 to
 2^32 - 1 (`timing::periodic_count`).
 
-**The ticks.** The timer's entry is made periodic and unmasked on vector
-48, the end-of-interrupt register's address given to the handler, the
-initial count written (which starts it), and interrupts turned on. The
-kernel waits for the first tick for at most five periods (50 ms) of
-reference time, then for 10 more for at most twice their time (200 ms),
-reading the reference every turn; then it turns interrupts off, masks
-the timer and stops it, whatever happened, before it reports anything.
-The elapsed time is the reference time from the turn that saw the first
-tick to the turn that saw the tenth after it. It must be within
-`timing::TOLERANCE_PERCENT`, 10%, of 10 periods, 100 ms. Line:
+**The ticks.** First the local controller's in-service and request
+registers are read (eight words each, at 100h and 200h; SDM vol. 3A,
+"Interrupt, Task, and Processor Priority", from memory): a vector the
+firmware left in service would hold back every interrupt of its class
+and below until an end of interrupt nobody sends, and one left requested
+would be delivered at once, to a gate that reports it as a fault, so any
+bit set stops the kernel with a line naming the vectors
+(`timing::check_idle`; shown in QEMU with a self-interrupt on vector 64
+left requested, which before this check gave `BISMUTH KERNEL FAULT
+vector=64 interrupt` at the first `sti`). Then the timer's entry is made
+periodic and unmasked on vector 48, the end-of-interrupt register's
+address given to the handler, the initial count written (which starts
+it), and interrupts turned on. The kernel waits for the first tick for at
+most `timing::FIRST_TICK_WAIT_NS`, 2 s, of reference time, then for 10
+more for at most `timing::TICKS_WAIT_NS`, 5 s, reading the reference every
+turn (`timing::count_ticks`). Each count it keeps is the one the wait's
+condition saw, never read again after it, so a tick that lands just after
+can neither add an eleventh nor move the start by a period. Then, with
+the ticks counted, it waits with `hlt` for one more tick with every
+general register holding a known value, as the `int 255` test does, and
+requires them, the stack pointer and the arithmetic flags back
+(`vectors::check_tick_return`). Then it turns interrupts off, masks the
+timer and stops it, whatever happened, before it reports anything.
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62762861 divide=16 asked=100 count=627629 ticks=10 elapsed=100240us stack=6720`
+The elapsed time is the reference time from the turn that saw the first
+tick to the turn that saw the tenth after it. It must be at least
+`timing::LEAST_PERCENT`, 70%, of 10 periods, 70 ms. Ticks are never
+early by the timer's own count, so taking clearly less than their time
+means the calibration or the count is wrong: a timer running twice as
+fast as asked takes at most half. The first tick seen being late
+shortens the time from it to the tenth after it, the later ones keeping
+to the timer's schedule, so 30%, three periods, is left for that. There
+is no most: under QEMU without acceleration the ticks arrive when the
+host gets round to them, so how late they are measures the host, not the
+kernel (with one other QEMU running, ten ticks took 155 ms, about
+15.5 ms each, on nearly every boot; "Measured" below). Line:
+
+`BISMUTH KERNEL TIMER clock=hpet lapic=62990722 divide=16 asked=100 count=629907 ticks=10 elapsed=100533us stack=8928`
 
 the clock, the measured rate after the divisor, the divisor, the rate
 asked, the periodic count, the ticks counted after the first, their time
 in microseconds, and how deep the stack went from before the calibration
 to after the last tick, interrupt frames included, measured as the
 proof's figure is (from the stack's top, so it includes `kernel_main`'s
-and `start_timer`'s frames).
+and `start_timer`'s frames). It grew from 6,720 to about 8,930 bytes
+with the register tests, whose arrays and `hlt` interrupt frame sit on
+it.
 
-**Every wait is bounded.** Each is a counted loop of at most
-`timing::SPIN_LIMIT` (4,000,000) turns, each of which reads the
-reference clock once; the waits on the timer also end at their reference
-time. A clock that stops after it was seen to move ends at the turn
-limit (`a wait reached its bound of 4000000 turns`), a few seconds at
-most under QEMU without acceleration. A timer that never fires ends after
-50 ms of reference time (`no tick within 50000 us`), which the
-`timer-masked` scenario shows: its kernel leaves the timer's entry
-masked.
+**Every wait is bounded.** Each is a counted loop that reads the
+reference clock every turn, at most `timing::turn_limit` turns: the
+wait's reference time over `timing::LEAST_TURN_NS`, 50 ns, less than any
+clock read takes, so a clock that keeps time never meets it. The waits on
+the timer also end at their reference time. The bounds as they stand:
 
-**Measured.** On the development machine, QEMU 11.1 without
-acceleration, debug kernel, about 65 boots between manual runs and three boot
-test runs: the rate from 62,526,798 to 63,172,539 Hz (QEMU's nominal 1 GHz
-over 16 is 62,500,000; the measurements sit 0.04% to 1.1% above it, with
-the HPET and the interval timer alike), and the 10 ticks from 99,185 to
-101,456 µs; 8 of the boots ran while a release build of the workspace
-and two more QEMU boots ran alongside, and gave the same spread. So the
-kernel's 10% and the boot test's 5% on the rate leave about ten times
-the spread seen. QEMU's timers follow the host's clock, so a host that
-stalls the guest for longer than a period makes QEMU merge ticks rather
-than queue them; the elapsed time then grows, which is what the
-tolerance is for.
+| Wait | Ends at, by the reference clock | Turns at most | A clock that stops | A clock that creeps |
+|---|---|---|---|---|
+| The clock moving at all | - | 100,000 reads | `did not move in 100000 reads` | - |
+| The HPET against the interval timer, each attempt | 10 ms of the HPET | 200,000 | `stopped: ... 100000 times in a row` | `a wait reached its bound of 200000 turns` |
+| The calibration | 10 ms | 200,000 | the same | the same, in under a second |
+| The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
+| The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
+
+A clock that stops is one that reads the same 100,000 times in a row
+(`timing::STALL_READS`): with the HPET frozen once the calibration
+starts (a temporary change that still reads it, so each turn costs what
+it would), the kernel stopped with its line, and the boot took about as
+long as a normal one, 3.6 to 3.9 s end to end: 100,000 turns at the cost
+measured below come to about 0.36 s with the HPET and 0.1 s with the
+interval timer. A clock that creeps moves too seldom to count as
+stopped yet too slowly for the wait's time to come: one that moved a
+tick every 50,000 reads from the calibration on ended at the calibration's
+200,000 turns, the boot taking about 0.6 s longer than a normal one
+with the HPET (4.1 to 4.3 s against 3.5 to 3.6 s) and 0.3 to 0.5 s with
+the interval timer. Before this round every wait had one bound of 4,000,000 turns,
+which with the HPET frozen took 13.9 s on a loaded host (about 3.5 µs a
+turn), and with the interval timer 4.4 s; a single bound of 100,000,000
+turns, tried on the way, took 419 s and 147 s with the creeping clock,
+which is why each wait now has its own. Under QEMU without acceleration
+on an idle host a turn costs about 3.6 µs with the HPET (2,726 to 2,809
+turns in the 10 ms calibration) and 1.0 to 1.2 µs with the interval
+timer (8,278 to 10,226). A timer that never fires ends after 2 s of
+reference time (`no tick within 2000000 us`), which the `timer-masked`
+scenario shows: its kernel leaves the timer's entry masked.
+
+**Measured.** On the development machine (QEMU 11.1 without
+acceleration, debug kernel, a 12-core host), over twelve runs of the boot
+test (six of them inside `cargo xtask check`), 204 boots that reached
+the `TIMER` line, seven of the runs with three
+more QEMU boots of the normal disk and a release build of the workspace
+running alongside the whole time: the rate from 62,105,555 to 66,035,689 Hz, 0.6%
+below to 5.7% above QEMU's nominal 1 GHz over 16 (62,500,000), with the
+HPET and the interval timer alike; the verifiers of the earlier round saw
+up to 63,372,147 Hz. Every other boot was within the boot test's 5%,
+the next highest 4.4% above, but the highest failed that run (in
+`fault-run-map`, under load), so on a loaded host the rate check is
+still flaky, rarely; the likely cause, not confirmed, is a stall between the write that starts the count
+and the reading after it, which counts half and makes the rate read
+high. The ten ticks took from 96,996 to
+158,565 µs here, and up to 162 ms and 170,007 µs on loaded hosts before
+this round, when the kernel still refused them; with even one other QEMU
+running, most boots took about 155 ms, the ticks coming about 15.5 ms
+apart. QEMU's timers follow the host's clock and fire when the host gets
+round to them, so under emulation the ticks' time depends on the host,
+not the kernel, and the kernel holds it only from below. The HPET's
+middle over the comparison ran from 10,015,500 to 16,101,100 ns (the
+stretch lasting longer when the host stalls the guest), and the interval
+timer's time was from 6.6% below to 2.2% above it on a loaded host,
+within 0.1% on an idle one; every comparison agreed on its first
+attempt. The `stack=` figure was from 8,928 to 9,056 bytes.
 
 **When it goes wrong.** `BISMUTH KERNEL TIMER ERROR: ` and one of: `the
-HPET table is refused`, `the HPET's base is zero, unaligned or wraps:
-<address>`, `the HPET's period is zero or above 100 ns:
-capabilities=<value>`, `the reference clock did not move in <n> reads`,
-`a wait reached its bound of <n> turns`, `the local timer ran out during
-the calibration`, `the calibration counted no local timer ticks`, `no
-periodic count for the measured rate: <n> Hz`, `no tick within <n> us`,
-`only <n> ticks arrived in the time allowed`, `the ticks took <n> us,
-outside the tolerance`. The kernel stops with its failure code.
+HPET's period is zero or above 100 ns: capabilities=<value>`, `the
+HPET's timer <n> kept its interrupt on`, `the reference clock did not
+move in <n> reads`, `the reference clock stopped: it read the same <n>
+times in a row`, `the reference clock went backwards: from <reading> to
+<reading>`, `the HPET and the interval timer disagree: hpet=<ns>ns
+pit=<ns>ns over the same stretch`, `a wait reached its bound of <n>
+turns`, `the local timer ran out during the calibration`, `the
+calibration counted no local timer ticks`, `no periodic count for the
+measured rate: <n> Hz`, `no tick within <n> us`, `only <n> ticks arrived
+in the time allowed`, `the ticks took <n> us, less than the least <n>
+us`, `no time for <n> ticks fits in 64 bits`. The kernel stops with its
+failure code. A malformed HPET table (`the HPET table is refused`, `the
+HPET's base is zero or unaligned: <address>`) is not an error but the
+`CLOCK FALLBACK` line.
 
 ## The interrupt path
 
@@ -1193,8 +1353,16 @@ stubs (`kernel/src/vectors.rs`) push their vector and jump to one path,
    and writes 0 to the end-of-interrupt register (SDM vol. 3A,
    "End-of-Interrupt (EOI)"), or for the spurious vector counts it and
    writes nothing, since the controller sets no in-service bit for a
-   spurious interrupt ("Spurious Interrupt");
-4. puts the stack pointer back from `rbp`, pops the ten registers, drops
+   spurious interrupt ("Spurious Interrupt"); each end of interrupt is
+   counted, so the self-test can see the spurious vector sends none;
+4. gives the nine registers it saved for the call a pattern, all ones, a
+   safeguard so that the self-test notices a register the path stops
+   saving whatever the call left in it (with the save of `r8`, `r11` or
+   `rbp` dropped, the earlier test, which only compared the registers the
+   handler happened to change, passed; now each stops the kernel with
+   `int 255 did not return as it must`, and with the `int 255` test
+   passed by force, `a timer tick did not return as it must`);
+5. puts the stack pointer back from `rbp`, pops the ten registers, drops
    the vector and returns with `iretq`, which restores `RIP`, `CS`,
    `RFLAGS` (interrupt and direction flags included), `RSP` and `SS` from
    the processor's frame (SDM vol. 3A, "Returning from an Interrupt or
@@ -1212,12 +1380,17 @@ before interrupts are turned on, from the controller's checked mapping,
 which is never unmapped. The state it touches is atomic statics; the
 frame tracker and the device area stay in `kernel_main`.
 
-**How deep it goes.** The processor's frame, 40 bytes (aligned down to 16
-first); the vector and ten registers, 88; up to 8 of alignment; the
-return address, 8; and `interrupt`'s own frame, a few words in the debug
-kernel: about 200 bytes on top of what was running. The `stack=` figure
-on the `TIMER` line, 6,720 bytes from the stack's top (6,736 to 6,752 in
-some fault kernels), includes it, and the boot test holds it to 16 KiB.
+**How deep it goes.** The processor's frame, 40 bytes (the processor
+aligns the stack pointer down to 16 bytes first, which can add 8); the
+vector and ten registers, 88; the return address, 8; and `interrupt`'s
+own frame, a few words in the debug kernel: about 200 bytes on top of
+what was running. The path's alignment adds nothing: the processor's
+five words leave the stack pointer 8 past a multiple of 16 and the
+eleven pushes bring it back to one, so its `and` never changes it; it is
+kept as a cheap safeguard, should the pushes change. The `stack=` figure
+on the `TIMER` line, from 8,928 to 9,040 bytes from the stack's top over
+the boot test's scenarios (6,720 before the register tests), includes it,
+and the boot test holds it to 16 KiB.
 
 **A fault inside the handler, or with interrupts on.** A fault is
 delivered through its own vector's stub, which reports and stops, on the

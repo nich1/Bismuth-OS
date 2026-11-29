@@ -2,9 +2,13 @@
 //! features on, the kernel makes that fault once its tables are loaded, it
 //! has read the hand-off structure, checked the map of physical memory,
 //! read the ACPI tables, set up its free memory, switched to its own
-//! address table and mapped the local interrupt controller, so every fault
-//! is taken on the kernel's own table, and the test checks the kernel's own
-//! report of it. Each one that
+//! address table, mapped the local interrupt controller, run its leak
+//! test, set up the interrupt controllers and let its timer tick (printing
+//! the `TIMER` line), so every fault is taken on the kernel's own table
+//! with the controllers set up, and the test checks the kernel's own
+//! report of it. Interrupts are off again for every fault but
+//! `fault-interrupts-on`'s, which the kernel takes with the timer left
+//! running and interrupts on, once a tick has arrived. Each one that
 //! is about a page's permissions shows the processor enforcing what the
 //! boot stage mapped. With no such feature on, [`make_if_asked`] does
 //! nothing.

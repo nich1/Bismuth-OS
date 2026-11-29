@@ -4,12 +4,17 @@
 //! vector"): the vector table; the check of `IA32_APIC_BASE`; what the
 //! local interrupt controller is written with, in what order, and what it
 //! must read back; which non-maskable interrupt entries of the MADT apply
-//! to the processor running; the I/O interrupt controllers the MADT lists
-//! and the writes that mask their inputs; the check of the HPET's base; the
-//! reading of a 64-bit counter in halves; the reference clocks' counters,
-//! wrapping; the calibration arithmetic; the periodic count; the tolerance
-//! the ticks are held to; and the lines. `kernel/src/controllers.rs` makes
-//! the reads and writes.
+//! to the processor running; which other local entries exist and how they
+//! are masked; the refusal of a vector in service or requested before
+//! interrupts are turned on; the I/O interrupt controllers the MADT lists
+//! and the writes that mask their inputs; the reading of the HPET's table
+//! and the check of its base; the value that turns an HPET timer's
+//! interrupt off; the reading of a 64-bit counter in halves; the reference
+//! clocks' counters, wrapping, and the refusal of one that goes backwards
+//! or stops; the comparison of the HPET with the interval timer; the
+//! counted waits and the counting of the ticks; the calibration
+//! arithmetic; the periodic count; the floor the ticks' time is held to;
+//! and the lines. `kernel/src/controllers.rs` makes the reads and writes.
 //!
 //! This file has no hardware code, so `xtask` also compiles it on the
 //! development machine (with `#[path]`) and runs the tests at the bottom.
@@ -128,8 +133,23 @@ pub enum InterruptError {
     /// The legacy controllers' masks read back these, not all ones.
     LegacyMasks(u8, u8),
     /// `int 255` did not come back through the returning path as it must:
-    /// the spurious count did not go up by one, or a register changed.
+    /// the spurious count did not go up by one, a general register, the
+    /// stack pointer or an arithmetic flag changed, or the handler wrote
+    /// the end-of-interrupt register for it.
     ReturnPath,
+    /// A timer tick taken while every general register held a known value
+    /// did not come back with them, the stack pointer and the arithmetic
+    /// flags as they were, or no tick came.
+    ReturnPathTick,
+    /// The local controller has these vectors in service or requested
+    /// before interrupts are turned on: bit `n` of word `n / 32` is vector
+    /// `n`, as the in-service and request registers lay them out.
+    Pending {
+        /// The in-service register's eight words.
+        in_service: [u32; 8],
+        /// The interrupt request register's eight words.
+        requested: [u32; 8],
+    },
     /// The I/O controller at this address says it has this many inputs,
     /// more than the 120 whose registers an 8-bit index reaches.
     IoInputs {
@@ -306,11 +326,96 @@ const STATUS_BITS: u32 = 1 << 12 | 1 << 14;
 pub fn reads_back(offset: usize, written: u32, read: u32) -> bool {
     match offset {
         local::ERROR_STATUS => true,
-        local::LVT_TIMER | local::LVT_LINT0 | local::LVT_LINT1 | local::LVT_ERROR => {
-            read & !STATUS_BITS == written
-        }
+        local::LVT_TIMER
+        | local::LVT_LINT0
+        | local::LVT_LINT1
+        | local::LVT_ERROR
+        | LVT_CMCI
+        | LVT_THERMAL
+        | LVT_PERFORMANCE => read & !STATUS_BITS == written,
         _ => read == written,
     }
+}
+
+// The local vector table entries the kernel does not otherwise use (SDM
+// vol. 3A, "Local APIC Register Address Map" and "Local Vector Table";
+// written from memory of the manual, not checked against it here). The
+// `bismuth-apic` library does not name them.
+
+/// The corrected-machine-check interrupt entry (CMCI), on processors with
+/// seven entries or more.
+pub const LVT_CMCI: usize = 0x2F0;
+/// The thermal sensor entry, on processors with six entries or more.
+pub const LVT_THERMAL: usize = 0x330;
+/// The performance-monitoring counters' entry, on processors with five
+/// entries or more.
+pub const LVT_PERFORMANCE: usize = 0x340;
+
+/// How many of the other entries there can be.
+pub const OTHER_ENTRIES: usize = 3;
+
+/// The entries of the local vector table beyond the four every local
+/// controller has (timer, LINT0, LINT1, error) that one whose version
+/// register reads `version` has, by its count of entries (bits 23:16, the
+/// count less one): the performance counters' from five entries (the P6
+/// family's), the thermal sensor's from six (the Pentium 4's), the
+/// corrected-machine-check entry from seven (from the Nehalem
+/// microarchitecture on). In the order the kernel masks them.
+pub fn other_entries(version: u32) -> [Option<usize>; OTHER_ENTRIES] {
+    let entries = u32::from(bismuth_apic::LocalVersion::read(version).max_lvt_entry) + 1;
+    let has = |from: u32, offset: usize| (entries >= from).then_some(offset);
+    [
+        has(5, LVT_PERFORMANCE),
+        has(6, LVT_THERMAL),
+        has(7, LVT_CMCI),
+    ]
+}
+
+/// The mask bit of a local vector table entry, bit 16.
+const LVT_MASKED: u32 = 1 << 16;
+
+/// What an entry read as `read` is written with to mask it: the same, with
+/// the mask bit set and the status bits, which the processor sets, clear.
+/// Its vector and delivery mode stay as the firmware left them: masked,
+/// they deliver nothing.
+pub fn masked_entry(read: u32) -> u32 {
+    (read | LVT_MASKED) & !STATUS_BITS
+}
+
+/// The in-service register's eight words, at 100h, 110h, ... 170h, and the
+/// interrupt request register's, at 200h to 270h, each holding 32 vectors,
+/// vector `n` in bit `n % 32` of word `n / 32` (SDM vol. 3A, "Interrupt,
+/// Task, and Processor Priority", the figure "IRR, ISR, and TMR
+/// Registers"; from memory).
+pub const IN_SERVICE: usize = 0x100;
+pub const REQUESTED: usize = 0x200;
+/// The distance between two words of either register.
+pub const WORD_STRIDE: usize = 0x10;
+
+/// Refuses any vector in service or requested, from the in-service
+/// register's words `in_service` and the request register's `requested`:
+/// with interrupts turned on, one in service would hold back every vector
+/// of its priority class and below until an end of interrupt nobody sends,
+/// and one requested would be delivered at once, to a gate that reports it
+/// as a fault.
+pub fn check_idle(in_service: [u32; 8], requested: [u32; 8]) -> Result<(), InterruptError> {
+    if in_service.iter().chain(&requested).all(|&word| word == 0) {
+        Ok(())
+    } else {
+        Err(InterruptError::Pending {
+            in_service,
+            requested,
+        })
+    }
+}
+
+/// The vectors whose bits `words` sets, lowest first.
+pub fn vectors_in(words: [u32; 8]) -> impl Iterator<Item = u8> {
+    (0..=255u8).filter(move |&v| {
+        words
+            .get(usize::from(v / 32))
+            .is_some_and(|word| word & 1 << (v % 32) != 0)
+    })
 }
 
 /// An I/O interrupt controller the MADT lists (type 1, ACPI 6.5, section
@@ -381,14 +486,37 @@ pub fn io_masked(low: u32) -> bool {
 pub enum TimerError {
     /// The HPET table was refused by the reader.
     HpetTable(bismuth_timers::Error),
-    /// The HPET's base, this address, is zero, not 4 KiB-aligned, or its
-    /// registers would wrap past the top.
+    /// The HPET's base, this address, is zero or not 4 KiB-aligned.
     HpetBase(u64),
     /// The HPET's capabilities register, this value, states a period of
     /// zero or one above 100 ns.
     HpetPeriod(u64),
+    /// The HPET's timer of this number still had its interrupt enabled
+    /// after it was written disabled.
+    HpetTimerOn(u8),
     /// The reference clock did not move over this many reads.
     Stopped(u64),
+    /// The reference clock read the same this many times in a row during a
+    /// wait, after it had been seen to move.
+    StoppedWaiting(u64),
+    /// The reference clock went backwards, from the first reading to the
+    /// second (for a 32-bit counter, it moved by half its range or more
+    /// between two readings microseconds apart).
+    Backwards {
+        /// The reading before.
+        from: u64,
+        /// The reading after.
+        to: u64,
+    },
+    /// Counted against each other over the same stretch, the HPET and the
+    /// interval timer gave these times, in nanoseconds, further apart than
+    /// [`CLOCK_TOLERANCE_PERCENT`] allows, on every attempt.
+    Disagree {
+        /// The HPET's, the middle of its bracket.
+        hpet: u64,
+        /// The interval timer's.
+        pit: u64,
+    },
     /// A counted wait ended at its bound, this many turns, before its
     /// reference time was up.
     SpinLimit(u64),
@@ -404,21 +532,64 @@ pub enum TimerError {
     /// Only this many of the ticks asked for arrived within the time
     /// allowed.
     MissingTicks(u64),
-    /// The ticks took this many microseconds, outside what the tolerance
-    /// allows.
-    Elapsed(u64),
+    /// The ticks took this many microseconds, less than the least, the
+    /// second figure, that they can take.
+    Early {
+        /// Their time, in microseconds.
+        elapsed: u64,
+        /// The least allowed, in microseconds.
+        least: u64,
+    },
+    /// The time this many ticks take does not fit in 64 bits of
+    /// nanoseconds.
+    TickCount(u64),
 }
 
-/// Checks the HPET's base, `base`, before it is mapped: not zero, on a 4 KiB
-/// boundary, and with its 400h bytes of registers not wrapping past the top
-/// of the address range (the `bismuth-timers` table reader does not check
-/// these).
+/// Checks the HPET's base, `base`, before it is mapped: not zero and on a
+/// 4 KiB boundary (the `bismuth-timers` table reader does not check these).
+/// A page-aligned base leaves its 400h bytes of registers inside its page,
+/// so they cannot wrap past the top of the address range; a base past the
+/// processor's physical addresses is refused by the device mapping.
 pub fn check_hpet_base(base: u64) -> Result<(), TimerError> {
-    let wraps = base.checked_add(hpet::REGISTERS_SIZE as u64).is_none();
-    if base == 0 || !base.is_multiple_of(4096) || wraps {
+    if base == 0 || !base.is_multiple_of(4096) {
         return Err(TimerError::HpetBase(base));
     }
     Ok(())
+}
+
+/// The HPET's base from its ACPI table `bytes`: the table as the
+/// `bismuth-timers` reader checks it, then its base as
+/// [`check_hpet_base`] does. A refusal is a malformed table, for which the
+/// kernel falls back to the interval timer.
+pub fn hpet_table(bytes: &[u8]) -> Result<u64, TimerError> {
+    let table = hpet::Description::read(bytes).map_err(TimerError::HpetTable)?;
+    check_hpet_base(table.base())?;
+    Ok(table.base())
+}
+
+/// Tn_INT_ENB_CNF, bit 2 of a timer's configuration register.
+const TIMER_ENABLE: u64 = 1 << 2;
+
+/// The value that turns off the interrupt of an HPET timer whose
+/// configuration and capability register read `read` (IA-PC HPET 1.0a,
+/// section 2.3, "Timer N Configuration and Capability Register",
+/// Tn_INT_ENB_CNF, bit 2): the library's `apply` of what was read with only
+/// the enable cleared, so every other bit is written back as it was. The
+/// library refuses a configuration whose route the timer cannot take, and
+/// QEMU's timers reset to one (route 0, which their routes leave out; the
+/// route is unused while the interrupt is off); for such a value it is what
+/// was read with the enable cleared, which is what `apply` gives whenever
+/// it accepts.
+pub fn hpet_timer_off(read: u64) -> u64 {
+    let mut configuration = hpet::TimerConfiguration::decode(read);
+    configuration.enabled = false;
+    configuration.apply(read).unwrap_or(read & !TIMER_ENABLE)
+}
+
+/// Whether a timer's configuration register, read back, has its interrupt
+/// off.
+pub fn hpet_timer_is_off(read: u64) -> bool {
+    !hpet::TimerConfiguration::decode(read).enabled
 }
 
 /// The 64-bit counter's value from reads of its halves in the order high,
@@ -456,7 +627,15 @@ pub struct Tally {
     counter: Counter,
     last: u64,
     total: u64,
+    /// Readings in a row equal to the one before.
+    unchanged: u64,
 }
+
+/// How many readings in a row may equal the one before before a wait says
+/// the clock has stopped: as many as the first check of the clock makes
+/// ([`ADVANCE_READS`]). A clock that ticks at all moves between two
+/// readings microseconds apart.
+pub const STALL_READS: u64 = ADVANCE_READS;
 
 impl Tally {
     /// Starts at the reading `first`.
@@ -465,21 +644,122 @@ impl Tally {
             counter,
             last: first,
             total: 0,
+            unchanged: 0,
         }
     }
 
     /// Adds the ticks from the last reading to `raw`, and returns the ticks
-    /// since the first.
-    pub fn advance(&mut self, raw: u64) -> u64 {
+    /// since the first. Refuses a clock that went backwards: a 64-bit
+    /// counter read lower than before (at 100 MHz it turns over after more
+    /// than 5,000 years), or a 32-bit one that moved by half its range or
+    /// more between two readings (21 s at 100 MHz). The interval timer's
+    /// 16-bit count cannot show its direction: any reading is a step down
+    /// from the last, modulo 65536. Refuses a clock that read the same
+    /// [`STALL_READS`] times in a row.
+    pub fn advance(&mut self, raw: u64) -> Result<u64, TimerError> {
+        let backwards = TimerError::Backwards {
+            from: self.last,
+            to: raw,
+        };
         let moved = match self.counter {
+            Counter::Up64 if raw < self.last => return Err(backwards),
             Counter::Up64 => hpet::elapsed(self.last, raw, true),
-            Counter::Up32 => hpet::elapsed(self.last, raw, false),
+            Counter::Up32 => match hpet::elapsed(self.last, raw, false) {
+                moved if moved >= 1 << 31 => return Err(backwards),
+                moved => moved,
+            },
             Counter::Down16 => self.last.wrapping_sub(raw) & 0xFFFF,
         };
+        if moved == 0 {
+            self.unchanged = self.unchanged.saturating_add(1);
+            if self.unchanged >= STALL_READS {
+                return Err(TimerError::StoppedWaiting(self.unchanged));
+            }
+        } else {
+            self.unchanged = 0;
+        }
         self.last = raw;
         self.total = self.total.saturating_add(moved);
-        self.total
+        Ok(self.total)
     }
+}
+
+/// Waits, a counted loop of at most `turns` turns, until `done` gives a
+/// value or the clock read by `read`, counted on `tally`, has gone `limit`
+/// ticks; `pause` runs between turns. Returns the ticks by then and what
+/// `done` gave, the value it saw, if it gave one. The clock is read before
+/// `done` is asked on each turn, so the ticks returned are no later than
+/// the moment `done` saw its value.
+pub fn wait<T>(
+    tally: &mut Tally,
+    limit: u64,
+    turns: u64,
+    mut read: impl FnMut() -> u64,
+    mut done: impl FnMut() -> Option<T>,
+    mut pause: impl FnMut(),
+) -> Result<(u64, Option<T>), TimerError> {
+    for _ in 0..turns {
+        let now = tally.advance(read())?;
+        if let Some(seen) = done() {
+            return Ok((now, Some(seen)));
+        }
+        if now >= limit {
+            return Ok((now, None));
+        }
+        pause();
+    }
+    Err(TimerError::SpinLimit(turns))
+}
+
+/// With the periodic timer started and interrupts on: waits for the first
+/// tick for at most [`FIRST_TICK_WAIT_NS`] of the clock read by `read` (of
+/// rate `rate`, moving as `counter` says), then for [`TICKS`] more for at
+/// most [`TICKS_WAIT_NS`], each a counted wait of at most its
+/// [`turn_limit`] turns, with `ticks` giving the ticks counted so far. Returns the ticks
+/// counted from the first, and their time in nanoseconds: each count is the
+/// one the wait's condition saw, never read again after it, so a tick that
+/// lands just after cannot add an eleventh or move the start.
+pub fn count_ticks(
+    rate: Rate,
+    counter: Counter,
+    mut read: impl FnMut() -> u64,
+    mut ticks: impl FnMut() -> u64,
+    mut pause: impl FnMut(),
+) -> Result<(u64, u64), TimerError> {
+    let to_ticks = |ns: u64| rate.to_ticks(ns, Rounding::Up).unwrap_or(u64::MAX);
+    let mut tally = Tally::new(counter, read());
+    let before = ticks();
+    let (first_at, first) = wait(
+        &mut tally,
+        to_ticks(FIRST_TICK_WAIT_NS),
+        turn_limit(FIRST_TICK_WAIT_NS),
+        &mut read,
+        || Some(ticks()).filter(|&now| now > before),
+        &mut pause,
+    )?;
+    let Some(first) = first else {
+        return Err(TimerError::NoTick(FIRST_TICK_WAIT_NS / 1000));
+    };
+    let want = first.saturating_add(TICKS);
+    let mut last = first;
+    let (last_at, came) = wait(
+        &mut tally,
+        first_at.saturating_add(to_ticks(TICKS_WAIT_NS)),
+        turn_limit(TICKS_WAIT_NS),
+        &mut read,
+        || {
+            last = ticks();
+            Some(last).filter(|&now| now >= want)
+        },
+        &mut pause,
+    )?;
+    let Some(seen) = came else {
+        return Err(TimerError::MissingTicks(last.saturating_sub(first)));
+    };
+    let elapsed = rate
+        .to_nanoseconds(last_at.saturating_sub(first_at), Rounding::Nearest)
+        .unwrap_or(u64::MAX);
+    Ok((seen.saturating_sub(first), elapsed))
 }
 
 /// How long the local timer is counted against the reference clock: 10 ms.
@@ -551,48 +831,76 @@ pub fn periodic_count(rate: u64, asked: u64) -> Result<u32, TimerError> {
     }
 }
 
-/// How far the ticks' elapsed time may be from `ticks` periods of `asked`
-/// Hz, in percent either way. QEMU without acceleration runs the guest at
-/// the host's pace, interrupt delivery included: see `docs/kernel.md`,
-/// "Calibrating the timer", for the runs this was chosen from.
-pub const TOLERANCE_PERCENT: u64 = 10;
+/// The least time the ticks may take, in percent of `ticks` periods of
+/// `asked` Hz: 70%. Ticks are never early by the timer's own count, so
+/// taking clearly less than their time means the calibration or the count
+/// is wrong: a timer running twice as fast as asked takes at most half.
+/// Ticks are often late, and the first one seen being late shortens the
+/// time from it to the tenth after it (the later ones keep to the timer's
+/// own schedule), so 30% is left for that: three periods. There is no
+/// most: under QEMU without acceleration the ticks arrive when the host
+/// gets round to them, so their lateness measures the host, not the kernel
+/// (`docs/kernel.md`, "Calibrating the timer").
+pub const LEAST_PERCENT: u64 = 70;
 
 /// The elapsed time, in nanoseconds, that `ticks` periods of `asked` Hz take
-/// exactly, and the least and most [`TOLERANCE_PERCENT`] allows.
-pub fn elapsed_bounds(ticks: u64, asked: u64) -> (u64, u64, u64) {
-    let exact = ticks.saturating_mul(1_000_000_000) / asked.max(1);
-    let slack = exact / 100 * TOLERANCE_PERCENT;
-    (exact, exact - slack, exact + slack)
+/// exactly, and the least [`LEAST_PERCENT`] allows; refused if it does not
+/// fit in 64 bits.
+pub fn elapsed_bounds(ticks: u64, asked: u64) -> Result<(u64, u64), TimerError> {
+    let exact = ticks
+        .checked_mul(1_000_000_000)
+        .ok_or(TimerError::TickCount(ticks))?
+        / asked.max(1);
+    // At most `exact`, so neither step can overflow.
+    let least = exact / 100 * LEAST_PERCENT;
+    Ok((exact, least))
 }
 
-/// Checks the time the ticks took, `elapsed` nanoseconds, against
-/// [`elapsed_bounds`].
+/// Checks the time the ticks took, `elapsed` nanoseconds, against the least
+/// of [`elapsed_bounds`]. Late ticks are not refused.
 pub fn check_elapsed(ticks: u64, asked: u64, elapsed: u64) -> Result<(), TimerError> {
-    let (_, least, most) = elapsed_bounds(ticks, asked);
-    if (least..=most).contains(&elapsed) {
+    let (_, least) = elapsed_bounds(ticks, asked)?;
+    if elapsed >= least {
         Ok(())
     } else {
-        Err(TimerError::Elapsed(elapsed / 1000))
+        Err(TimerError::Early {
+            elapsed: elapsed / 1000,
+            least: least / 1000,
+        })
     }
 }
 
-/// How long the kernel waits for the first tick: five periods.
-pub fn first_tick_wait(asked: u64) -> u64 {
-    5_000_000_000 / asked.max(1)
-}
+/// How long the kernel waits for the first tick, by the reference clock:
+/// 2 s, 200 periods at [`ASKED_HZ`]. Long enough that a busy host cannot
+/// end it (the first tick has come within one period plus some 16 ms on
+/// every run seen), short enough that a timer that never fires is reported
+/// within seconds.
+pub const FIRST_TICK_WAIT_NS: u64 = 2_000_000_000;
 
-/// How long the kernel waits for all the ticks after the first: twice
-/// their time.
-pub fn ticks_wait(ticks: u64, asked: u64) -> u64 {
-    ticks.saturating_mul(2_000_000_000) / asked.max(1)
-}
+/// How long the kernel waits for the ticks after the first: 5 s, fifty
+/// times their 100 ms. A loaded host has been seen to stretch them to
+/// 170 ms.
+pub const TICKS_WAIT_NS: u64 = 5_000_000_000;
 
-/// The most turns a counted wait takes, whatever the reference clock
-/// says: each turn reads the reference clock once, which under QEMU
-/// without acceleration takes from about 0.1 to 2 microseconds (measured:
-/// `docs/kernel.md`, "Calibrating the timer"), so this ends a wait whose
-/// clock has stopped after a few seconds at most.
-pub const SPIN_LIMIT: u64 = 4_000_000;
+/// The least time a turn of a counted wait is taken to last: 50 ns. Each
+/// turn reads the reference clock at least once, and under QEMU without
+/// acceleration on an idle host that takes about 3.6 microseconds for the
+/// HPET and 1.0 to 1.2 for the interval timer (more on a busy host); a
+/// device read on real hardware takes some hundreds of nanoseconds.
+pub const LEAST_TURN_NS: u64 = 50;
+
+/// The most turns a counted wait of `ns` nanoseconds of reference time
+/// takes, whatever the clock says: the wait's time over [`LEAST_TURN_NS`],
+/// so a clock that keeps time never meets it. It is the backstop for a
+/// clock that creeps, moving too seldom to be seen as stopped
+/// ([`STALL_READS`]) yet too slowly for the wait's time to come: 200,000
+/// turns for the 10 ms calibration, under a second under QEMU; 40,000,000
+/// for the first tick's 2 s and 100,000,000 for the ticks' 5 s, minutes
+/// under QEMU (`docs/kernel.md`, "Every wait is bounded", for the figures
+/// measured). A clock that stops ends at [`STALL_READS`] instead.
+pub fn turn_limit(ns: u64) -> u64 {
+    (ns / LEAST_TURN_NS).max(1)
+}
 
 /// How many reads the kernel makes of a reference clock, waiting for it to
 /// move at all, before it says the clock does not work.
@@ -614,6 +922,91 @@ impl Clock {
             Clock::Pit => "pit",
         }
     }
+}
+
+/// How long the HPET and the interval timer are counted against each
+/// other: 10 ms of the HPET.
+pub const CHECK_NS: u64 = 10_000_000;
+/// How far outside the HPET's bracket the interval timer's time may be,
+/// in percent of the bracket's ends: 1%. QEMU emulates both from the same
+/// clock: on an idle host the interval timer's time came within 0.1% of
+/// the middle of the HPET's bracket, and on a loaded one, where a stall
+/// widens the bracket (its middle was up to 6.6% from the interval
+/// timer's time), they agreed on the first attempt on every boot seen
+/// (`docs/kernel.md`, "Calibrating the timer"). A period misstated by a
+/// factor of two is 100% out.
+pub const CLOCK_TOLERANCE_PERCENT: u64 = 1;
+/// How many times the comparison is made before the two are said to
+/// disagree: a host that stalls the guest for longer than the interval
+/// timer's 16-bit count lasts (54.9 ms) between two of its readings makes
+/// it lose a turn, which one attempt alone cannot tell from a wrong clock.
+/// A wrong clock disagrees every time.
+pub const CHECK_ATTEMPTS: u64 = 3;
+
+/// The HPET's and the interval timer's times over the same stretch, in
+/// nanoseconds, and the attempt they agreed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockCheck {
+    /// Which attempt, from 1.
+    pub attempt: u64,
+    /// The HPET's time: the middle of the bracket below.
+    pub hpet: u64,
+    /// The interval timer's.
+    pub pit: u64,
+}
+
+/// Compares the two clocks over one stretch: the interval timer counted
+/// `pit_ticks` between two of its readings, and the HPET, of stated rate
+/// `hpet`, read just before and just after each of those readings, counted
+/// at least `low` and at most `high` ticks between them. They agree if
+/// the interval timer's time lies within the HPET's bracket widened by
+/// [`CLOCK_TOLERANCE_PERCENT`] either way, so a delay between the
+/// readings widens the bracket rather than making a disagreement. The
+/// result gives the middle of the bracket as the HPET's time.
+pub fn check_clocks(
+    hpet: Rate,
+    low: u64,
+    high: u64,
+    pit_ticks: u64,
+    attempt: u64,
+) -> Result<ClockCheck, TimerError> {
+    let ns =
+        |rate: Rate, ticks: u64, rounding| rate.to_nanoseconds(ticks, rounding).unwrap_or(u64::MAX);
+    let least = ns(hpet, low, Rounding::Down);
+    let most = ns(hpet, high, Rounding::Up);
+    let pit = ns(bismuth_timers::pit::RATE, pit_ticks, Rounding::Nearest);
+    let middle = least / 2 + most / 2;
+    let percent = u128::from(CLOCK_TOLERANCE_PERCENT);
+    let agree = u128::from(pit) * 100 >= u128::from(least) * (100 - percent)
+        && u128::from(pit) * 100 <= u128::from(most) * (100 + percent);
+    if agree {
+        Ok(ClockCheck {
+            attempt,
+            hpet: middle,
+            pit,
+        })
+    } else {
+        Err(TimerError::Disagree { hpet: middle, pit })
+    }
+}
+
+/// What the clock line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClockReport {
+    /// The clock used.
+    pub clock: Clock,
+    /// The HPET's period, in femtoseconds, or 0.
+    pub period: u32,
+    /// Its counter's width.
+    pub bits: u32,
+    /// Whether the kernel started the HPET's counter.
+    pub started: bool,
+    /// How many timers the HPET has, each with its interrupt turned off.
+    pub timers: u8,
+    /// The comparison with the interval timer, or `None` when there is
+    /// nothing to compare with: the interval timer itself, or an HPET on a
+    /// machine whose interval timer did not move.
+    pub check: Option<ClockCheck>,
 }
 
 /// `BISMUTH KERNEL PIC base=<vector> masks=<primary>,<secondary>` once the
@@ -652,13 +1045,18 @@ pub struct LocalReport {
     pub lint1: u32,
     pub error: u32,
     pub status: u32,
+    /// How many of the other local vector table entries
+    /// ([`other_entries`]) the controller has, each masked and read back
+    /// masked.
+    pub others: u32,
     /// How many times the spurious vector's handler ran for the kernel's
     /// own `int 255`.
     pub returned: u64,
 }
 
 /// `BISMUTH KERNEL LAPIC id=<n> msr=<value> spurious=<value> timer=<value>
-/// lint0=<value> lint1=<value> error=<value> esr=<value> returned=<n>`.
+/// lint0=<value> lint1=<value> error=<value> esr=<value> others=<n>
+/// returned=<n>`.
 pub fn local_line(report: &LocalReport) -> Line {
     let mut line = Line::new("BISMUTH KERNEL LAPIC id=");
     line.push_decimal(u64::from(report.id))
@@ -676,6 +1074,8 @@ pub fn local_line(report: &LocalReport) -> Line {
         .push_hex(u64::from(report.error))
         .push(" esr=")
         .push_hex(u64::from(report.status))
+        .push(" others=")
+        .push_decimal(u64::from(report.others))
         .push(" returned=")
         .push_decimal(report.returned);
     line
@@ -701,27 +1101,54 @@ pub fn io_line(controller: &IoController, version: u8, inputs: u32, masked: u32)
 }
 
 /// `BISMUTH KERNEL CLOCK hpet at=<address> period=<fs> bits=<32 or 64>
-/// started=<0 or 1>`, or `BISMUTH KERNEL CLOCK pit channel=2`: the
-/// reference clock, and for the HPET whether the kernel had to start its
-/// counter.
-pub fn clock_line(clock: Clock, period: u32, bits: u32, started: bool) -> Line {
+/// started=<0 or 1> timers=<n> checked=<attempt> hpet=<ns>ns pit=<ns>ns`,
+/// or `BISMUTH KERNEL CLOCK pit channel=2 checked=0`: the reference clock;
+/// for the HPET whether the kernel had to start its counter and how many
+/// timers it turned off; and the attempt on which the HPET and the interval
+/// timer agreed, with their times, or `checked=0` when there was nothing
+/// to check against.
+pub fn clock_line(report: &ClockReport) -> Line {
     let mut line = Line::new("BISMUTH KERNEL CLOCK ");
-    line.push(clock.name());
-    match clock {
+    line.push(report.clock.name());
+    match report.clock {
         Clock::Hpet(at) => {
             line.push(" at=")
                 .push_hex(at)
                 .push(" period=")
-                .push_decimal(u64::from(period))
+                .push_decimal(u64::from(report.period))
                 .push(" bits=")
-                .push_decimal(u64::from(bits))
+                .push_decimal(u64::from(report.bits))
                 .push(" started=")
-                .push(if started { "1" } else { "0" });
+                .push(if report.started { "1" } else { "0" })
+                .push(" timers=")
+                .push_decimal(u64::from(report.timers));
         }
         Clock::Pit => {
             line.push(" channel=2");
         }
     }
+    match report.check {
+        Some(check) => {
+            line.push(" checked=")
+                .push_decimal(check.attempt)
+                .push(" hpet=")
+                .push_decimal(check.hpet)
+                .push("ns pit=")
+                .push_decimal(check.pit)
+                .push("ns");
+        }
+        None => {
+            line.push(" checked=0");
+        }
+    }
+    line
+}
+
+/// `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ` and why the
+/// HPET's table was refused.
+pub fn fallback_line(error: TimerError) -> Line {
+    let mut line = Line::new("BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ");
+    push_timer_reason(&mut line, error);
     line
 }
 
@@ -808,6 +1235,18 @@ pub fn interrupt_error_line(error: InterruptError) -> Line {
         InterruptError::ReturnPath => {
             line.push("int 255 did not return as it must");
         }
+        InterruptError::ReturnPathTick => {
+            line.push("a timer tick did not return as it must");
+        }
+        InterruptError::Pending {
+            in_service,
+            requested,
+        } => {
+            line.push("before interrupts are on: in-service=");
+            push_vectors(&mut line, in_service);
+            line.push(" requested=");
+            push_vectors(&mut line, requested);
+        }
         InterruptError::IoInputs { address, inputs } => {
             line.push("the I/O interrupt controller at ")
                 .push_hex(address)
@@ -824,16 +1263,74 @@ pub fn interrupt_error_line(error: InterruptError) -> Line {
     line
 }
 
+/// The most vectors [`push_vectors`] names.
+const VECTORS_NAMED: usize = 6;
+
+/// The vectors `words` sets, in decimal, comma-separated, the first
+/// [`VECTORS_NAMED`] and then `,...` if there are more; `none` if none.
+fn push_vectors(line: &mut Line, words: [u32; 8]) {
+    let mut vectors = vectors_in(words);
+    match vectors.next() {
+        None => {
+            line.push("none");
+        }
+        Some(first) => {
+            line.push_decimal(u64::from(first));
+            for (named, vector) in (1..).zip(vectors) {
+                if named == VECTORS_NAMED {
+                    line.push(",...");
+                    break;
+                }
+                line.push(",").push_decimal(u64::from(vector));
+            }
+        }
+    }
+}
+
 /// `BISMUTH KERNEL TIMER ERROR: ` and what went wrong.
 pub fn timer_error_line(error: TimerError) -> Line {
     let mut line = Line::new("BISMUTH KERNEL TIMER ERROR: ");
+    push_timer_reason(&mut line, error);
+    line
+}
+
+/// What went wrong with the clock or the timer, in words.
+fn push_timer_reason(line: &mut Line, error: TimerError) {
     match error {
         TimerError::HpetTable(_) => {
             line.push("the HPET table is refused");
         }
         TimerError::HpetBase(base) => {
-            line.push("the HPET's base is zero, unaligned or wraps: ")
+            line.push("the HPET's base is zero or unaligned: ")
                 .push_hex(base);
+        }
+        TimerError::HpetTimerOn(timer) => {
+            line.push("the HPET's timer ")
+                .push_decimal(u64::from(timer))
+                .push(" kept its interrupt on");
+        }
+        TimerError::StoppedWaiting(reads) => {
+            line.push("the reference clock stopped: it read the same ")
+                .push_decimal(reads)
+                .push(" times in a row");
+        }
+        TimerError::Backwards { from, to } => {
+            line.push("the reference clock went backwards: from ")
+                .push_hex(from)
+                .push(" to ")
+                .push_hex(to);
+        }
+        TimerError::Disagree { hpet, pit } => {
+            line.push("the HPET and the interval timer disagree: hpet=")
+                .push_decimal(hpet)
+                .push("ns pit=")
+                .push_decimal(pit)
+                .push("ns over the same stretch");
+        }
+        TimerError::TickCount(ticks) => {
+            line.push("no time for ")
+                .push_decimal(ticks)
+                .push(" ticks fits in 64 bits");
         }
         TimerError::HpetPeriod(capabilities) => {
             line.push("the HPET's period is zero or above 100 ns: capabilities=")
@@ -870,13 +1367,14 @@ pub fn timer_error_line(error: TimerError) -> Line {
                 .push_decimal(ticks)
                 .push(" ticks arrived in the time allowed");
         }
-        TimerError::Elapsed(elapsed) => {
+        TimerError::Early { elapsed, least } => {
             line.push("the ticks took ")
                 .push_decimal(elapsed)
-                .push(" us, outside the tolerance");
+                .push(" us, less than the least ")
+                .push_decimal(least)
+                .push(" us");
         }
     }
-    line
 }
 
 #[cfg(test)]
@@ -1082,15 +1580,156 @@ mod tests {
     }
 
     #[test]
-    fn the_hpet_base_must_be_set_aligned_and_not_wrap() {
+    fn the_hpet_base_must_be_set_and_aligned() {
         assert_eq!(check_hpet_base(0xFED0_0000), Ok(()));
-        // The last: its 400h bytes end exactly at 2^64, which wraps.
+        // The last is unaligned, so refused before its 400h bytes, which
+        // would end exactly at 2^64, matter.
         for bad in [0, 0xFED0_0010, 0xFFFF_FFFF_FFFF_FC00] {
             assert_eq!(check_hpet_base(bad), Err(TimerError::HpetBase(bad)));
         }
         // On a page boundary the registers cannot wrap: the last page's end
         // at 2^64 - 0xC00. Past 2^52, the device mapping refuses it.
         assert_eq!(check_hpet_base(0xFFFF_FFFF_FFFF_F000), Ok(()));
+    }
+
+    /// An HPET table of `length` bytes with its base at `base` in address
+    /// space `space`, its checksum right.
+    fn hpet_bytes(length: usize, space: u8, base: u64) -> Vec<u8> {
+        let mut table = vec![0u8; length.max(44)];
+        table[..4].copy_from_slice(b"HPET");
+        table[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        table[8] = 1;
+        table[36..40].copy_from_slice(&0x8086_A201u32.to_le_bytes());
+        table[40] = space;
+        if length >= 52 {
+            table[44..52].copy_from_slice(&base.to_le_bytes());
+        }
+        table.truncate(length);
+        let sum = table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b));
+        table[9] = 0u8.wrapping_sub(sum);
+        table
+    }
+
+    #[test]
+    fn a_malformed_hpet_table_is_refused_with_its_reason() {
+        assert_eq!(hpet_table(&hpet_bytes(56, 0, 0xFED0_0000)), Ok(0xFED0_0000));
+        // Too short, in I/O space, unaligned, zero, a bad checksum.
+        assert_eq!(
+            hpet_table(&hpet_bytes(52, 0, 0xFED0_0000)),
+            Err(TimerError::HpetTable(bismuth_timers::Error::Truncated))
+        );
+        assert_eq!(
+            hpet_table(&hpet_bytes(56, 1, 0xFED0_0000)),
+            Err(TimerError::HpetTable(
+                bismuth_timers::Error::BaseNotInMemory
+            ))
+        );
+        assert_eq!(
+            hpet_table(&hpet_bytes(56, 0, 0xFED0_0400)),
+            Err(TimerError::HpetBase(0xFED0_0400))
+        );
+        assert_eq!(
+            hpet_table(&hpet_bytes(56, 0, 0)),
+            Err(TimerError::HpetBase(0))
+        );
+        let mut damaged = hpet_bytes(56, 0, 0xFED0_0000);
+        damaged[50] ^= 1;
+        assert!(matches!(
+            hpet_table(&damaged),
+            Err(TimerError::HpetTable(bismuth_timers::Error::Table(_)))
+        ));
+        assert_eq!(
+            fallback_line(TimerError::HpetBase(0xFED0_0400)).as_str(),
+            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET's base is zero or \
+             unaligned: 0xfed00400"
+        );
+        assert_eq!(
+            fallback_line(TimerError::HpetTable(bismuth_timers::Error::Truncated)).as_str(),
+            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table is refused"
+        );
+    }
+
+    #[test]
+    fn every_hpet_timer_has_its_interrupt_turned_off_and_nothing_else() {
+        // QEMU's timer 0 as its firmware might leave it: periodic-capable,
+        // 64-bit, routes to inputs 2 and 8 (bits 34 and 40), routed to 2,
+        // level, enabled, periodic.
+        let read = 1 << 34 | 1 << 40 | 0b11_0000 | 2 << 9 | 1 << 3 | 1 << 2 | 1 << 1;
+        assert_eq!(hpet_timer_off(read), read & !(1 << 2));
+        assert!(hpet_timer_is_off(read & !(1 << 2)));
+        assert!(!hpet_timer_is_off(read));
+        // Already off: written back the same.
+        let off = read & !(1 << 2);
+        assert_eq!(hpet_timer_off(off), off);
+        // Message delivery on and enabled, the reserved bits as read.
+        let message = 1 << 15 | 1 << 14 | 1 << 2 | 1 << 31;
+        assert_eq!(hpet_timer_off(message), message & !(1 << 2));
+        // QEMU's timer 0 as it resets, enabled: routes 0x00ff0104, route 0,
+        // which the library refuses; the same bits, the enable cleared.
+        let qemu = 0x00FF_0104_0000_0030 | 1 << 2;
+        let mut refused = bismuth_timers::hpet::TimerConfiguration::decode(qemu);
+        refused.enabled = false;
+        assert!(refused.apply(qemu).is_err());
+        assert_eq!(hpet_timer_off(qemu), 0x00FF_0104_0000_0030);
+        assert!(hpet_timer_is_off(hpet_timer_off(qemu)));
+    }
+
+    #[test]
+    fn the_other_local_entries_follow_the_count_of_entries() {
+        // QEMU's: version 14h, six entries.
+        assert_eq!(
+            other_entries(0x0005_0014),
+            [Some(LVT_PERFORMANCE), Some(LVT_THERMAL), None]
+        );
+        assert_eq!(other_entries(0x0003_0011), [None, None, None]);
+        assert_eq!(other_entries(0x0004_0011), [Some(0x340), None, None]);
+        assert_eq!(
+            other_entries(0x0006_0015),
+            [Some(0x340), Some(0x330), Some(0x2F0)]
+        );
+        assert_eq!(other_entries(0x00FF_0015), other_entries(0x0006_0015));
+        // Masked with its vector and delivery mode kept, status bits off.
+        assert_eq!(masked_entry(0), 0x1_0000);
+        assert_eq!(masked_entry(0x400), 0x1_0400);
+        assert_eq!(masked_entry(0x1_10FE), 0x1_00FE);
+        assert!(reads_back(LVT_THERMAL, 0x1_0000, 0x1_1000));
+        assert!(!reads_back(LVT_PERFORMANCE, 0x1_0400, 0x400));
+        assert!(!reads_back(LVT_CMCI, 0x1_0000, 0));
+    }
+
+    #[test]
+    fn a_vector_in_service_or_requested_stops_the_kernel_and_is_named() {
+        assert_eq!(check_idle([0; 8], [0; 8]), Ok(()));
+        let mut in_service = [0; 8];
+        in_service[1] = 1 << 16;
+        let mut requested = [0; 8];
+        requested[1] = 1 | 1 << 1;
+        requested[7] = 1 << 31;
+        let error = check_idle(in_service, requested);
+        assert_eq!(
+            error,
+            Err(InterruptError::Pending {
+                in_service,
+                requested
+            })
+        );
+        assert!(check_idle([0; 8], requested).is_err());
+        assert!(check_idle(in_service, [0; 8]).is_err());
+        assert_eq!(vectors_in(requested).collect::<Vec<_>>(), [32, 33, 255]);
+        assert_eq!(
+            interrupt_error_line(error.unwrap_err()).as_str(),
+            "BISMUTH KERNEL INTERRUPTS ERROR: before interrupts are on: in-service=48 \
+             requested=32,33,255"
+        );
+        assert_eq!(
+            interrupt_error_line(InterruptError::Pending {
+                in_service: [0; 8],
+                requested: [u32::MAX; 8]
+            })
+            .as_str(),
+            "BISMUTH KERNEL INTERRUPTS ERROR: before interrupts are on: in-service=none \
+             requested=0,1,2,3,4,5,..."
+        );
     }
 
     #[test]
@@ -1102,17 +1741,266 @@ mod tests {
 
     #[test]
     fn tallies_count_through_wraps() {
-        let mut up = Tally::new(Counter::Up64, u64::MAX - 1);
-        assert_eq!(up.advance(3), 5);
+        let mut up = Tally::new(Counter::Up64, 7);
+        assert_eq!(up.advance(12), Ok(5));
         let mut up32 = Tally::new(Counter::Up32, 0xFFFF_FFF0);
-        assert_eq!(up32.advance(0x10), 0x20);
-        assert_eq!(up32.advance(0x30), 0x40);
+        assert_eq!(up32.advance(0x10), Ok(0x20));
+        assert_eq!(up32.advance(0x30), Ok(0x40));
         let mut down = Tally::new(Counter::Down16, 5);
-        assert_eq!(down.advance(1), 4);
+        assert_eq!(down.advance(1), Ok(4));
         // Through the reload: 1, then 0 (65536), then down from 0xFFFF.
-        assert_eq!(down.advance(0), 5);
-        assert_eq!(down.advance(0xFFF0), 21);
-        assert_eq!(down.advance(0xFFF0), 21);
+        assert_eq!(down.advance(0), Ok(5));
+        assert_eq!(down.advance(0xFFF0), Ok(21));
+        assert_eq!(down.advance(0xFFF0), Ok(21));
+    }
+
+    #[test]
+    fn a_clock_that_goes_backwards_or_stops_is_refused() {
+        // A 64-bit counter lower than before, by one or by a lot.
+        let mut up = Tally::new(Counter::Up64, 1000);
+        assert_eq!(up.advance(1001), Ok(1));
+        assert_eq!(
+            up.advance(1000),
+            Err(TimerError::Backwards {
+                from: 1001,
+                to: 1000
+            })
+        );
+        let mut reversed = Tally::new(Counter::Up64, u64::MAX - 100);
+        assert_eq!(
+            reversed.advance(u64::MAX - 200),
+            Err(TimerError::Backwards {
+                from: u64::MAX - 100,
+                to: u64::MAX - 200
+            })
+        );
+        // A 32-bit one: a wrap is a step forward, half the range is not.
+        let mut up32 = Tally::new(Counter::Up32, 0xFFFF_FF00);
+        assert_eq!(up32.advance(0x100), Ok(0x200));
+        assert_eq!(up32.advance(0x8000_00FF), Ok(0x8000_01FF));
+        let mut up32 = Tally::new(Counter::Up32, 0x100);
+        assert_eq!(
+            up32.advance(0xFF),
+            Err(TimerError::Backwards {
+                from: 0x100,
+                to: 0xFF
+            })
+        );
+        // Still: refused at the STALL_READS-th unchanged reading, not
+        // before, and a move starts the count again.
+        for counter in [Counter::Up64, Counter::Up32, Counter::Down16] {
+            let mut still = Tally::new(counter, 5);
+            for _ in 1..STALL_READS {
+                assert_eq!(still.advance(5), Ok(0));
+            }
+            assert_eq!(
+                still.advance(5),
+                Err(TimerError::StoppedWaiting(STALL_READS))
+            );
+            let mut moving = Tally::new(counter, 5);
+            for _ in 1..STALL_READS {
+                assert_eq!(moving.advance(5), Ok(0));
+            }
+            let next = if counter == Counter::Down16 { 4 } else { 6 };
+            assert_eq!(moving.advance(next), Ok(1));
+            for _ in 1..STALL_READS {
+                assert_eq!(moving.advance(next), Ok(1));
+            }
+        }
+        assert_eq!(STALL_READS, ADVANCE_READS);
+    }
+
+    #[test]
+    fn a_wait_returns_the_count_its_condition_saw() {
+        // A clock that moves one tick a read, and a tick counter that goes
+        // up every time it is read, as if a tick landed between any two
+        // reads: the wait must give back the very value its condition saw.
+        let mut clock = 0u64;
+        let mut read = || {
+            clock += 1;
+            clock
+        };
+        let mut count = 0u64;
+        let mut tally = Tally::new(Counter::Up64, read());
+        let (at, seen) = wait(
+            &mut tally,
+            1000,
+            10,
+            &mut read,
+            || {
+                count += 1;
+                Some(count).filter(|&c| c >= 3)
+            },
+            || {},
+        )
+        .expect("wait");
+        assert_eq!((at, seen), (3, Some(3)));
+        // Its time runs out: the ticks by then and no value.
+        let mut tally = Tally::new(Counter::Up64, 0);
+        let mut clock = 0;
+        assert_eq!(
+            wait(
+                &mut tally,
+                5,
+                100,
+                || {
+                    clock += 1;
+                    clock
+                },
+                || None::<u64>,
+                || {}
+            ),
+            Ok((5, None))
+        );
+        // Its turns run out first.
+        let mut tally = Tally::new(Counter::Up64, 0);
+        let mut clock = 0;
+        assert_eq!(
+            wait(
+                &mut tally,
+                1000,
+                7,
+                || {
+                    clock += 1;
+                    clock
+                },
+                || None::<u64>,
+                || {}
+            ),
+            Err(TimerError::SpinLimit(7))
+        );
+    }
+
+    #[test]
+    fn the_ticks_counted_are_those_the_waits_saw() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        // Every read of the counter finds one more tick: a count read again
+        // after the condition would give eleven, and a first read again
+        // would start one late.
+        let mut clock = 0u64;
+        let mut count = 0u64;
+        let (ticks, elapsed) = count_ticks(
+            hpet,
+            Counter::Up64,
+            || {
+                clock += 1000;
+                clock
+            },
+            || {
+                count += 1;
+                count
+            },
+            || {},
+        )
+        .expect("ticks");
+        assert_eq!(ticks, TICKS);
+        // Read 1 before, 2 seen first (one clock read in), then 3 to 12:
+        // ten clock reads of 10 us each.
+        assert_eq!(elapsed, 100_000);
+        // A timer that never fires: the first wait's line, after its time.
+        let mut clock = 0u64;
+        assert_eq!(
+            count_ticks(
+                hpet,
+                Counter::Up64,
+                || {
+                    clock += 100_000;
+                    clock
+                },
+                || 0,
+                || {}
+            ),
+            Err(TimerError::NoTick(FIRST_TICK_WAIT_NS / 1000))
+        );
+        // Ticks that stop three after the first: the second wait's, with
+        // the three.
+        let mut clock = 0u64;
+        let mut count = 0u64;
+        assert_eq!(
+            count_ticks(
+                hpet,
+                Counter::Up64,
+                || {
+                    clock += 1_000_000;
+                    clock
+                },
+                || {
+                    count = (count + 1).min(5);
+                    count
+                },
+                || {}
+            ),
+            Err(TimerError::MissingTicks(3))
+        );
+        // A clock that stops: its own line, not a missing tick.
+        assert_eq!(
+            count_ticks(hpet, Counter::Up64, || 42, || 0, || {}),
+            Err(TimerError::StoppedWaiting(STALL_READS))
+        );
+        // One that runs backwards: its own line too.
+        let mut clock = u64::MAX;
+        assert_eq!(
+            count_ticks(
+                hpet,
+                Counter::Up64,
+                || {
+                    clock -= 1;
+                    clock
+                },
+                || 0,
+                || {}
+            ),
+            Err(TimerError::Backwards {
+                from: u64::MAX - 1,
+                to: u64::MAX - 2
+            })
+        );
+    }
+
+    #[test]
+    fn the_hpet_and_the_interval_timer_must_agree() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        // 10 ms of the HPET bracketing 11,932 interval-timer ticks
+        // (10,000,152 ns): they agree.
+        let agreed = check_clocks(hpet, 999_990, 1_000_010, 11_932, 1).expect("agree");
+        assert_eq!(agreed.attempt, 1);
+        assert_eq!(agreed.hpet, 10_000_000);
+        assert_eq!(agreed.pit, 10_000_152);
+        // The HPET's period stated twice what it is: its 10 ms read as
+        // 20 ms against the interval timer's 10 ms.
+        let doubled = bismuth_timers::hpet::period_rate(20_000_000).expect("rate");
+        assert_eq!(
+            check_clocks(doubled, 999_990, 1_000_010, 11_932, 3),
+            Err(TimerError::Disagree {
+                hpet: 20_000_000,
+                pit: 10_000_152
+            })
+        );
+        // At the tolerance's edges: within 1% under the bracket's low end,
+        // and 1% over its high end, they agree; past them, not (one
+        // interval-timer tick is 838 ns, so the figures keep clear of it).
+        let ticks_for = |ns: u64| {
+            bismuth_timers::pit::RATE
+                .to_ticks(ns, Rounding::Nearest)
+                .expect("ticks")
+        };
+        let exactly = 1_000_000;
+        for (ns, agrees) in [
+            (9_901_000, true),
+            (9_899_000, false),
+            (10_099_000, true),
+            (10_101_000, false),
+        ] {
+            assert_eq!(
+                check_clocks(hpet, exactly, exactly, ticks_for(ns), 1).is_ok(),
+                agrees,
+                "{ns}"
+            );
+        }
+        // A wide bracket, from a delay between readings, is not a
+        // disagreement.
+        assert!(check_clocks(hpet, 900_000, 1_200_000, ticks_for(11_000_000), 2).is_ok());
+        assert_eq!(CHECK_ATTEMPTS, 3);
     }
 
     #[test]
@@ -1158,24 +2046,50 @@ mod tests {
     }
 
     #[test]
-    fn the_ticks_are_held_to_their_time_within_the_tolerance() {
-        assert_eq!(
-            elapsed_bounds(10, 100),
-            (100_000_000, 90_000_000, 110_000_000)
-        );
+    fn the_ticks_are_held_to_their_time_from_below_only() {
+        assert_eq!(elapsed_bounds(10, 100), Ok((100_000_000, 70_000_000)));
         assert_eq!(check_elapsed(10, 100, 100_000_000), Ok(()));
-        assert_eq!(check_elapsed(10, 100, 90_000_000), Ok(()));
-        assert_eq!(check_elapsed(10, 100, 110_000_000), Ok(()));
+        assert_eq!(check_elapsed(10, 100, 70_000_000), Ok(()));
+        assert_eq!(check_elapsed(10, 100, u64::MAX), Ok(()));
         assert_eq!(
-            check_elapsed(10, 100, 89_999_999),
-            Err(TimerError::Elapsed(89_999))
+            check_elapsed(10, 100, 69_999_999),
+            Err(TimerError::Early {
+                elapsed: 69_999,
+                least: 70_000
+            })
+        );
+        // A timer twice as fast as asked: refused.
+        assert!(check_elapsed(10, 100, 50_000_000).is_err());
+        // An absurd tick count: refused, not wrapped or saturated.
+        assert_eq!(
+            elapsed_bounds(u64::MAX / 1000, 100),
+            Err(TimerError::TickCount(u64::MAX / 1000))
         );
         assert_eq!(
-            check_elapsed(10, 100, 110_000_001),
-            Err(TimerError::Elapsed(110_000))
+            check_elapsed(u64::MAX, 100, 0),
+            Err(TimerError::TickCount(u64::MAX))
         );
-        assert_eq!(first_tick_wait(100), 50_000_000);
-        assert_eq!(ticks_wait(10, 100), 200_000_000);
+        assert!(elapsed_bounds(u64::MAX / 1_000_000_000, 1).is_ok());
+        // The waits are seconds, and the slowest fits in the turns allowed
+        // at a fifth of a microsecond a turn.
+        assert_eq!(FIRST_TICK_WAIT_NS, 2_000_000_000);
+        assert_eq!(TICKS_WAIT_NS, 5_000_000_000);
+        // The turns each wait allows, and a turn of 50 ns still fits its
+        // time.
+        assert_eq!(turn_limit(CALIBRATION_NS), 200_000);
+        assert_eq!(turn_limit(FIRST_TICK_WAIT_NS), 40_000_000);
+        assert_eq!(turn_limit(TICKS_WAIT_NS), 100_000_000);
+        assert_eq!(turn_limit(1), 1);
+        for ns in [CALIBRATION_NS, CHECK_NS, FIRST_TICK_WAIT_NS, TICKS_WAIT_NS] {
+            assert!(turn_limit(ns) * LEAST_TURN_NS >= ns);
+        }
+    }
+
+    #[test]
+    fn late_ticks_are_not_refused() {
+        // Under QEMU on a busy host: ten ticks in 155,984 us and 170,007 us.
+        assert!(check_elapsed(10, 100, 155_984_000).is_ok());
+        assert!(check_elapsed(10, 100, 170_007_000).is_ok());
     }
 
     #[test]
@@ -1194,12 +2108,13 @@ mod tests {
             lint1: 0x400,
             error: 0x1_0031,
             status: 0,
+            others: 2,
             returned: 1,
         };
         assert_eq!(
             local_line(&report).as_str(),
             "BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff timer=0x10030 \
-             lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 returned=1"
+             lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2 returned=1"
         );
         let controller = IoController {
             id: 0,
@@ -1210,13 +2125,51 @@ mod tests {
             io_line(&controller, 0x20, 24, 24).as_str(),
             "BISMUTH KERNEL IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20 inputs=24 masked=24"
         );
+        let mut clock = ClockReport {
+            clock: Clock::Hpet(0xFED0_0000),
+            period: 10_000_000,
+            bits: 64,
+            started: true,
+            timers: 3,
+            check: Some(ClockCheck {
+                attempt: 1,
+                hpet: 10_000_012,
+                pit: 10_000_152,
+            }),
+        };
         assert_eq!(
-            clock_line(Clock::Hpet(0xFED0_0000), 10_000_000, 64, true).as_str(),
-            "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1"
+            clock_line(&clock).as_str(),
+            "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+             timers=3 checked=1 hpet=10000012ns pit=10000152ns"
         );
+        clock.check = None;
         assert_eq!(
-            clock_line(Clock::Pit, 0, 0, false).as_str(),
-            "BISMUTH KERNEL CLOCK pit channel=2"
+            clock_line(&clock).as_str(),
+            "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+             timers=3 checked=0"
+        );
+        clock.clock = Clock::Pit;
+        assert_eq!(
+            clock_line(&clock).as_str(),
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0"
+        );
+        // The longest it can be fits.
+        let longest = ClockReport {
+            clock: Clock::Hpet(u64::MAX),
+            period: u32::MAX,
+            bits: 64,
+            started: true,
+            timers: 32,
+            check: Some(ClockCheck {
+                attempt: CHECK_ATTEMPTS,
+                hpet: u64::MAX,
+                pit: u64::MAX,
+            }),
+        };
+        assert!(
+            clock_line(&longest)
+                .as_str()
+                .ends_with("pit=18446744073709551615ns")
         );
         let timer = TimerReport {
             clock: Clock::Hpet(0xFED0_0000),
@@ -1232,9 +2185,58 @@ mod tests {
              ticks=10 elapsed=100012us stack=1234"
         );
         assert_eq!(
-            timer_error_line(TimerError::NoTick(50_000)).as_str(),
-            "BISMUTH KERNEL TIMER ERROR: no tick within 50000 us"
+            timer_error_line(TimerError::NoTick(2_000_000)).as_str(),
+            "BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us"
         );
+        assert_eq!(
+            timer_error_line(TimerError::Disagree {
+                hpet: 20_000_000,
+                pit: 10_000_152
+            })
+            .as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the HPET and the interval timer disagree: \
+             hpet=20000000ns pit=10000152ns over the same stretch"
+        );
+        assert_eq!(
+            timer_error_line(TimerError::StoppedWaiting(100_000)).as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the reference clock stopped: it read the same 100000 \
+             times in a row"
+        );
+        assert_eq!(
+            timer_error_line(TimerError::Backwards { from: 9, to: 8 }).as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the reference clock went backwards: from 0x9 to 0x8"
+        );
+        assert_eq!(
+            timer_error_line(TimerError::Early {
+                elapsed: 50_000,
+                least: 70_000
+            })
+            .as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the ticks took 50000 us, less than the least 70000 us"
+        );
+        assert_eq!(
+            interrupt_error_line(InterruptError::ReturnPathTick).as_str(),
+            "BISMUTH KERNEL INTERRUPTS ERROR: a timer tick did not return as it must"
+        );
+        // The longest timer lines fit too.
+        for error in [
+            TimerError::Backwards {
+                from: u64::MAX,
+                to: u64::MAX,
+            },
+            TimerError::Disagree {
+                hpet: u64::MAX,
+                pit: u64::MAX,
+            },
+            TimerError::HpetTimerOn(31),
+        ] {
+            let line = timer_error_line(error);
+            assert!(
+                line.as_str().len() < crate::acpi::Line::CAPACITY,
+                "{}",
+                line.as_str()
+            );
+        }
         assert_eq!(
             interrupt_error_line(InterruptError::Elsewhere {
                 msr: 0xFEE0_0000,

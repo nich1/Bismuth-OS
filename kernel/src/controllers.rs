@@ -1,15 +1,21 @@
 //! The reads and writes that set up the interrupt controllers, the
 //! reference clock and the local timer, in the order `docs/kernel.md` gives
 //! ("The interrupt controllers", "Calibrating the timer"); what to write,
-//! what must read back and every refusal are decided in `timing`, which
-//! the development machine tests. The registers are reached only through
-//! `device::Registers` and `port`; nothing here maps memory itself (the
-//! caller lends a mapping function).
+//! what must read back, how a wait and the ticks are counted and every
+//! refusal are decided in `timing`, which the development machine tests.
+//! The registers are reached only through `device::Registers` and `port`;
+//! nothing here maps memory itself (the caller lends a mapping function).
 //!
-//! Every wait is a counted loop (`timing::SPIN_LIMIT` turns at most), and
-//! the waits on the timer are also bounded by reference-clock time, so a
-//! timer that never fires or a clock that stops ends in an error line,
-//! never a hang.
+//! Every wait is a counted loop (`timing::turn_limit` turns at most) that
+//! reads the reference clock each turn, refusing a clock that goes
+//! backwards or reads the same `timing::STALL_READS` times in a row; the
+//! waits on the timer are also bounded by reference-clock time, so a timer
+//! that never fires or a clock that stops ends in its own error line, never
+//! a hang.
+//!
+//! The functions that drive a device are `unsafe`: each rests on being
+//! handed the right device, which only the caller, reading the ACPI tables
+//! and mapping what they name, can know.
 
 use bismuth_acpi::Madt;
 use bismuth_apic::{Timer, TimerMode, Vector, io, legacy, local};
@@ -18,7 +24,8 @@ use bismuth_timers::{Rate, Rounding, hpet, pit};
 use crate::device::Registers;
 use crate::space::DeviceError;
 use crate::timing::{
-    self, Clock, Counter, InterruptError, IoController, LocalReport, Tally, TimerError, TimerReport,
+    self, Clock, ClockCheck, ClockReport, Counter, InterruptError, IoController, LocalReport,
+    Tally, TimerError, TimerReport,
 };
 use crate::{cpu, port, vectors};
 
@@ -83,41 +90,70 @@ pub fn mask_legacy() -> Result<(u8, u8), InterruptError> {
 }
 
 /// Writes the local register `offset`.
-fn write(lapic: &Registers, offset: usize, value: u32) -> Result<(), DeviceError> {
-    // SAFETY: `lapic` is the local interrupt controller's mapping, 4 KiB,
-    // and every offset used here is one of its 32-bit registers (SDM vol.
-    // 3A, "Local APIC Register Address Map"), written with a value
-    // `timing` built for it; nothing else drives the controller.
+///
+/// # Safety
+///
+/// `lapic` must be the mapping of this processor's local interrupt
+/// controller's registers, 4 KiB, in xAPIC mode, and `offset` one of its
+/// 32-bit registers that takes `value` with no effect the caller has not
+/// accounted for; nothing else may drive the controller meanwhile.
+unsafe fn write(lapic: &Registers, offset: usize, value: u32) -> Result<(), DeviceError> {
+    // SAFETY: by the contract: `lapic` is the local interrupt controller's
+    // mapping, and `offset` one of its 32-bit registers (SDM vol. 3A,
+    // "Local APIC Register Address Map"), written with a value `timing`
+    // built for it.
     unsafe { lapic.write_u32(offset as u64, value) }
 }
 
 /// Reads the local register `offset`.
-fn read(lapic: &Registers, offset: usize) -> Result<u32, DeviceError> {
-    // SAFETY: as for `write`; reading these registers changes nothing (the
-    // error status is read after the write that latches it, as the SDM
-    // asks: "Error Handling").
+///
+/// # Safety
+///
+/// As for [`write`]; reading the register must change nothing.
+unsafe fn read(lapic: &Registers, offset: usize) -> Result<u32, DeviceError> {
+    // SAFETY: by the contract; the registers read here change nothing when
+    // read (the error status is read after the write that latches it, as
+    // the SDM asks: "Error Handling").
     unsafe { lapic.read_u32(offset as u64) }
 }
 
 /// Sets up this processor's local interrupt controller, mapped at `lapic`,
 /// at `tables` as the MADT `madt` gives it: `CPUID` must report one and
 /// `IA32_APIC_BASE` must agree (`timing::check_apic_base`); then the
-/// writes of `timing::local_writes` in order, each read back; then the
-/// kernel's own `int 255` through the returning path. Interrupts are off.
-pub fn local(lapic: &Registers, madt: &Madt, tables: u64) -> Result<LocalReport, Failure> {
+/// writes of `timing::local_writes` in order, each read back; then each of
+/// the other entries its version register says it has
+/// (`timing::other_entries`) masked and read back; then the kernel's own
+/// `int 255` through the returning path.
+///
+/// # Safety
+///
+/// `lapic` must be the uncached mapping of the local interrupt controller's
+/// 4 KiB of registers at `tables`, the address the ACPI tables give, which
+/// the check of `IA32_APIC_BASE` confirms is this processor's before any
+/// register is written. Interrupts must be off, the interrupt table loaded
+/// with every gate (`takeover`), and nothing else may drive the
+/// controller.
+pub unsafe fn local(lapic: &Registers, madt: &Madt, tables: u64) -> Result<LocalReport, Failure> {
     if !cpu::has_local_apic() {
         return Err(InterruptError::NoLocalApic.into());
     }
     let msr = cpu::apic_base();
     timing::check_apic_base(msr, tables)?;
-    let id = timing::apic_id(read(lapic, local::ID)?);
+    // SAFETY: (this and every `read` and `write` below) by the contract
+    // `lapic` maps this processor's controller, as `check_apic_base` just
+    // found; each offset is a register `timing` names, read or written as
+    // it says.
+    let id = unsafe { read(lapic, local::ID) }?;
+    let id = timing::apic_id(id);
     let lints = timing::lint_entries(madt, id)?;
     let writes = timing::local_writes(lints);
     for (offset, value) in writes {
-        write(lapic, offset, value)?;
+        // SAFETY: as above.
+        unsafe { write(lapic, offset, value) }?;
     }
     for (offset, value) in writes {
-        let found = read(lapic, offset)?;
+        // SAFETY: as above.
+        let found = unsafe { read(lapic, offset) }?;
         if !timing::reads_back(offset, value, found) {
             return Err(InterruptError::ReadBack {
                 offset: offset as u64,
@@ -126,21 +162,69 @@ pub fn local(lapic: &Registers, madt: &Madt, tables: u64) -> Result<LocalReport,
             .into());
         }
     }
-    let status = read(lapic, local::ERROR_STATUS)?;
+    // SAFETY: as above: the version register, read-only.
+    let version = unsafe { read(lapic, local::VERSION) }?;
+    let mut others = 0;
+    for offset in timing::other_entries(version).into_iter().flatten() {
+        // SAFETY: as above: an entry the version register says exists,
+        // written with its own value and the mask bit, so it delivers
+        // nothing.
+        let value = timing::masked_entry(unsafe { read(lapic, offset) }?);
+        // SAFETY: as above.
+        unsafe { write(lapic, offset, value) }?;
+        // SAFETY: as above.
+        let found = unsafe { read(lapic, offset) }?;
+        if !timing::reads_back(offset, value, found) {
+            return Err(InterruptError::ReadBack {
+                offset: offset as u64,
+                read: found,
+            }
+            .into());
+        }
+        others += 1;
+    }
+    // SAFETY: as above.
+    let status = unsafe { read(lapic, local::ERROR_STATUS) }?;
     if !vectors::check_return_path() {
         return Err(InterruptError::ReturnPath.into());
     }
-    Ok(LocalReport {
-        id,
-        msr,
-        spurious: read(lapic, local::SPURIOUS)?,
-        timer: read(lapic, local::LVT_TIMER)?,
-        lint0: read(lapic, local::LVT_LINT0)?,
-        lint1: read(lapic, local::LVT_LINT1)?,
-        error: read(lapic, local::LVT_ERROR)?,
-        status,
-        returned: vectors::spurious(),
-    })
+    // SAFETY: as above, for each of the reads.
+    let report = unsafe {
+        LocalReport {
+            id,
+            msr,
+            spurious: read(lapic, local::SPURIOUS)?,
+            timer: read(lapic, local::LVT_TIMER)?,
+            lint0: read(lapic, local::LVT_LINT0)?,
+            lint1: read(lapic, local::LVT_LINT1)?,
+            error: read(lapic, local::LVT_ERROR)?,
+            status,
+            others,
+            returned: vectors::spurious(),
+        }
+    };
+    Ok(report)
+}
+
+/// Refuses any vector in service or requested at the local controller
+/// (`timing::check_idle`), reading its in-service and request registers.
+///
+/// # Safety
+///
+/// As for [`write`].
+unsafe fn check_idle(lapic: &Registers) -> Result<(), Failure> {
+    let mut in_service = [0u32; 8];
+    let mut requested = [0u32; 8];
+    for (word, (service, request)) in (0..).zip(in_service.iter_mut().zip(&mut requested)) {
+        let at = word * timing::WORD_STRIDE;
+        // SAFETY: by the contract; the in-service and request registers
+        // are read-only, and reading them changes nothing.
+        unsafe {
+            *service = read(lapic, timing::IN_SERVICE + at)?;
+            *request = read(lapic, timing::REQUESTED + at)?;
+        }
+    }
+    Ok(timing::check_idle(in_service, requested)?)
 }
 
 /// What one I/O interrupt controller holds once its inputs are masked.
@@ -159,12 +243,22 @@ pub struct IoReport {
 /// through its select and window registers and masks every input, reading
 /// each low half back (82093AA data sheet, "Register Description"). No
 /// input is routed: nothing needs one yet.
-pub fn io_controller(controller: IoController, map: &mut MapDevice) -> Result<IoReport, Failure> {
+///
+/// # Safety
+///
+/// `controller.address` must be the physical address of an I/O interrupt
+/// controller's registers, as the MADT lists it, and `map` must map a
+/// physical range as uncached device memory and return its registers, as
+/// `device::map` does. Nothing else may drive the controller.
+pub unsafe fn io_controller(
+    controller: IoController,
+    map: &mut MapDevice,
+) -> Result<IoReport, Failure> {
     let registers = map(controller.address, timing::IO_BYTES)?;
     let select = |index: u32| -> Result<(), DeviceError> {
-        // SAFETY: offset 0 of an I/O controller is its select register,
-        // 32 bits, which takes a register index; writing one only chooses
-        // what the window reaches.
+        // SAFETY: by the contract, offset 0 of the mapping is the
+        // controller's select register, 32 bits, which takes a register
+        // index; writing one only chooses what the window reaches.
         unsafe { registers.write_u32(io::SELECT as u64, index) }
     };
     let window_read = |index: u32| -> Result<u32, DeviceError> {
@@ -230,9 +324,53 @@ pub struct Reference {
     pub period: u32,
     /// Whether the kernel started the HPET's counter.
     pub started: bool,
+    /// How many timers the HPET has, each with its interrupt turned off.
+    pub timers: u8,
+    /// The HPET's comparison with the interval timer, if there was one.
+    pub check: Option<ClockCheck>,
+    /// Why the HPET's table was refused, if it was, so that the interval
+    /// timer is used instead.
+    pub fallback: Option<TimerError>,
 }
 
+/// The bytes of the HPET the kernel maps: its general registers and the
+/// registers of as many as 32 timers, at 100h + 20h × N (the library's
+/// `Timer` offsets), so to 500h, past the 400h of `hpet::REGISTERS_SIZE`
+/// that 24 timers fill; still inside the 4 KiB page its base starts.
+const HPET_BYTES: u64 = 0x500;
+
 impl Reference {
+    /// The interval timer's channel 2, as [`start_pit`] leaves it.
+    fn pit() -> Reference {
+        Reference {
+            source: Source::Pit,
+            rate: pit::RATE,
+            counter: Counter::Down16,
+            clock: Clock::Pit,
+            period: 0,
+            started: false,
+            timers: 0,
+            check: None,
+            fallback: None,
+        }
+    }
+
+    /// What the clock line says of it.
+    pub fn report(&self) -> ClockReport {
+        ClockReport {
+            clock: self.clock,
+            period: self.period,
+            bits: match self.counter {
+                Counter::Up64 => 64,
+                Counter::Up32 => 32,
+                Counter::Down16 => 16,
+            },
+            started: self.started,
+            timers: self.timers,
+            check: self.check,
+        }
+    }
+
     /// The counter as it reads now.
     fn read(&self) -> u64 {
         match &self.source {
@@ -245,7 +383,8 @@ impl Reference {
                     // read a 64-bit counter in halves ("Issues related to
                     // 64-bit Timers with 32-bit CPUs"); QEMU's answers
                     // 4-byte reads (`docs/kernel.md`, "Calibrating the
-                    // timer").
+                    // timer"). A refused read gives 0, which the tally
+                    // refuses as a clock gone backwards.
                     unsafe { registers.read_u32(offset as u64) }.unwrap_or(0)
                 };
                 let low = hpet::MAIN_COUNTER;
@@ -290,94 +429,176 @@ impl Reference {
         Err(TimerError::Stopped(timing::ADVANCE_READS))
     }
 
-    /// Waits, a counted loop, until `done` says so or `limit` reference
-    /// ticks have gone by on `tally`, and returns the ticks by then and
-    /// whether `done` said so.
-    fn wait(
-        &self,
-        tally: &mut Tally,
-        limit: u64,
-        mut done: impl FnMut() -> bool,
-    ) -> Result<(u64, bool), TimerError> {
-        for _ in 0..timing::SPIN_LIMIT {
-            let now = tally.advance(self.read());
-            if done() {
-                return Ok((now, true));
-            }
-            if now >= limit {
-                return Ok((now, false));
-            }
-            cpu::spin_hint();
-        }
-        Err(TimerError::SpinLimit(timing::SPIN_LIMIT))
+    /// Waits, a counted loop, until `limit` reference ticks have gone by on
+    /// `tally` (`timing::wait`), and returns the ticks by then.
+    fn wait(&self, tally: &mut Tally, limit: u64) -> Result<u64, TimerError> {
+        let (now, _) = timing::wait(
+            tally,
+            limit,
+            timing::turn_limit(timing::CALIBRATION_NS),
+            || self.read(),
+            || None::<()>,
+            cpu::spin_hint,
+        )?;
+        Ok(now)
     }
 }
 
-/// The reference clock: the HPET the ACPI table `table` (at `at`)
-/// describes, mapped with `map`, its base and period checked and its
-/// counter started if the firmware left it halted; or, with no HPET table,
-/// the interval timer's channel 2, set counting. Either must then be seen
-/// to move.
-pub fn reference(hpet_table: Option<&[u8]>, map: &mut MapDevice) -> Result<Reference, Failure> {
-    let reference = match hpet_table {
-        Some(bytes) => {
-            let table = hpet::Description::read(bytes).map_err(TimerError::HpetTable)?;
-            timing::check_hpet_base(table.base())?;
-            let registers = map(table.base(), hpet::REGISTERS_SIZE as u64)?;
-            let half = |offset: usize| -> Result<u32, DeviceError> {
-                // SAFETY: the capabilities (0h, 4h) and configuration (10h)
-                // registers of the HPET (IA-PC HPET 1.0a, section 2.3),
-                // which a read changes in nothing.
-                unsafe { registers.read_u32(offset as u64) }
-            };
-            let capabilities = u64::from(half(hpet::CAPABILITIES + 4)?) << 32
-                | u64::from(half(hpet::CAPABILITIES)?);
-            let read = hpet::Capabilities::read(capabilities)
-                .map_err(|_| TimerError::HpetPeriod(capabilities))?;
-            let rate =
-                hpet::period_rate(read.period).map_err(|_| TimerError::HpetPeriod(capabilities))?;
-            let configuration = u64::from(half(hpet::CONFIGURATION)?);
-            let mut was = hpet::Configuration::decode(configuration);
-            let started = !was.enabled;
-            if started {
-                // The counter is halted, so it may be written: it is not,
-                // since only differences are used. Setting ENABLE_CNF starts
-                // it; every input a timer could interrupt on is masked.
-                was.enabled = true;
-                let value = was.apply(configuration) as u32;
-                // SAFETY: the low half of the general configuration
-                // register, with ENABLE_CNF set and LEG_RT_CNF and the
-                // reserved bits as read: it starts the main counter.
-                unsafe { registers.write_u32(hpet::CONFIGURATION as u64, value) }?;
-            }
-            let counter = if read.counter_64bit {
-                Counter::Up64
-            } else {
-                Counter::Up32
-            };
-            Reference {
-                clock: Clock::Hpet(table.base()),
-                source: Source::Hpet(registers, read.counter_64bit),
-                rate,
-                counter,
-                period: read.period,
-                started,
-            }
-        }
+/// The reference clock: the HPET the ACPI table `hpet_table` describes,
+/// mapped with `map`, its timers' interrupts turned off, its period
+/// checked and its counter started if the firmware left it halted, then
+/// checked against the interval timer if that moves; or, with no HPET
+/// table or a malformed one (said in `fallback`), the interval timer's
+/// channel 2, set counting. Either must then be seen to move.
+///
+/// # Safety
+///
+/// `hpet_table`, if given, must be the firmware's HPET table, so that the
+/// base it gives, once checked, is the HPET's registers; `map` must map a
+/// physical range as uncached device memory and return its registers, as
+/// `device::map` does. The interval timer's channel 2 and port 61h must
+/// belong to nothing else (they drive only the speaker), and nothing else
+/// may drive the HPET. Interrupts must be off.
+pub unsafe fn reference(
+    hpet_table: Option<&[u8]>,
+    map: &mut MapDevice,
+) -> Result<Reference, Failure> {
+    let (base, fallback) = match hpet_table.map(timing::hpet_table) {
+        Some(Ok(base)) => (Some(base), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
+    let mut reference = match base {
+        // SAFETY: by the contract, `base` comes from the firmware's HPET
+        // table, checked, and `map` maps device memory.
+        Some(base) => unsafe { hpet_reference(base, map) }?,
         None => {
             start_pit();
-            Reference {
-                source: Source::Pit,
-                rate: pit::RATE,
-                counter: Counter::Down16,
-                clock: Clock::Pit,
-                period: 0,
-                started: false,
-            }
+            Reference::pit()
         }
     };
+    reference.fallback = fallback;
     reference.check_moves()?;
+    if let Source::Hpet(..) = reference.source {
+        reference.check = compare(&reference)?;
+    }
     Ok(reference)
+}
+
+/// The HPET at `base`: mapped with `map`, its capabilities read and its
+/// period checked, every timer's interrupt turned off, and its counter
+/// started if it was halted.
+///
+/// # Safety
+///
+/// `base` must be the physical address of the HPET's registers, and `map`
+/// as for [`reference`]; nothing else may drive the HPET.
+unsafe fn hpet_reference(base: u64, map: &mut MapDevice) -> Result<Reference, Failure> {
+    let registers = map(base, HPET_BYTES)?;
+    let half = |offset: usize| -> Result<u32, DeviceError> {
+        // SAFETY: by the contract, the mapping is the HPET's; the offsets
+        // read here are its capabilities (0h, 4h) and configuration (10h)
+        // registers and its timers' configuration and capability registers
+        // (IA-PC HPET 1.0a, section 2.3), which a read changes in nothing.
+        unsafe { registers.read_u32(offset as u64) }
+    };
+    let whole = |offset: usize| -> Result<u64, DeviceError> {
+        Ok(u64::from(half(offset + 4)?) << 32 | u64::from(half(offset)?))
+    };
+    let capabilities = whole(hpet::CAPABILITIES)?;
+    let read =
+        hpet::Capabilities::read(capabilities).map_err(|_| TimerError::HpetPeriod(capabilities))?;
+    let rate = hpet::period_rate(read.period).map_err(|_| TimerError::HpetPeriod(capabilities))?;
+    // Every timer's interrupt off before the counter can run, so that none
+    // the firmware left enabled can fire: a timer set for message delivery
+    // reaches the processor without passing an I/O controller input.
+    for number in 0..read.timers() {
+        let timer = read
+            .timer(number)
+            .map_err(|_| TimerError::HpetTimerOn(number))?;
+        let at = timer.configuration();
+        let value = timing::hpet_timer_off(whole(at)?);
+        // SAFETY: the low half of the timer's configuration and capability
+        // register, which holds every writable bit, written with what was
+        // read but the interrupt enable: it only stops the timer
+        // interrupting.
+        unsafe { registers.write_u32(at as u64, value as u32) }?;
+        if !timing::hpet_timer_is_off(u64::from(half(at)?)) {
+            return Err(TimerError::HpetTimerOn(number).into());
+        }
+    }
+    let configuration = u64::from(half(hpet::CONFIGURATION)?);
+    let mut was = hpet::Configuration::decode(configuration);
+    let started = !was.enabled;
+    if started {
+        // The counter is halted, so it may be written: it is not, since
+        // only differences are used. Setting ENABLE_CNF starts it; no timer
+        // can interrupt, each one's enable being clear.
+        was.enabled = true;
+        let value = was.apply(configuration) as u32;
+        // SAFETY: the low half of the general configuration register, with
+        // ENABLE_CNF set and LEG_RT_CNF and the reserved bits as read: it
+        // starts the main counter.
+        unsafe { registers.write_u32(hpet::CONFIGURATION as u64, value) }?;
+    }
+    let counter = if read.counter_64bit {
+        Counter::Up64
+    } else {
+        Counter::Up32
+    };
+    Ok(Reference {
+        clock: Clock::Hpet(base),
+        source: Source::Hpet(registers, read.counter_64bit),
+        rate,
+        counter,
+        period: read.period,
+        started,
+        timers: read.timers(),
+        check: None,
+        fallback: None,
+    })
+}
+
+/// Counts the interval timer's channel 2 against the HPET `hpet` over
+/// `timing::CHECK_NS` of the HPET, each of its readings bracketed by two of
+/// the HPET's, up to `timing::CHECK_ATTEMPTS` times until they agree
+/// (`timing::check_clocks`). `None` if the interval timer does not move:
+/// there is nothing to check against.
+fn compare(hpet: &Reference) -> Result<Option<ClockCheck>, TimerError> {
+    start_pit();
+    let pit = Reference::pit();
+    if pit.check_moves().is_err() {
+        return Ok(None);
+    }
+    let stretch = hpet
+        .rate
+        .to_ticks(timing::CHECK_NS, Rounding::Up)
+        .map_err(|_| TimerError::Rate(0))?;
+    let turns = timing::turn_limit(timing::CHECK_NS);
+    let mut last = TimerError::SpinLimit(turns);
+    for attempt in 1..=timing::CHECK_ATTEMPTS {
+        let mut hpet_tally = Tally::new(hpet.counter, hpet.read());
+        let mut pit_tally = Tally::new(pit.counter, pit.read());
+        let start_after = hpet_tally.advance(hpet.read())?;
+        let target = start_after.saturating_add(stretch);
+        let mut found = None;
+        for _ in 0..turns {
+            let before = hpet_tally.advance(hpet.read())?;
+            let pit_ticks = pit_tally.advance(pit.read())?;
+            let after = hpet_tally.advance(hpet.read())?;
+            if before >= target {
+                found = Some((before - start_after, after, pit_ticks));
+                break;
+            }
+            cpu::spin_hint();
+        }
+        let (low, high, pit_ticks) = found.ok_or(TimerError::SpinLimit(turns))?;
+        match timing::check_clocks(hpet.rate, low, high, pit_ticks, attempt) {
+            Ok(check) => return Ok(Some(check)),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 /// Sets the interval timer's channel 2 counting down from 65536 over and
@@ -405,24 +626,45 @@ fn start_pit() {
     }
 }
 
-/// Measures the local timer, left one-shot and masked by [`local`],
+/// Refuses any vector in service or requested at the local controller,
+/// then measures the local timer, left one-shot and masked by [`local`],
 /// against `reference`, then lets `timing::TICKS` periodic ticks arrive at
-/// `timing::ASKED_HZ` with interrupts on, turns them off and stops the
-/// timer, and checks the ticks' time. With `masked` the timer's entry is
-/// left masked for the ticks, for the boot test of the bounded wait.
-pub fn calibrate_and_tick(
+/// `timing::ASKED_HZ` with interrupts on (`timing::count_ticks`), takes one
+/// more with every register holding a known value
+/// (`vectors::check_tick_return`), turns interrupts off and stops the
+/// timer, and checks the ticks were not early. With `masked` the timer's
+/// entry is left masked for the ticks, for the boot test of the bounded
+/// wait.
+///
+/// # Safety
+///
+/// `lapic` must be the mapping [`local`] set up, after it succeeded, and
+/// `reference` the clock [`reference`] gave. Interrupts must be off, and
+/// every maskable source but the local timer masked: the legacy
+/// controllers, every I/O controller input ([`io_controller`]), LINT0, the
+/// error entry and the other entries ([`local`]), and the HPET's timers
+/// ([`reference`]); each gate must lead to its stub (`takeover`).
+pub unsafe fn calibrate_and_tick(
     lapic: &Registers,
     reference: &Reference,
     masked: bool,
 ) -> Result<TimerReport, Failure> {
+    // SAFETY: (this and every `read` and `write` below) by the contract
+    // `lapic` is this processor's local controller, set up, and each
+    // offset is a register `timing` names.
+    let idle = unsafe { check_idle(lapic) };
+    idle?;
     let stretch = timing::calibration_ticks(reference.rate)?;
     let mut tally = Tally::new(reference.counter, reference.read());
-    write(lapic, local::TIMER_INITIAL_COUNT, timing::CALIBRATION_COUNT)?;
-    let start_after = tally.advance(reference.read());
-    let (end_before, _) = reference.wait(&mut tally, stretch, || false)?;
-    let current = read(lapic, local::TIMER_CURRENT_COUNT)?;
-    let end_after = tally.advance(reference.read());
-    write(lapic, local::TIMER_INITIAL_COUNT, 0)?;
+    // SAFETY: as above.
+    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, timing::CALIBRATION_COUNT) }?;
+    let start_after = tally.advance(reference.read())?;
+    let end_before = reference.wait(&mut tally, stretch)?;
+    // SAFETY: as above.
+    let current = unsafe { read(lapic, local::TIMER_CURRENT_COUNT) }?;
+    let end_after = tally.advance(reference.read())?;
+    // SAFETY: as above.
+    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, 0) }?;
     let ticks = timing::between_middles(start_after, end_before, end_after);
     let rate = timing::calibrated_rate(current, ticks, reference.rate)?;
     let count = timing::periodic_count(rate, timing::ASKED_HZ)?;
@@ -434,14 +676,36 @@ pub fn calibrate_and_tick(
         mode: TimerMode::Periodic,
         masked,
     };
-    write(lapic, local::LVT_TIMER, entry.encode())?;
-    write(lapic, local::TIMER_INITIAL_COUNT, count)?;
-    let ticked = tick(reference);
+    // SAFETY: as above.
+    unsafe { write(lapic, local::LVT_TIMER, entry.encode()) }?;
+    // SAFETY: as above.
+    unsafe { write(lapic, local::TIMER_INITIAL_COUNT, count) }?;
+    // SAFETY: every gate leads to a stub that is safe to enter at any
+    // instruction (the returning ones restore what they change; the others
+    // report and stop), and by the contract the only maskable source that
+    // can deliver is the local timer, on its vector, whose handler touches
+    // only atomics and the end-of-interrupt register armed above; nothing
+    // was in service or requested.
+    unsafe { cpu::enable_interrupts() };
+    let ticked = timing::count_ticks(
+        reference.rate,
+        reference.counter,
+        || reference.read(),
+        vectors::ticks,
+        cpu::spin_hint,
+    );
+    // Only once the ticks came, so the timer is known to fire and `hlt`
+    // is woken.
+    let returned = ticked.is_ok() && vectors::check_tick_return();
     // Off again whatever happened, and the timer stopped, before anything
     // is reported.
     cpu::disable_interrupts();
-    stop(lapic)?;
+    // SAFETY: as above.
+    unsafe { stop(lapic) }?;
     let (ticks, elapsed) = ticked?;
+    if !returned {
+        return Err(InterruptError::ReturnPathTick.into());
+    }
     timing::check_elapsed(ticks, timing::ASKED_HZ, elapsed)?;
     Ok(TimerReport {
         clock: reference.clock,
@@ -453,76 +717,46 @@ pub fn calibrate_and_tick(
     })
 }
 
-/// With the periodic timer started: interrupts on, the first tick awaited
-/// for at most `timing::first_tick_wait`, then `timing::TICKS` more for at
-/// most `timing::ticks_wait`. Returns the ticks counted from the first and
-/// their time in nanoseconds by the reference clock. Interrupts are left
-/// on; the caller turns them off.
-fn tick(reference: &Reference) -> Result<(u64, u64), TimerError> {
-    let to_ticks = |ns: u64| {
-        reference
-            .rate
-            .to_ticks(ns, Rounding::Up)
-            .unwrap_or(u64::MAX)
-    };
-    let first_wait = timing::first_tick_wait(timing::ASKED_HZ);
-    let all_wait = timing::ticks_wait(timing::TICKS, timing::ASKED_HZ);
-    let mut tally = Tally::new(reference.counter, reference.read());
-    let before = vectors::ticks();
-    // SAFETY: every gate leads to a stub that is safe to enter at any
-    // instruction (the returning ones restore what they change; the others
-    // report and stop), and the only maskable source that can deliver is
-    // the local timer, on its vector, whose handler touches only atomics
-    // and the end-of-interrupt register armed above. The legacy
-    // controllers, the I/O controllers' inputs, LINT0 and the error entry
-    // are masked.
-    unsafe { cpu::enable_interrupts() };
-    let (first_at, came) = reference.wait(&mut tally, to_ticks(first_wait), || {
-        vectors::ticks() > before
-    })?;
-    if !came {
-        return Err(TimerError::NoTick(first_wait / 1000));
-    }
-    let first = vectors::ticks();
-    let (last_at, came) = reference.wait(
-        &mut tally,
-        first_at.saturating_add(to_ticks(all_wait)),
-        || vectors::ticks() >= first + timing::TICKS,
-    )?;
-    let ticks = vectors::ticks() - first;
-    if !came {
-        return Err(TimerError::MissingTicks(ticks));
-    }
-    let elapsed = reference
-        .rate
-        .to_nanoseconds(last_at - first_at, Rounding::Nearest)
-        .unwrap_or(u64::MAX);
-    Ok((ticks, elapsed))
-}
-
 /// Masks the timer's entry and stops it.
-fn stop(lapic: &Registers) -> Result<(), DeviceError> {
+///
+/// # Safety
+///
+/// As for [`write`].
+unsafe fn stop(lapic: &Registers) -> Result<(), DeviceError> {
     let entry = Timer {
         vector: Vector::new(timing::TIMER_VECTOR).unwrap_or(Vector::SPURIOUS),
         mode: TimerMode::OneShot,
         masked: true,
     };
-    write(lapic, local::LVT_TIMER, entry.encode())?;
-    write(lapic, local::TIMER_INITIAL_COUNT, 0)
+    // SAFETY: by the contract: the timer's entry, masked, then its initial
+    // count 0, which stops it.
+    unsafe {
+        write(lapic, local::LVT_TIMER, entry.encode())?;
+        write(lapic, local::TIMER_INITIAL_COUNT, 0)
+    }
 }
 
 /// Starts the periodic timer again with `count` and turns interrupts on,
 /// for the boot test's fault taken with interrupts on.
-pub fn leave_running(lapic: &Registers, count: u32) -> Result<(), DeviceError> {
+///
+/// # Safety
+///
+/// As for [`calibrate_and_tick`], after it succeeded: `lapic` is the
+/// controller it ticked, with the end-of-interrupt register armed, and
+/// every other maskable source is still masked.
+pub unsafe fn leave_running(lapic: &Registers, count: u32) -> Result<(), DeviceError> {
     let entry = Timer {
         vector: Vector::new(timing::TIMER_VECTOR).unwrap_or(Vector::SPURIOUS),
         mode: TimerMode::Periodic,
         masked: false,
     };
-    write(lapic, local::LVT_TIMER, entry.encode())?;
-    write(lapic, local::TIMER_INITIAL_COUNT, count)?;
-    // SAFETY: as in `tick`: the timer's handler is armed and every other
-    // maskable source is masked.
+    // SAFETY: by the contract, the timer's entry and initial count.
+    unsafe {
+        write(lapic, local::LVT_TIMER, entry.encode())?;
+        write(lapic, local::TIMER_INITIAL_COUNT, count)?;
+    }
+    // SAFETY: as in `calibrate_and_tick`: the timer's handler is armed and
+    // every other maskable source is masked.
     unsafe { cpu::enable_interrupts() };
     Ok(())
 }

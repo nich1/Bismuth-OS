@@ -702,7 +702,13 @@ fn start_timer(
         None
     };
     print_line(serial, &timing::pic_line(masks));
-    match controllers::local(lapic, &tables.madt, tables.summary.local) {
+    // SAFETY: `lapic` is the mapping `map_lapic` made of the address the
+    // ACPI tables give for the local controller, which `local` checks
+    // against `IA32_APIC_BASE` before writing anything; interrupts are off
+    // (the entry check refused them on, and nothing has turned them on),
+    // the kernel's interrupt table is loaded (`takeover::run`), and nothing
+    // else in the kernel drives the controller.
+    match unsafe { controllers::local(lapic, &tables.madt, tables.summary.local) } {
         Ok(report) => print_line(serial, &timing::local_line(&report)),
         Err(failure) => fail(failure),
     }
@@ -710,7 +716,10 @@ fn start_timer(
         map_checked(memory, root, area, physical, start, length).map(|(registers, _)| registers)
     };
     for controller in timing::io_controllers(&tables.madt) {
-        match controllers::io_controller(controller, &mut map) {
+        // SAFETY: the address is one the MADT lists for an I/O interrupt
+        // controller, and `map` is `map_checked`, which maps it as an
+        // uncached device and checks the mapping; nothing else drives it.
+        match unsafe { controllers::io_controller(controller, &mut map) } {
             Ok(io) => print_line(
                 serial,
                 &timing::io_line(&io.controller, io.version, io.inputs, io.masked),
@@ -718,33 +727,43 @@ fn start_timer(
             Err(failure) => fail(failure),
         }
     }
-    let reference = match controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) {
-        Ok(reference) => reference,
-        Err(failure) => fail(failure),
-    };
-    let bits = match reference.counter {
-        timing::Counter::Up64 => 64,
-        timing::Counter::Up32 => 32,
-        timing::Counter::Down16 => 16,
-    };
-    print_line(
-        serial,
-        &timing::clock_line(reference.clock, reference.period, bits, reference.started),
-    );
+    // SAFETY: the bytes are the firmware's HPET table as the ACPI reading
+    // found it, so its base, once checked, is the HPET's; `map` is
+    // `map_checked`, as above; nothing else in the kernel drives the HPET
+    // or the interval timer's channel 2 and port 61h; interrupts are off.
+    let reference =
+        match unsafe { controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) } {
+            Ok(reference) => reference,
+            Err(failure) => fail(failure),
+        };
+    if let Some(reason) = reference.fallback {
+        print_line(serial, &timing::fallback_line(reason));
+    }
+    print_line(serial, &timing::clock_line(&reference.report()));
     // How deep the calibration and the ticks take the stack, interrupt
     // frames included: interrupts are off here, so nothing is below the
     // stack pointer when it is marked.
     cpu::mark_stack();
-    let ticked = controllers::calibrate_and_tick(lapic, &reference, cfg!(feature = "timer-masked"));
+    // SAFETY: `lapic` is the controller `local` set up, `reference` the
+    // clock `reference` gave; interrupts are off, and every other maskable
+    // source is masked: the legacy controllers (or there are none), every
+    // I/O controller's inputs, LINT0 (unless an NMI entry names it), the
+    // error and other local entries, and the HPET's timers.
+    let ticked = unsafe {
+        controllers::calibrate_and_tick(lapic, &reference, cfg!(feature = "timer-masked"))
+    };
     let stack = cpu::stack_used();
     match ticked {
         Ok(mut report) => {
             report.stack = stack;
             print_line(serial, &timing::timer_line(&report));
-            if cfg!(feature = "fault-interrupts-on")
-                && let Err(error) = controllers::leave_running(lapic, report.count)
-            {
-                device_failed(serial, error);
+            if cfg!(feature = "fault-interrupts-on") {
+                // SAFETY: after `calibrate_and_tick` succeeded on `lapic`,
+                // with every other source still masked.
+                let left = unsafe { controllers::leave_running(lapic, report.count) };
+                if let Err(error) = left {
+                    device_failed(serial, error);
+                }
             }
         }
         Err(failure) => fail(failure),
@@ -832,13 +851,17 @@ impl frames::FrameMemory for LeakMemory<'_> {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // Interrupts off first, so no tick lands while the line is printed.
+    cpu::disable_interrupts();
     serial::Com1::init().write_str(PANIC_MESSAGE);
     stop_failed()
 }
 
-/// Stops after a failure: with `qemu-exit`, QEMU exits with the kernel's
-/// failure code.
+/// Stops after a failure, interrupts turned off first so that the halt
+/// lasts instead of waking for every tick: with `qemu-exit`, QEMU exits
+/// with the kernel's failure code.
 fn stop_failed() -> ! {
+    cpu::disable_interrupts();
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_FAILURE);
     cpu::halt_forever()

@@ -853,10 +853,11 @@ const PIC_LINE: &str = "BISMUTH KERNEL PIC base=0x20 masks=0xff,0xff";
 /// vector 255 with the software enable; the timer on vector 48, one-shot
 /// and masked; LINT0 ExtINT, masked; LINT1 the NMI QEMU's MADT puts there,
 /// edge and active high; the error entry on vector 49, masked; no error;
-/// and the kernel's own `int 255` come back once through the returning
-/// path.
+/// the two other entries QEMU's six-entry controller has (performance
+/// counters, thermal sensor) masked; and the kernel's own `int 255` come
+/// back once through the returning path.
 const LAPIC_LINE: &str = "BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff timer=0x10030 \
-                          lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 returned=1";
+                          lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2 returned=1";
 
 /// QEMU's one I/O interrupt controller: at its usual address, for global
 /// interrupts from 0, version 20h with 24 inputs, as QEMU's reads, every
@@ -874,9 +875,9 @@ enum Reference {
 }
 
 /// The rate QEMU's local timer counts at with the kernel's divisor of 16,
-/// as the kernel measured it: from 62 526 798 to 63 172 539 Hz in about 65 boots
-/// on the development machine, some under load (`docs/kernel.md`,
-/// "Calibrating the timer"), against a nominal 1 GHz divided by 16.
+/// against a nominal 1 GHz divided by 16; the measured rates are in
+/// `docs/kernel.md`, "Calibrating the timer" (up to 63,372,147 Hz, 1.4%
+/// above it).
 const QEMU_TIMER_HZ: u64 = 62_500_000;
 /// How far the measured rate may be from it, in percent either way.
 const TIMER_RATE_PERCENT: u64 = 5;
@@ -884,10 +885,19 @@ const TIMER_RATE_PERCENT: u64 = 5;
 /// arrive (`kernel/src/timing.rs`).
 const TIMER_ASKED_HZ: u64 = 100;
 const TIMER_TICKS: u64 = 10;
-/// How far their time may be from `TIMER_TICKS` periods, in percent
-/// either way: the kernel's own tolerance, which it refuses beyond with an
-/// error line. Measured from 99 185 to 101 456 microseconds for 100 000.
-const TIMER_ELAPSED_PERCENT: u64 = 10;
+/// The least their time may be, in percent of `TIMER_TICKS` periods: the
+/// kernel's own floor, below which it refuses with an error line.
+const TIMER_LEAST_PERCENT: u64 = 70;
+/// The most their time may be, in microseconds: 2 s, twenty times their
+/// 100 ms. Under QEMU without acceleration the ticks arrive when the host
+/// gets round to them, so this is only there to catch a figure gone wild;
+/// a loaded host has been seen to stretch them to 170 ms.
+const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
+/// The HPET's and the interval timer's times over the kernel's comparison
+/// of the two, in nanoseconds: at least the stretch's 10 ms, at most 1 s,
+/// however long a loaded host makes it last (`docs/kernel.md`,
+/// "Calibrating the timer").
+const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
 /// proof's figure is: 6720 measured in the debug kernel.
@@ -895,28 +905,40 @@ const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
 /// usual address with QEMU's 10 ns period, a 64-bit counter and its
-/// counter started by the kernel, since QEMU's firmware leaves it halted;
-/// or the interval timer. Then the timer's measured rate and its periodic
-/// count held to the rate above, the rate asked and exactly the ticks
-/// asked, their time held to theirs, and the stack.
+/// counter started by the kernel, since QEMU's firmware leaves it halted,
+/// its three timers' interrupts turned off, and checked against the
+/// interval timer within the kernel's attempts; or the interval timer,
+/// with nothing to check it against. Then the timer's measured rate and
+/// its periodic count held to the rate above, the rate asked and exactly
+/// the ticks asked, their time held from below to the kernel's floor and
+/// from above only loosely, and the stack.
 fn timer_lines(reference: Reference) -> [String; 5] {
+    let (least_ns, most_ns) = CLOCK_CHECK_NS;
     let (clock, name) = match reference {
         Reference::Hpet => (
-            "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1",
+            format!(
+                "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+                 timers=3 checked=[1..=3] hpet=[{least_ns}..={most_ns}]ns \
+                 pit=[{least_ns}..={most_ns}]ns"
+            ),
             "hpet",
         ),
-        Reference::Pit => ("BISMUTH KERNEL CLOCK pit channel=2", "pit"),
+        Reference::Pit => (
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0".to_string(),
+            "pit",
+        ),
     };
     let within =
         |value: u64, percent: u64| (value - value / 100 * percent, value + value / 100 * percent);
     let (low, high) = within(QEMU_TIMER_HZ, TIMER_RATE_PERCENT);
     let exact = TIMER_TICKS * 1_000_000 / TIMER_ASKED_HZ;
-    let (shortest, longest) = within(exact, TIMER_ELAPSED_PERCENT);
+    let shortest = exact / 100 * TIMER_LEAST_PERCENT;
+    let longest = TIMER_ELAPSED_MOST_US;
     [
         PIC_LINE.to_string(),
         LAPIC_LINE.to_string(),
         IOAPIC_LINE.to_string(),
-        clock.to_string(),
+        clock,
         format!(
             "BISMUTH KERNEL TIMER clock={name} lapic=[{low}..={high}] divide=16 \
              asked={TIMER_ASKED_HZ} count=[{}..={}] ticks={TIMER_TICKS} \
@@ -2084,12 +2106,12 @@ fn no_clock_scenario(kernel: &[u8]) -> Result<Scenario> {
 
 /// The kernel file built with its `timer-masked` feature, `masked`, which
 /// leaves the timer's entry masked for the ticks: its wait for the first
-/// tick ends after five periods, 50 ms by the HPET, with its own line.
+/// tick ends after 2 s by the HPET, with its own line.
 fn timer_masked_scenario(masked: &[u8]) -> Result<Scenario> {
     timer_error_scenario(
         "timer-masked",
         masked,
-        "BISMUTH KERNEL TIMER ERROR: no tick within 50000 us",
+        "BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us",
     )
 }
 
@@ -2948,16 +2970,16 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
+        CLOCK_CHECK_NS, Reference, TIMER_ASKED_HZ, TIMER_ELAPSED_MOST_US, TIMER_LEAST_PERCENT,
+        TIMER_TICKS, no_clock_scenario, no_hpet_scenario, timer_lines, timer_masked_scenario,
+    };
+    use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
         Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
         damaged_handoff_scenario, damaged_map_scenario, describe_kernel, fault_scenario, get_u64,
         locate_qemu, moved_map_scenario, no_room_scenario, page_images, panic_scenario,
         paths_in_markdown, placed_line, processors_scenario, remap_config, run_steps, scenarios,
         set_u64, split_kernel, started_on, with_acpi, with_frames,
-    };
-    use super::{
-        Reference, TIMER_ASKED_HZ, TIMER_ELAPSED_PERCENT, TIMER_TICKS, no_clock_scenario,
-        no_hpet_scenario, timer_lines, timer_masked_scenario,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -3568,7 +3590,7 @@ mod tests {
             assert_eq!(
                 scenario.lines[18],
                 "BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff timer=0x10030 \
-                 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 returned=1"
+                 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2 returned=1"
             );
             assert_eq!(
                 scenario.lines[19],
@@ -3577,12 +3599,14 @@ mod tests {
             );
             assert_eq!(
                 scenario.lines[20],
-                "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1"
+                "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+                 timers=3 checked=[1..=3] hpet=[9900000..=1000000000]ns \
+                 pit=[9900000..=1000000000]ns"
             );
             assert_eq!(
                 scenario.lines[21],
                 "BISMUTH KERNEL TIMER clock=hpet lapic=[59375000..=65625000] divide=16 \
-                 asked=100 count=[593750..=656250] ticks=10 elapsed=[90000..=110000]us \
+                 asked=100 count=[593750..=656250] ticks=10 elapsed=[70000..=2000000]us \
                  stack=[1..=16384]"
             );
             assert_eq!(scenario.lines[22], "BISMUTH KERNEL OK");
@@ -3700,12 +3724,18 @@ mod tests {
         // The expected lines are worked out from the kernel's own figures.
         assert_eq!(TIMER_ASKED_HZ, timing::ASKED_HZ);
         assert_eq!(TIMER_TICKS, timing::TICKS);
-        assert_eq!(TIMER_ELAPSED_PERCENT, timing::TOLERANCE_PERCENT);
-        let (_, least, most) = timing::elapsed_bounds(timing::TICKS, timing::ASKED_HZ);
+        assert_eq!(TIMER_LEAST_PERCENT, timing::LEAST_PERCENT);
+        let (_, least) = timing::elapsed_bounds(timing::TICKS, timing::ASKED_HZ).expect("bounds");
+        // The boot test's most is well inside the kernel's own wait.
+        const { assert!(TIMER_ELAPSED_MOST_US * 1000 < timing::TICKS_WAIT_NS) };
+        const { assert!(CLOCK_CHECK_NS.0 < timing::CHECK_NS) };
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
         assert!(
-            normal.lines[21].contains(&format!("elapsed=[{}..={}]us", least / 1000, most / 1000)),
+            normal.lines[21].contains(&format!(
+                "elapsed=[{}..={TIMER_ELAPSED_MOST_US}]us",
+                least / 1000
+            )),
             "{}",
             normal.lines[21]
         );
@@ -3715,7 +3745,10 @@ mod tests {
         assert_eq!(no_hpet.machine, Some("hpet=off"));
         assert_eq!(no_hpet.lines.len(), normal.lines.len());
         assert_eq!(no_hpet.lines[..20], normal.lines[..20]);
-        assert_eq!(no_hpet.lines[20], "BISMUTH KERNEL CLOCK pit channel=2");
+        assert_eq!(
+            no_hpet.lines[20],
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0"
+        );
         assert_eq!(
             no_hpet.lines[21],
             normal.lines[21].replacen("clock=hpet", "clock=pit", 1)
@@ -3733,7 +3766,7 @@ mod tests {
         assert_eq!(no_clock.exit_code, 67);
         assert_eq!(no_clock.absent, ["BISMUTH KERNEL OK"]);
         // A timer left masked: up to the clock line, then the bounded wait's
-        // end, after five periods.
+        // end, after 2 s.
         let masked = timer_masked_scenario(&kernel).expect("scenario");
         assert_eq!(masked.machine, None);
         assert_eq!(masked.lines[..21], normal.lines[..21]);
@@ -3741,7 +3774,7 @@ mod tests {
             masked.lines[21..],
             [format!(
                 "BISMUTH KERNEL TIMER ERROR: no tick within {} us",
-                timing::first_tick_wait(timing::ASKED_HZ) / 1000
+                timing::FIRST_TICK_WAIT_NS / 1000
             )]
         );
         assert_eq!(masked.exit_code, 67);

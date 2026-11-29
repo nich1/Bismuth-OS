@@ -824,17 +824,25 @@ then the interrupt controllers' and the timer's lines (`docs/kernel.md`,
 "The interrupt controllers" and "Calibrating the timer"): `BISMUTH KERNEL
 PIC base=0x20 masks=0xff,0xff`; `BISMUTH KERNEL LAPIC id=0
 msr=0xfee00900 spurious=0x1ff timer=0x10030 lint0=0x10700 lint1=0x400
-error=0x10031 esr=0x0 returned=1`, exactly, as QEMU's controller reads
-back; `BISMUTH KERNEL IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20
-inputs=... masked=...` with from 1 to 120 inputs (24 seen) and every one
-masked, the same number; `BISMUTH KERNEL CLOCK hpet at=0xfed00000
-period=10000000 bits=64 started=1`; and `BISMUTH KERNEL TIMER clock=hpet
-lapic=... divide=16 asked=100 count=... ticks=10 elapsed=...us
-stack=...` with the rate within 5% of 62,500,000 Hz (59,375,000 to
-65,625,000; 62,526,798 to 63,172,539 measured), the periodic count the
-same range over 100, exactly 10 ticks, from 90,000 to 110,000 µs for
-them (the kernel's own 10% tolerance; 99,185 to 101,456 measured), and
-from 1 to 16,384 bytes of stack (6,720 measured).
+error=0x10031 esr=0x0 others=2 returned=1`, exactly, as QEMU's
+controller reads back, its two other entries masked; `BISMUTH KERNEL
+IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20 inputs=... masked=...` with
+from 1 to 120 inputs (24 seen) and every one masked, the same number;
+`BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64
+started=1 timers=3 checked=... hpet=...ns pit=...ns` with the HPET and
+the interval timer agreeing within the kernel's three attempts and each
+time from 9,900,000 to 1,000,000,000 ns (the stretch is 10 ms of the
+HPET, longer by however long a loaded host makes it last; 10,015,500 to
+16,101,100 ns of the HPET seen); and `BISMUTH KERNEL TIMER clock=hpet lapic=... divide=16 asked=100
+count=... ticks=10 elapsed=...us stack=...` with the rate within 5% of
+62,500,000 Hz (59,375,000 to 65,625,000; 62,105,555 to 66,035,689 seen, on a loaded host; the highest,
+5.7% above, failed the test once in twelve runs: `docs/kernel.md`,
+"Calibrating the timer", "Measured"), the
+periodic count the same range over 100, exactly 10 ticks, from 70,000 to
+2,000,000 µs for them (from below the kernel's own floor of 70%; from
+above only loosely, since under QEMU without acceleration their time
+depends on the host: 96,996 to 158,565 µs seen), and from 1 to 16,384 bytes
+of stack (8,928 to 9,056 seen).
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -861,9 +869,9 @@ from 1 to 16,384 bytes of stack (6,720 measured).
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
-| The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2` and `clock=pit` on the timer line, the same ranges, then `BISMUTH KERNEL OK` | 65 |
-| The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads`, and never `BISMUTH KERNEL OK` | 67 |
-| The kernel file built to leave its timer's entry masked for the ticks | Started, up to the `CLOCK` line, then `BISMUTH KERNEL TIMER ERROR: no tick within 50000 us`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads` (about 3.4 s in all), and never `BISMUTH KERNEL OK` | 67 |
+| The kernel file built to leave its timer's entry masked for the ticks | Started, up to the `CLOCK` line, then `BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us`, after 2 s of the HPET (about 5.3 s in all), and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
