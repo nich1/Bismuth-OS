@@ -458,6 +458,18 @@ pub enum Entry<'a> {
         /// Its ACPI processor UID.
         processor_uid: u32,
     },
+    /// Type 10, local x2APIC NMI (section 5.2.12.13): as type 4, for
+    /// processors named by a 32-bit UID, which those listed in x2APIC
+    /// entries have.
+    LocalX2ApicNmi {
+        /// The processor's ACPI processor UID; 0xFFFF_FFFF means all of
+        /// them.
+        processor_uid: u32,
+        /// Its polarity and trigger mode.
+        flags: InterruptFlags,
+        /// The local x2APIC input, LINT0 or LINT1.
+        lint: u8,
+    },
     /// Any other type, as given.
     Unknown {
         /// The type number.
@@ -477,6 +489,7 @@ fn needed(kind: u8) -> usize {
         4 => 6,
         5 => 12,
         9 => 16,
+        10 => 12,
         _ => 2,
     }
 }
@@ -527,6 +540,13 @@ fn entry_at(entries: &[u8], at: usize) -> Result<Option<(Entry<'_>, usize)>, Err
             x2apic_id: get_u32(e, 4),
             flags: ProcessorFlags::from_bits(get_u32(e, 8)),
             processor_uid: get_u32(e, 12),
+        },
+        // Section 5.2.12.13: flags at 2, processor UID at 4, LINT input at
+        // 8, then three reserved bytes.
+        10 => Entry::LocalX2ApicNmi {
+            processor_uid: get_u32(e, 4),
+            flags: InterruptFlags::from_bits(u16::from_le_bytes(get(e, 2))),
+            lint: get::<1>(e, 8)[0],
         },
         kind => Entry::Unknown { kind, bytes: e },
     };

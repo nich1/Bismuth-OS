@@ -215,9 +215,14 @@ const LINT1_MASKED: Lint = Lint {
 /// entry names gets the NMI entry the `bismuth-apic` library builds from
 /// it, unmasked, the first such entry for each input; the other input stays
 /// masked. The newer form for x2APIC processors (type 10, section
-/// 5.2.12.13, which the reader returns as unknown) is not read: it is for
-/// processors listed in x2APIC entries, and this processor runs in xAPIC
-/// mode with an 8-bit ID.
+/// 5.2.12.13, which the reader returns as `LocalX2ApicNmi` and the ACPI
+/// line counts) is not acted on: it names processors by the 32-bit UID of
+/// their x2APIC entries, and this processor runs in xAPIC mode with an
+/// 8-bit ID. Once x2APIC mode is supported, a processor's UID comes from
+/// its type 9 entry when it has one, the type 10 entries whose UID is
+/// 0xFFFF_FFFF or that one apply to it as type 4 entries do here, and the
+/// LINT entries they set are written through the x2APIC's model-specific
+/// registers rather than the memory mapping.
 pub fn lint_entries(madt: &Madt, apic_id: u8) -> Result<[Lint; 2], InterruptError> {
     let uid = madt.entries().find_map(|entry| match entry {
         Entry::LocalApic {
