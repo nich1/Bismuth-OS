@@ -707,8 +707,8 @@ pub fn pattern(address: u64, index: u64) -> u64 {
 /// counts with the frames allocated must be the ones before less them, and
 /// after, both running and recounted, the ones before. Two addresses that
 /// reach the same memory show: the earlier one's words read back as the
-/// later one's. A frame handed out twice shows too: the tracker refuses to
-/// free it the second time.
+/// later one's. A frame handed out twice shows too: the chain refuses to
+/// keep it the second time ([`LeakError::NotKept`]).
 pub fn leak_test(
     frames: &mut Frames,
     memory: &mut impl FrameMemory,

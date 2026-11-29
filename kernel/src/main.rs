@@ -866,8 +866,9 @@ impl frames::FrameMemory for LeakMemory<'_> {
         // is made only when it hands the frame out (`Frames::allocate`) and
         // is consumed when the frame is freed. The leak test's chain makes
         // a token again only for a frame whose token it took and has not
-        // given back, which it knows from its own record, not from what
-        // the frame's memory reads back; so nothing else lends this frame.
+        // given back: the address is read from a frame's memory, but it is
+        // followed only if the chain's own record and the order it took
+        // the frames in say so; so nothing else lends this frame.
         // The block's frames were never given a token, and the table
         // frames' tokens are in the record of table frames for good. Should
         // a token be wrong all the same, the check above keeps the loan

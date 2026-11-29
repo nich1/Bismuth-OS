@@ -636,7 +636,8 @@ the tracker covers or in the block (`a frame may not be written at
 ...`), a last check should a token ever be wrong. A frame that is not
 real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
-frame handed out twice is refused when it is freed the second time. The counts with the frames allocated
+frame handed out twice is refused when the chain is given it the second
+time (`the chain cannot keep the frame at ...`). The counts with the frames allocated
 must be the ones before less 2048 free and 2048 more in use, and after,
 running and recounted from the bitmap, exactly the ones before. It
 prints:
