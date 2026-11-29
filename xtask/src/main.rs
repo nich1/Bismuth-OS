@@ -74,6 +74,11 @@ mod kernel_frames;
 #[cfg(test)]
 #[path = "../../kernel/src/space.rs"]
 mod kernel_space;
+// And for what it programs the interrupt controllers with, its calibration
+// of the timer and its lines.
+#[cfg(test)]
+#[path = "../../kernel/src/timing.rs"]
+mod kernel_timing;
 #[cfg(test)]
 use kernel_acpi as acpi;
 // And for its walk of the PCI buses, which finds the device area's rules
@@ -839,7 +844,7 @@ fn leak_line() -> String {
 
 /// The most bytes of its stack the kernel's search for the MCFG and walk
 /// of the PCI buses may use, as its line reports them: 32 KiB, against
-/// 15,448 measured in the debug kernel the boot test runs, so a change that
+/// 15,624 measured in the debug kernel the boot test runs, so a change that
 /// makes the walk much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
@@ -883,8 +888,9 @@ fn pci_lines(functions: &[&str], buses: u64, frames: u64) -> Vec<String> {
 }
 
 /// `scenario` with the kernel's frames, address space, device and leak
-/// test lines on `machine` just before its last line, and its walk of the
-/// PCI buses of QEMU's default machine.
+/// test lines on `machine`, then its interrupt controller and timer lines
+/// with the HPET, then its walk of the PCI buses of QEMU's default machine,
+/// just before its last line.
 fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
     let last = scenario.lines.len().saturating_sub(1);
     scenario.lines.splice(
@@ -896,9 +902,124 @@ fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
             leak_line(),
         ]
         .into_iter()
+        .chain(timer_lines(Reference::Hpet))
         .chain(pci_lines(&DEFAULT_FUNCTIONS, 1, 0)),
     );
     scenario
+}
+
+/// The legacy controllers' line on QEMU's machines, which have them
+/// (`pic=1`): moved to vector 32 and both masks read back all ones.
+const PIC_LINE: &str = "BISMUTH KERNEL PIC base=0x20 masks=0xff,0xff";
+
+/// The local interrupt controller's line once it is set up, as QEMU's
+/// reads back: the first processor's ID 0; `IA32_APIC_BASE` enabled, the
+/// bootstrap processor, xAPIC, at the ACPI line's address; the spurious
+/// vector 255 with the software enable; the timer on vector 48, one-shot
+/// and masked; LINT0 ExtINT, masked; LINT1 the NMI QEMU's MADT puts there,
+/// edge and active high; the error entry on vector 49, masked; no error;
+/// the two other entries QEMU's six-entry controller has (performance
+/// counters, thermal sensor) masked; and the kernel's own `int 255` come
+/// back once through the returning path.
+const LAPIC_LINE: &str = "BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff timer=0x10030 \
+                          lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2 returned=1";
+
+/// QEMU's one I/O interrupt controller: at its usual address, for global
+/// interrupts from 0, version 20h with 24 inputs, as QEMU's reads, every
+/// one read back masked.
+const IOAPIC_LINE: &str = "BISMUTH KERNEL IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20 \
+                           inputs=[inputs:1..=120] masked=[=inputs]";
+
+/// The reference clock the kernel measures its timer against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    /// The HPET QEMU's q35 machine has unless told otherwise.
+    Hpet,
+    /// The interval timer's channel 2, on a machine without an HPET.
+    Pit,
+}
+
+/// The rate QEMU's local timer counts at with the kernel's divisor of 16,
+/// against a nominal 1 GHz divided by 16; the measured rates are in
+/// `docs/kernel.md`, "Calibrating the timer" (up to 63,372,147 Hz, 1.4%
+/// above it).
+const QEMU_TIMER_HZ: u64 = 62_500_000;
+/// How far the measured rate may be from it, in percent either way.
+const TIMER_RATE_PERCENT: u64 = 5;
+/// The most measurements the kernel's calibration takes; it takes at
+/// least two, since one alone cannot agree with another
+/// (`kernel/src/timing.rs`). Whether two agreed is not held to: with none
+/// agreeing the kernel reports their median, still held to the rate above.
+const TIMER_MEASUREMENTS: u64 = 5;
+/// The rate the kernel asks its periodic timer for and the ticks it lets
+/// arrive (`kernel/src/timing.rs`).
+const TIMER_ASKED_HZ: u64 = 100;
+const TIMER_TICKS: u64 = 10;
+/// The least their time may be, in percent of `TIMER_TICKS` periods: the
+/// kernel's own floor, below which it refuses with an error line.
+const TIMER_LEAST_PERCENT: u64 = 70;
+/// The most their time may be, in microseconds: 2 s, twenty times their
+/// 100 ms. Under QEMU without acceleration the ticks arrive when the host
+/// gets round to them, so this is only there to catch a figure gone wild;
+/// a loaded host has been seen to stretch them to 170 ms.
+const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
+/// The HPET's and the interval timer's times over the kernel's comparison
+/// of the two, in nanoseconds: at least the stretch's 10 ms, at most 1 s,
+/// however long a loaded host makes it last (`docs/kernel.md`,
+/// "Calibrating the timer").
+const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
+/// The most bytes of its stack the kernel may use from the calibration to
+/// the last tick, interrupts included, counted from the stack's top as the
+/// proof's figure is: 10,400 to 10,432 measured in the debug kernel.
+const TIMER_STACK_LIMIT: u64 = 16 * 1024;
+
+/// The clock line and the timer line with `reference`: the HPET at its
+/// usual address with QEMU's 10 ns period, a 64-bit counter and its
+/// counter started by the kernel, since QEMU's firmware leaves it halted,
+/// its three timers' interrupts turned off, and checked against the
+/// interval timer within the kernel's attempts; or the interval timer,
+/// with nothing to check it against. Then the timer's measured rate and
+/// its periodic count held to the rate above, how many measurements it
+/// took and how many were set aside, any count in range, and whether two
+/// agreed, either way; the rate asked and exactly
+/// the ticks asked, their time held from below to the kernel's floor and
+/// from above only loosely, and the stack.
+fn timer_lines(reference: Reference) -> [String; 5] {
+    let (least_ns, most_ns) = CLOCK_CHECK_NS;
+    let (clock, name) = match reference {
+        Reference::Hpet => (
+            format!(
+                "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+                 timers=3 checked=[1..=3] hpet=[{least_ns}..={most_ns}]ns \
+                 pit=[{least_ns}..={most_ns}]ns"
+            ),
+            "hpet",
+        ),
+        Reference::Pit => (
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0".to_string(),
+            "pit",
+        ),
+    };
+    let within =
+        |value: u64, percent: u64| (value - value / 100 * percent, value + value / 100 * percent);
+    let (low, high) = within(QEMU_TIMER_HZ, TIMER_RATE_PERCENT);
+    let exact = TIMER_TICKS * 1_000_000 / TIMER_ASKED_HZ;
+    let shortest = exact / 100 * TIMER_LEAST_PERCENT;
+    let longest = TIMER_ELAPSED_MOST_US;
+    [
+        PIC_LINE.to_string(),
+        LAPIC_LINE.to_string(),
+        IOAPIC_LINE.to_string(),
+        clock,
+        format!(
+            "BISMUTH KERNEL TIMER clock={name} lapic=[{low}..={high}] \
+             measured=[2..={TIMER_MEASUREMENTS}] wide=[0..={TIMER_MEASUREMENTS}] \
+             agreed=[0..=1] divide=16 asked={TIMER_ASKED_HZ} count=[{}..={}] ticks={TIMER_TICKS} \
+             elapsed=[{shortest}..={longest}]us stack=[1..={TIMER_STACK_LIMIT}]",
+            low / TIMER_ASKED_HZ,
+            high / TIMER_ASKED_HZ
+        ),
+    ]
 }
 
 /// Numbers an expected line has named, for later lines of the same boot.
@@ -915,7 +1036,8 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// ending in [`BIT`] matches only `0` or `1` there; a `[<min>..=<max>]` in
 /// one matches a decimal number in that range, and `[<name>:<min>..=<max>]`
 /// also records the number in `named` under `name` if the whole line
-/// matches; `[=<name>]` matches only the number recorded under `name`,
+/// matches; `[=<name>]` matches only the number recorded under `name`
+/// (earlier on this line if it was, else on an earlier line),
 /// `[=<name>+<n>]` only that number plus `n` and `[=<name>-<n>]` only that
 /// number less `n`, where `n` is a decimal number or the name of a number
 /// recorded on an earlier line or earlier on this one; `[hex]` matches `0x` and
@@ -977,10 +1099,17 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
                 }
                 None => (name, 0, 0),
             };
-            named.iter().any(|(known, number)| {
-                known == name
-                    && number.checked_add(plus).and_then(|n| n.checked_sub(minus)) == Some(value)
-            })
+            let wanted = |number: &u64| {
+                number.checked_add(plus).and_then(|n| n.checked_sub(minus)) == Some(value)
+            };
+            // A name recorded earlier on this line stands for this line's
+            // number alone; otherwise any earlier line's.
+            match found.iter().rev().find(|(known, _)| known == name) {
+                Some((_, number)) => wanted(number),
+                None => named
+                    .iter()
+                    .any(|(known, number)| known == name && wanted(number)),
+            }
         } else {
             let (name, bounds) = bounds.split_once(':').unwrap_or(("", bounds));
             let Some((Ok(min), Ok(max))) = bounds
@@ -1313,6 +1442,9 @@ struct Scenario {
     /// The processors QEMU gives the machine (its `-smp` argument), or
     /// `None` for its default of one.
     processors: Option<&'static str>,
+    /// More options for QEMU's q35 machine (a second `-machine` argument,
+    /// which QEMU adds to the first), or `None`.
+    machine: Option<&'static str>,
     /// More QEMU arguments, for devices the machine gets besides its own.
     devices: Vec<String>,
     /// An empty disk image of 1 MiB to make before the boot, for a device
@@ -1333,6 +1465,7 @@ impl Scenario {
             boot: None,
             memory: SMALL.memory,
             processors: None,
+            machine: None,
             devices: Vec::new(),
             image: None,
         }
@@ -1622,7 +1755,7 @@ const OVERFLOWED_STACK: Range<u64> = place::STACK_GUARD..place::STACK_BOTTOM + p
 /// scenarios run. Page-fault error codes are SDM vol. 3A, "Interrupt
 /// 14—Page-Fault Exception (#PF)": bit 0 the page was present, bit 1 a
 /// write, bit 4 an instruction fetch.
-const DELIBERATE_FAULTS: [DeliberateFault; 11] = [
+const DELIBERATE_FAULTS: [DeliberateFault; 12] = [
     DeliberateFault {
         feature: "fault-divide",
         vector: 0,
@@ -1689,10 +1822,13 @@ const DELIBERATE_FAULTS: [DeliberateFault; 11] = [
         cr2: None,
         machine: &SMALL,
     },
-    // `int 255`: the last gate, reached by software, to the default handler.
+    // `int 254`: the last gate nobody owns, reached by software, to the
+    // default handler. 255 is the spurious interrupt's, which returns: every
+    // boot raises it once (`returned=1` on the `LAPIC` line), which shows
+    // the table reaches it.
     DeliberateFault {
-        feature: "fault-last-vector",
-        vector: 255,
+        feature: "fault-unowned-vector",
+        vector: 254,
         name: "interrupt",
         error: 0,
         rip: Place::Code,
@@ -1750,6 +1886,18 @@ const DELIBERATE_FAULTS: [DeliberateFault; 11] = [
         cr2: Some(Place::Device),
         machine: &SMALL,
     },
+    // `ud2` with interrupts on and the periodic timer running, once a tick
+    // has arrived: the report is the same as with interrupts off.
+    DeliberateFault {
+        feature: "fault-interrupts-on",
+        vector: 6,
+        name: "#UD",
+        error: 0,
+        rip: Place::Code,
+        rsp: KERNEL_STACK,
+        cr2: None,
+        machine: &SMALL,
+    },
 ];
 
 /// The first page of the device area (`kernel/src/space.rs`).
@@ -1800,8 +1948,8 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             )),
         }
     };
-    // The lines of a normal boot up to the leak test's, on the kernel's own
-    // table; `started` adds one more.
+    // The lines of a normal boot up to the walk of the PCI buses, after the
+    // timer's, on the kernel's own table; `started` adds one more.
     let mut scenario = with_frames(
         with_acpi(
             started_on(
@@ -1978,6 +2126,85 @@ fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
     );
     scenario.processors = Some("2,maxcpus=4");
     Ok(scenario)
+}
+
+/// The q35 machine's option that leaves its HPET out, with its ACPI table.
+const NO_HPET: &str = "hpet=off";
+/// And the one that leaves out the interval timer too.
+const NO_CLOCK: &str = "hpet=off,pit=off";
+
+/// The real kernel file `kernel` on a machine without an HPET
+/// (`-machine hpet=off`): the kernel measures its timer against the
+/// interval timer's channel 2 instead, and ends normally.
+fn no_hpet_scenario(kernel: &[u8]) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started("no-hpet", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
+    );
+    let at = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
+    scenario
+        .lines
+        .splice(at..at + 2, timer_lines(Reference::Pit)[3..].iter().cloned());
+    scenario.machine = Some(NO_HPET);
+    Ok(scenario)
+}
+
+/// Where the first of `scenario`'s expected lines that starts with `start`
+/// is.
+fn line_starting(scenario: &Scenario, start: &str) -> Result<usize> {
+    scenario
+        .lines
+        .iter()
+        .position(|line| line.starts_with(start))
+        .ok_or_else(|| format!("{} expects no line starting {start:?}", scenario.name))
+}
+
+/// The kernel file `kernel` on `machine`, with `last` in place of its timer
+/// line and everything after it, and QEMU exiting with the kernel's failure
+/// code: one whose timer cannot be measured or does not tick, so that it
+/// stops before its walk of the PCI buses.
+fn timer_error_scenario(name: &'static str, kernel: &[u8], last: &str) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(started(name, kernel, last, KERNEL_FAILURE_EXIT)?, 1),
+        &SMALL,
+    );
+    // Not the timer's line, not the walk's lines, and not the last one,
+    // which goes back on.
+    let timer = line_starting(&scenario, "BISMUTH KERNEL TIMER ")?;
+    scenario.lines.truncate(timer);
+    scenario.lines.push(last.to_string());
+    scenario.absent.push(KERNEL_MARKER.to_string());
+    Ok(scenario)
+}
+
+/// The real kernel file `kernel` on a machine with neither an HPET nor an
+/// interval timer (`-machine hpet=off,pit=off`): the kernel finds channel
+/// 2's count never moves and says so, after its I/O controller's line.
+fn no_clock_scenario(kernel: &[u8]) -> Result<Scenario> {
+    let mut scenario = timer_error_scenario(
+        "no-clock",
+        kernel,
+        "BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads",
+    )?;
+    // No clock line either.
+    let clock = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
+    scenario.lines.remove(clock);
+    scenario.machine = Some(NO_CLOCK);
+    Ok(scenario)
+}
+
+/// The kernel file built with its `timer-masked` feature, `masked`, which
+/// leaves the timer's entry masked for the ticks: its wait for the first
+/// tick ends after 2 s by the HPET, with its own line.
+fn timer_masked_scenario(masked: &[u8]) -> Result<Scenario> {
+    timer_error_scenario(
+        "timer-masked",
+        masked,
+        "BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us",
+    )
 }
 
 /// The real kernel file `kernel` on QEMU's default machine with `devices`
@@ -2221,11 +2448,17 @@ fn test() -> Result<()> {
         &LARGE,
     ));
     all.push(processors_scenario(&kernel)?);
+    all.push(no_hpet_scenario(&kernel)?);
+    all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
     all.push(no_room_scenario(&cut)?);
+    let masked = build_kernel(&["qemu-exit", "timer-masked"])?;
+    let masked = fs::read(&masked)
+        .map_err(|error| format!("could not read the timer-masked kernel file: {error}"))?;
+    all.push(timer_masked_scenario(&masked)?);
     let [none, moved, unlisted, damaged] = <[PathBuf; 4]>::try_from(acpi_boots)
         .map_err(|_| "four ACPI boot images were built".to_string())?;
     all.extend(acpi_error_scenarios(
@@ -2247,6 +2480,7 @@ fn test() -> Result<()> {
             scenario.cpu,
             scenario.memory,
             scenario.processors,
+            scenario.machine,
             &scenario.devices,
         )?;
         let seconds = started.elapsed().as_secs_f32();
@@ -2375,14 +2609,15 @@ fn seen_lines<'s>(
 
 /// Boots the folder `disk` in QEMU with no window and `memory` (its `-m`),
 /// imitating processor model `cpu` if one is given, with `processors` (its
-/// `-smp`) if given, and the arguments `devices` adds. Returns QEMU's exit
-/// code, or `None` if it ran past [`BOOT_TIMEOUT`] or was stopped by a
-/// signal, and the serial output.
+/// `-smp`) if given, and the q35 machine's options `machine` if given.
+/// Returns QEMU's exit code, or `None` if it ran past [`BOOT_TIMEOUT`] or
+/// was stopped by a signal, and the serial output.
 fn boot(
     disk: &str,
     cpu: Option<&str>,
     memory: &str,
     processors: Option<&str>,
+    machine: Option<&str>,
     devices: &[String],
 ) -> Result<(Option<i32>, String)> {
     let mut qemu = qemu_command(disk, memory)?;
@@ -2392,6 +2627,9 @@ fn boot(
     }
     if let Some(processors) = processors {
         qemu.args(["-smp", processors]);
+    }
+    if let Some(machine) = machine {
+        qemu.args(["-machine", machine]);
     }
     qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
@@ -2964,6 +3202,10 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        CLOCK_CHECK_NS, Reference, TIMER_ASKED_HZ, TIMER_ELAPSED_MOST_US, TIMER_LEAST_PERCENT,
+        TIMER_TICKS, no_clock_scenario, no_hpet_scenario, timer_lines, timer_masked_scenario,
+    };
     use super::{DEFAULT_FUNCTIONS, pci_scenarios};
     use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
@@ -3519,7 +3761,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 25, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 30, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -3574,22 +3816,51 @@ mod tests {
                 "BISMUTH KERNEL LEAK TEST frames=2048 before=[=free-4] during=[=free-2052] \
                  after=[=free-4] in-use=[=inuse+4] recount=[=free-4]"
             );
-            // Then the walk of the PCI buses: the MCFG's one entry, the five
-            // functions of QEMU's machine, and the walk's line, its frames in
-            // use held to the leak test's.
+            // Then the controllers and the timer, with the HPET.
             assert_eq!(
                 scenario.lines[17],
+                "BISMUTH KERNEL PIC base=0x20 masks=0xff,0xff"
+            );
+            assert_eq!(
+                scenario.lines[18],
+                "BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff timer=0x10030 \
+                 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2 returned=1"
+            );
+            assert_eq!(
+                scenario.lines[19],
+                "BISMUTH KERNEL IOAPIC id=0 at=0xfec00000 gsi=0 version=0x20 \
+                 inputs=[inputs:1..=120] masked=[=inputs]"
+            );
+            assert_eq!(
+                scenario.lines[20],
+                "BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64 started=1 \
+                 timers=3 checked=[1..=3] hpet=[9900000..=1000000000]ns \
+                 pit=[9900000..=1000000000]ns"
+            );
+            assert_eq!(
+                scenario.lines[21],
+                "BISMUTH KERNEL TIMER clock=hpet lapic=[59375000..=65625000] measured=[2..=5] \
+                 wide=[0..=5] agreed=[0..=1] divide=16 asked=100 count=[593750..=656250] \
+                 ticks=10 elapsed=[70000..=2000000]us stack=[1..=16384]"
+            );
+            // Then the walk of the PCI buses: the MCFG's one entry, the five
+            // functions of QEMU's machine, and the walk's line, its frames in
+            // use held to the leak test's: the I/O controller's and the
+            // HPET's pages share the local controller's last-level table,
+            // and bus 0 after them still fits in it.
+            assert_eq!(
+                scenario.lines[22],
                 "BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff"
             );
-            for (line, function) in scenario.lines[18..23].iter().zip(DEFAULT_FUNCTIONS) {
+            for (line, function) in scenario.lines[23..28].iter().zip(DEFAULT_FUNCTIONS) {
                 assert_eq!(*line, format!("BISMUTH KERNEL PCI {function}"));
             }
             assert_eq!(
-                scenario.lines[23],
+                scenario.lines[28],
                 "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 \
                  frames=0 in-use=[=inuse+4] stack=[1..=32768]"
             );
-            assert_eq!(scenario.lines[24], "BISMUTH KERNEL OK");
+            assert_eq!(scenario.lines[29], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
@@ -3601,7 +3872,7 @@ mod tests {
             &LARGE,
         );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 25);
+        assert_eq!(large.lines.len(), 30);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
@@ -3618,14 +3889,15 @@ mod tests {
              bitmap=[hex]"
         );
         for at in [
-            1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+            28, 29,
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // Two processors: the same lines but the count, and QEMU told so.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
-        assert_eq!(processors.lines.len(), 25);
+        assert_eq!(processors.lines.len(), 30);
         assert_eq!(
             processors.lines[12],
             all[0].lines[12].replacen("processors=1", "processors=2", 1)
@@ -3696,6 +3968,80 @@ mod tests {
         assert_eq!(map.exit_code, 67);
         // Only they boot another image.
         assert!(all.iter().all(|s| s.boot.is_none()) && panic.boot.is_none());
+    }
+
+    #[test]
+    fn the_timer_scenarios_expect_their_clock_or_their_error() {
+        use super::kernel_timing as timing;
+        // The expected lines are worked out from the kernel's own figures.
+        assert_eq!(TIMER_ASKED_HZ, timing::ASKED_HZ);
+        assert_eq!(TIMER_TICKS, timing::TICKS);
+        assert_eq!(TIMER_LEAST_PERCENT, timing::LEAST_PERCENT);
+        let (_, least) = timing::elapsed_bounds(timing::TICKS, timing::ASKED_HZ).expect("bounds");
+        // The boot test's most is well inside the kernel's own wait.
+        const { assert!(TIMER_ELAPSED_MOST_US * 1000 < timing::TICKS_WAIT_NS) };
+        const { assert!(CLOCK_CHECK_NS.0 < timing::CHECK_NS) };
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        assert!(
+            normal.lines[21].contains(&format!(
+                "elapsed=[{}..={TIMER_ELAPSED_MOST_US}]us",
+                least / 1000
+            )),
+            "{}",
+            normal.lines[21]
+        );
+        assert_eq!(timer_lines(Reference::Hpet)[..], normal.lines[17..22]);
+        // Without an HPET: the interval timer, and the same lines else.
+        let no_hpet = no_hpet_scenario(&kernel).expect("scenario");
+        assert_eq!(no_hpet.machine, Some("hpet=off"));
+        assert_eq!(no_hpet.lines.len(), normal.lines.len());
+        assert_eq!(no_hpet.lines[..20], normal.lines[..20]);
+        assert_eq!(
+            no_hpet.lines[20],
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0"
+        );
+        assert_eq!(
+            no_hpet.lines[21],
+            normal.lines[21].replacen("clock=hpet", "clock=pit", 1)
+        );
+        // Then the walk of the PCI buses and the last line, as on the
+        // normal boot: the HPET left out does not move bus 0 out of the
+        // first last-level table.
+        assert_eq!(no_hpet.lines[22..], normal.lines[22..]);
+        assert_eq!(no_hpet.lines[29], "BISMUTH KERNEL OK");
+        assert_eq!(no_hpet.exit_code, 65);
+        // Without any clock: up to the I/O controller, then the error.
+        let no_clock = no_clock_scenario(&kernel).expect("scenario");
+        assert_eq!(no_clock.machine, Some("hpet=off,pit=off"));
+        assert_eq!(no_clock.lines[..20], normal.lines[..20]);
+        assert_eq!(
+            no_clock.lines[20..],
+            ["BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads"]
+        );
+        assert_eq!(no_clock.exit_code, 67);
+        assert_eq!(no_clock.absent, ["BISMUTH KERNEL OK"]);
+        // A timer left masked: up to the clock line, then the bounded wait's
+        // end, after 2 s.
+        let masked = timer_masked_scenario(&kernel).expect("scenario");
+        assert_eq!(masked.machine, None);
+        assert_eq!(masked.lines[..21], normal.lines[..21]);
+        assert_eq!(
+            masked.lines[21..],
+            [format!(
+                "BISMUTH KERNEL TIMER ERROR: no tick within {} us",
+                timing::FIRST_TICK_WAIT_NS / 1000
+            )]
+        );
+        assert_eq!(masked.exit_code, 67);
+        assert_eq!(masked.absent, ["BISMUTH KERNEL OK"]);
+        // Every other scenario runs on the plain machine.
+        assert!(
+            scenarios(&kernel)
+                .expect("scenarios")
+                .iter()
+                .all(|s| s.machine.is_none())
+        );
     }
 
     #[test]
@@ -3790,8 +4136,8 @@ mod tests {
         // The same boot up to the walk, and to its end.
         for scenario in &all {
             assert_eq!(
-                scenario.lines[..18],
-                normal.lines[..18],
+                scenario.lines[..23],
+                normal.lines[..23],
                 "{}",
                 scenario.name
             );
@@ -3800,28 +4146,28 @@ mod tests {
         }
         // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
         // the NVMe controller (01, 08, 02) among the machine's own five.
-        assert_eq!(devices.lines.len(), 27);
+        assert_eq!(devices.lines.len(), 32);
         assert!(
-            devices.lines[20].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
+            devices.lines[25].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
         assert!(
-            devices.lines[21].contains(" 0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 ")
+            devices.lines[26].contains(" 0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 ")
         );
         assert_eq!(
-            devices.lines[25],
+            devices.lines[30],
             "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=7 skipped=0 hosts=0 frames=0 \
              in-use=[=inuse+4] stack=[1..=32768]"
         );
         // Behind the root port and the bridge behind it, buses 1 and 2, and
         // one more table frame, in use after the walk.
-        assert_eq!(bridge.lines.len(), 28);
-        assert!(bridge.lines[20].contains(" 0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=01 subordinate=02 "));
-        assert!(bridge.lines[24].contains(" 0000:01:00.0 vendor=0x1b36 device=0x000e class=0x060400 header=0x01 secondary=02 subordinate=02 "));
+        assert_eq!(bridge.lines.len(), 33);
+        assert!(bridge.lines[25].contains(" 0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=01 subordinate=02 "));
+        assert!(bridge.lines[29].contains(" 0000:01:00.0 vendor=0x1b36 device=0x000e class=0x060400 header=0x01 secondary=02 subordinate=02 "));
         assert!(
-            bridge.lines[25].contains(" 0000:02:01.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
+            bridge.lines[30].contains(" 0000:02:01.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
         assert_eq!(
-            bridge.lines[26],
+            bridge.lines[31],
             "BISMUTH KERNEL PCI WALK entries=1 buses=3 functions=8 skipped=0 hosts=0 frames=1 \
              in-use=[=inuse+5] stack=[1..=32768]"
         );
@@ -3845,19 +4191,19 @@ mod tests {
             host.image.as_deref(),
             Some("target/boot-scenarios/pci-host-bridge.img")
         );
-        assert_eq!(host.lines.len(), 27);
+        assert_eq!(host.lines.len(), 32);
         assert_eq!(
-            host.lines[20],
+            host.lines[25],
             "BISMUTH KERNEL PCI 0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 \
              header=0x00"
         );
         assert_eq!(
-            host.lines[21],
+            host.lines[26],
             "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots \
              are not walked"
         );
         assert_eq!(
-            host.lines[25],
+            host.lines[30],
             "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=6 skipped=0 hosts=1 frames=0 \
              in-use=[=inuse+4] stack=[1..=32768]"
         );
@@ -4103,6 +4449,26 @@ mod tests {
     }
 
     #[test]
+    fn a_named_number_may_be_repeated_later_on_its_own_line() {
+        let expected = "I n=[n:1..=120] m=[=n]";
+        assert!(super::line_matches(expected, "I n=24 m=24"));
+        assert!(!super::line_matches(expected, "I n=24 m=23"));
+        // One recorded on an earlier line under the same name does not
+        // stand in for this line's.
+        let mut named = vec![("n".to_string(), 23)];
+        assert!(!super::line_matches_named(
+            expected,
+            "I n=24 m=23",
+            &mut named
+        ));
+        assert!(super::line_matches_named(
+            expected,
+            "I n=24 m=24",
+            &mut named
+        ));
+    }
+
+    #[test]
     fn a_named_number_must_be_the_same_on_a_later_line() {
         let mut scenario = Scenario::new("named", None, "LEFT u=[u:1..=100]".to_string(), 65);
         scenario.lines.push("MEMORY u=[=u] k=3".to_string());
@@ -4337,8 +4703,8 @@ LEFT u=42
             ),
             ("fault-stack-overflow", "vector=8 #DF error=0x0", None, None),
             (
-                "fault-last-vector",
-                "vector=255 interrupt error=0x0",
+                "fault-unowned-vector",
+                "vector=254 interrupt error=0x0",
                 Some(&code),
                 None,
             ),
@@ -4366,6 +4732,12 @@ LEFT u=42
                 Some(&device),
                 Some(&device),
             ),
+            (
+                "fault-interrupts-on",
+                "vector=6 #UD error=0x0",
+                Some(&code),
+                None,
+            ),
         ];
         assert_eq!(all.len(), expected.len());
         let large = with_frames(
@@ -4379,14 +4751,14 @@ LEFT u=42
             assert_eq!(scenario.name, name);
             assert_eq!(scenario.exit_code, 67, "{name}");
             // The lines of a normal boot up to the walk of the PCI buses,
-            // after the switch to the kernel's own table, the device mapping
-            // and the leak test, on the fault's machine.
+            // after the switch to the kernel's own table, the device mapping,
+            // the leak test and the timer, on the fault's machine.
             let (boot, memory) = if name == "fault-read-hole" {
                 (&large, "5G")
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..24], "{name}");
+            assert_eq!(scenario.lines[..], boot.lines[..29], "{name}");
             assert!(scenario.lines[16].starts_with("BISMUTH KERNEL LEAK TEST "));
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");

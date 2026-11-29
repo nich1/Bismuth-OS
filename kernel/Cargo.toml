@@ -24,6 +24,9 @@ bismuth-frames = { path = "../frames" }
 # The local interrupt controller's version register, read through the
 # kernel's first device mapping.
 bismuth-apic = { path = "../apic" }
+# The HPET's and the interval timer's values and the rate arithmetic, for
+# calibrating the local timer.
+bismuth-timers = { path = "../timers" }
 # The MCFG and the configuration header, for the kernel's walk of the PCI
 # buses.
 bismuth-pci = { path = "../pci" }
@@ -44,7 +47,13 @@ fault-write-read-only = []
 fault-run-data = []
 fault-guard-page = []
 fault-stack-overflow = []
-fault-last-vector = []
+fault-unowned-vector = []
+# Leave the periodic timer running with interrupts on, then raise #UD once
+# a tick has arrived: a fault taken with interrupts on.
+fault-interrupts-on = []
+# Leave the timer's entry masked for the ticks, so the kernel's bounded
+# wait for the first one ends in its error line.
+timer-masked = []
 # Through the map of physical memory: run code from it, and read a 2 MiB
 # block inside its reach that holds no memory.
 fault-run-map = []

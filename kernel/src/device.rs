@@ -59,6 +59,39 @@ impl Registers {
         // caller's to make.
         Ok(unsafe { (at as *const u32).read_volatile() })
     }
+
+    /// Writes `value` to the 32-bit register `offset` bytes from
+    /// [`Registers::address`] with one aligned volatile store, or refuses
+    /// exactly as [`Registers::read_u32`] does, by the same
+    /// [`space::register_at`], before anything is written.
+    ///
+    /// # Safety
+    ///
+    /// The four bytes must be a register of the device that may be written
+    /// whole, as one 32-bit store, and `value` must be one the device takes
+    /// there with no effect the caller has not accounted for (a write can
+    /// start, stop or reconfigure the device, or end an interrupt). Nothing
+    /// else may be driving the device meanwhile.
+    pub unsafe fn write_u32(&self, offset: u64, value: u32) -> Result<(), DeviceError> {
+        let at = space::register_at(self.address, self.length, offset)?;
+        // SAFETY: as for `read_u32`: `register_at` accepted `at`, inside the
+        // bytes asked for, in pages `map` mapped present, writable and
+        // uncached at device-area addresses nothing else uses, and a
+        // multiple of 4 as `write_volatile` requires of a `*mut u32`.
+        // Volatile, so the store is made exactly once, in program order
+        // with the other volatile accesses; by the contract the write is
+        // the caller's to make.
+        unsafe { (at as *mut u32).write_volatile(value) };
+        Ok(())
+    }
+
+    /// The address of the 32-bit register `offset` bytes in, checked as
+    /// [`Registers::write_u32`] checks it, for a handler that writes it
+    /// later without these registers at hand: the local interrupt
+    /// controller's end of interrupt. Nothing is read or written here.
+    pub fn register_address(&self, offset: u64) -> Result<u64, DeviceError> {
+        space::register_at(self.address, self.length, offset)
+    }
 }
 
 /// Maps the `length` bytes of device memory from physical address `start`

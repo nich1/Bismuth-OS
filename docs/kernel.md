@@ -9,8 +9,11 @@ processor takes a fault, how the kernel reaches physical memory and proves
 the map it does that through, how it reads the ACPI tables through it,
 how it tracks its free memory and tests that for leaks, how it moves onto
 an address table of its own, what lies where in its half of the address
-range, how it maps device memory, how it finds the devices on the PCI
-buses, and what the fault scenarios in the boot test show.
+range, how it maps device memory, who owns which interrupt vector, how it
+programs the interrupt controllers, calibrates the local timer and takes
+its first interrupts, the path an interrupt that returns takes, how it
+finds the devices on the PCI buses, and what the fault scenarios in the
+boot test show.
 
 ## The three tables
 
@@ -173,9 +176,10 @@ The handler prints one line and stops, with exit code 67 under `qemu-exit`:
 
 The name is the manual's mnemonic, `reserved` for a reserved vector, the
 manual's name for the two exceptions it gives no mnemonic (2 and 9), and
-`interrupt` for 32 to 255. `cr2` is printed for page faults only. No
-handler returns yet, so the stubs save no other registers and nothing runs
-`iretq`, the instruction that would return.
+`interrupt` for 32 to 255. `cr2` is printed for page faults only. These
+stubs never return, so they save no other registers and run no `iretq`.
+Two vectors, the local timer's and the spurious interrupt's, have stubs
+of their own that do return ("The interrupt path", below).
 
 ## Why three exceptions get their own stacks
 
@@ -316,11 +320,14 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-11,712 bytes (10,720 before the ACPI reading added its locals to
+11,888 bytes (11,696 with the timer and not the PCI walk, 11,712 with
+the walk and not the timer; 11,520 before both the ACPI reading kept the
+MADT and the HPET table for the interrupt controllers and the kernel's
+lines grew from 160 to 256 bytes for the PCI walk's, two of which are in
+that frame; 10,720 before the ACPI reading added its locals to
 `kernel_main`, 11,280 before the free memory it keeps there, below,
 11,424 before the switch to its own table and the device mapping, whose
-results it keeps there too, 11,520 before the kernel's lines grew from
-160 to 256 bytes for the PCI walk's, two of which are in that frame);
+results it keeps there too);
 the test allows up to 24,576, so a
 change that makes it much deeper fails there while 40 KiB of the stack are
 still free. (The write test once kept its 4 KiB of saved words in an array
@@ -389,9 +396,13 @@ outlives the reading.
 **The order.** The hand-off's root pointer; the XSDT if the root pointer
 names one (revision 2 or more and a non-zero address), else the RSDT, and
 it must have the signature the root pointer said; then, in the order the
-table of tables lists them, the header of each table until one is the
-MADT, which is read whole. A listed table that may not be read stops the
-reading, even if it is not the MADT. The reading comes before the
+table of tables lists them, the header of every listed table; the first
+MADT is read whole, and so is the first HPET table (signature `HPET`,
+IA-PC HPET 1.0a, section 3.2.4), which the timer's calibration reads
+with the `bismuth-timers` library ("Calibrating the timer"). QEMU lists
+its HPET table after the MADT, so the reading goes on past it (`acpi::
+read_tables`). A listed table that may not be read stops the reading,
+even if it is neither of those. The reading comes before the
 deliberate faults, which now run on the kernel's own address table and
 so after the switch; the local interrupt controller's address it gives is
 what the kernel maps first.
@@ -420,9 +431,13 @@ pic=<0 or 1>`, under QEMU with one processor:
 - `pic`: whether the two legacy 8259 controllers are present (the
   `PCAT_COMPAT` flag).
 
-Addresses are hexadecimal without leading zeros. Programming the
-controllers, masking the legacy ones and honouring the overrides is for
-a later task; this only reports what is there.
+Addresses are hexadecimal without leading zeros. This line only reports
+what is there; the controllers are programmed from the MADT's own
+entries, not from this summary ("The interrupt controllers", below). The
+summary's processor count still compares each x2APIC entry with every
+entry of the table, a cost that grows with the square of the entries;
+this task does not touch it, and bounding it is for the task that starts
+the other processors.
 
 **When it goes wrong.** Each way is its own line, `BISMUTH KERNEL ACPI
 ERROR: ` and then either `the hand-off gives no root pointer` (the
@@ -763,8 +778,9 @@ block and the copy of the regions are reached through the map with
 switch keeps entry 256, and with it every address of the map, exactly
 where it was: one of the 35 addresses compared is the block's. The
 device mapping comes next, under the new table, then the leak test, so
-its counts include the table frames, then the walk of the PCI buses
-(below), then the deliberate faults, so they run on the kernel's own
+its counts include the table frames, then the interrupt controllers and
+the timer, then the walk of the PCI buses (below), then the deliberate
+faults, so they run on the kernel's own
 table.
 
 **The kernel's tables in memory.** The `paging` library asks for a table
@@ -844,14 +860,21 @@ itself is a multiple of 4. `device::map` accepts a range starting on any
 byte, so an offset that is a multiple of 4 does not make an aligned
 address; an unaligned load would break `read_volatile`'s rule (in a debug
 build the kernel panics, in a release build it is undefined behaviour).
-There is no write yet; nothing needs one.
+`write_u32` is the same with one aligned volatile 32-bit store, refused
+by the same `space::register_at` before anything is written; its
+contract is that the four bytes are a register that may be written whole
+and that the value has no effect the caller has not accounted for.
+`register_address` gives a register's checked address without touching
+it, for the timer's handler, which writes the end-of-interrupt register
+without the `Registers` at hand.
 
 **The first mapping, and its line.** The kernel maps the local interrupt
 controller, at the address the ACPI line gives (`0xfee00000` under
 QEMU), one page, the 4 KiB its registers take, and reads its version
 register at offset 0x30, which is read-only and changes nothing when
-read (SDM vol. 3A, "Local APIC Version Register"). It does not program
-the controller; that is issue 59. The MADT always gives an address (its
+read (SDM vol. 3A, "Local APIC Version Register"). The same mapping is
+what the kernel programs the controller through afterwards ("The
+interrupt controllers"). The MADT always gives an address (its
 32-bit field is not optional), and an ACPI error stops the kernel before
 this, so there is always one to map; one in covered memory would be
 refused with its own line. It prints:
@@ -903,17 +926,559 @@ same memory with two types; vol. 2B for `SGDT`, `SIDT` and `RDMSR`; vol.
 4 for `IA32_PAT`'s number, 277h; and vol. 3A, "Local APIC Version
 Register" and "Local APIC Register Address Map" for the controller.
 
+## Who owns which vector
+
+| Vectors | Owner | What happens if one arrives |
+|---|---|---|
+| 0 to 31 | The processor's exceptions (SDM vol. 3A, "Exception and Interrupt Vectors") | The fault report |
+| 32 to 47 | The two legacy 8259 controllers, moved here and masked | The fault report (`interrupt`): none should come, both are masked and so is LINT0, where the primary's output arrives |
+| 48 (30h) | The local timer | Counted, ended, returned from |
+| 49 (31h) | The local error entry, masked | The fault report |
+| 50 to 254 | Nobody | The fault report |
+| 255 (FFh) | The spurious interrupt | Counted, returned from, never ended |
+
+The table is `timing::owner` (`kernel/src/timing.rs`), tested on the
+development machine; `vectors::stub` picks each gate's stub from it, so
+only 48 and 255 lead to the returning path. 255 is the spurious vector
+because the `bismuth-apic` library keeps it for that (`Vector::SPURIOUS`,
+which no other entry may take) and its low four bits are all ones, what P6
+and Pentium processors force them to (SDM vol. 3A, "Spurious Interrupt");
+the kernel relies only on 255 reading back as 255, which it checks
+(`spurious=0x1ff` on the `LAPIC` line), not on newer processors letting
+those bits be written. Neither returning vector is one for which the
+processor pushes an error code (8, 10 to 14, 17, 21, 29 and 30), so the
+returning path's frame is never off by eight bytes. The timer's vector is
+in priority class 3 (its high four bits), above the legacy range, with
+the task priority set to 0 so every class is let through.
+
+The `fault-last-vector` scenario used `int 255` to show the table's last
+gate leads to the report. Since 255 now returns, it became
+`fault-unowned-vector`, which raises `int 254`, the last vector nobody
+owns; that gate 255 exists is shown on every boot instead, by the
+kernel's own `int 255` before interrupts are turned on (`returned=1`): a
+table one entry short would make it a general-protection fault and a
+fault report.
+
+## The interrupt controllers
+
+`start_timer` in `kernel/src/main.rs` runs after the leak test and before
+the deliberate faults: after the leak test so that line keeps its
+counts (the new mappings take no table frame under QEMU anyway: they
+land in the device area's first last-level table), and before the faults
+so every fault scenario is taken with the controllers set up, and one,
+`fault-interrupts-on`, with the timer running. The walk of the PCI buses
+(below) comes between it and the faults, so it too runs with the
+controllers set up, and in the `fault-interrupts-on` kernel with the
+timer running. Interrupts stay off
+(`RFLAGS.IF` clear, as the boot stage left it) until the ticks, so no
+maskable interrupt can arrive before every controller is set. The reads
+and writes are in `kernel/src/controllers.rs`; what to write, in what
+order, what must read back and every refusal are in `kernel/src/timing.rs`,
+tested through `xtask`. In order:
+
+1. **The legacy controllers**, if the MADT's `PCAT_COMPAT` flag says they
+   are there (QEMU: `pic=1`): the ten writes `bismuth_apic::legacy::setup`
+   gives, which move their vectors to 32 and 40 and mask every line, then
+   both masks read back from the data ports (8259A data sheet, "Operation
+   Command Words"), which must be FFh. Line: `BISMUTH KERNEL PIC base=0x20
+   masks=0xff,0xff`, or `BISMUTH KERNEL PIC none`.
+2. **The local controller.** `CPUID` leaf 1 must report one (EDX bit 9;
+   SDM vol. 2A, "CPUID"). Then `IA32_APIC_BASE` (MSR 1Bh, SDM vol. 3A,
+   "Local APIC Status and Location"): bit 11 (enabled) set, bit 10 (x2APIC
+   mode, where the memory interface is off: "x2APIC Mode") clear, and its
+   base, bits 51:12, equal to the address the ACPI line gives (the MADT's
+   field, or the address override's when there is one, which can be above
+   4 GiB; the mapping does not care, since the controller is mapped as a
+   device, never through the map). Then, in this order, through the
+   mapping made for the `DEVICE` line: the task priority to 0; the
+   spurious-interrupt register to vector 255 with the software enable
+   (before any entry is unmasked: while the controller is software
+   disabled its entries' mask bits stay set, SDM "Spurious Interrupt"); the
+   timer's entry one-shot and masked on vector 48, its initial count 0,
+   which stops it (QEMU's firmware leaves it periodic, on vector 32,
+   masked and counting: the kernel assumes nothing and writes every
+   field), and its divisor 16; the error entry masked on vector 49; LINT0
+   and LINT1; and the error status register written with 0, then read
+   ("Error Handling"). Every register is read back: a local vector table
+   entry must be what was written but for its delivery-status and
+   remote-IRR bits, the others exactly.
+
+   **The other entries**, which the kernel does not use but real firmware
+   may have armed, are masked next: as many as the version register's
+   count of entries (bits 23:16, plus one) says exist, the performance
+   counters' entry (340h) from five entries (the P6 family), the thermal
+   sensor's (330h) from six (the Pentium 4) and the corrected machine
+   check's (2F0h) from seven (from the Nehalem microarchitecture on; SDM
+   vol. 3A, "Local APIC Register Address Map", "Local Vector Table" and
+   "Local APIC Version Register", the offsets and the rule written from
+   memory of the manual). Each is read, written back with its mask bit set
+   and its vector and delivery mode as the firmware left them, and must
+   read back so but for its status bit (`timing::other_entries`,
+   `timing::masked_entry`). QEMU's controller has six entries, so two:
+   `others=2`.
+
+   **LINT0 and LINT1** follow the MADT's local APIC NMI entries (type 4,
+   ACPI 6.5, section 5.2.12.7): one applies to this processor if its UID
+   is FFh or the UID of the local APIC entry whose ID is this processor's
+   (the ID register, bits 31:24). An input such an entry names gets the
+   NMI entry `Lint::from_acpi_nmi` builds, unmasked; the first entry for an
+   input wins. An input no entry names is masked: LINT0 as ExtINT, LINT1
+   as NMI. QEMU's MADT has one entry, FFh, conforming flags, LINT1, so
+   LINT1 reads `0x400` (NMI, edge, active high) and LINT0 `0x10700`. The
+   newer form for x2APIC processors (type 10, section 5.2.12.13), which
+   the ACPI reader returns as unknown, is not read: it describes
+   processors listed in x2APIC entries, and this one runs in xAPIC mode
+   with an 8-bit ID. An NMI that arrives goes to vector 2's stub, the
+   fault report on its own stack, as before.
+
+   **The return path's own test.** Then, interrupts still off, the kernel
+   loads every general register but `rsp` with a known value in one
+   `asm!` block (saving and restoring `rbx` and `rbp` itself, which cannot
+   be operands), sets every arithmetic flag, raises `int 255`, and
+   requires every register, the stack pointer and the flags back as they
+   were, the spurious count one higher, and the handler's count of ends
+   of interrupt unchanged: the spurious vector must send none
+   (`vectors::check_return_path`). The path gives the registers it saved
+   a pattern before restoring them, so a register it stopped saving comes
+   back wrong whatever the handler happened to leave in it. No test sets
+   the direction flag before an interrupt, so removing the path's `cld`
+   would not be noticed by any test. The same test
+   runs again across a real tick once the ticks are counted ("The ticks"
+   below). Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
+   timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2
+   returned=1`.
+3. **The I/O controllers.** Each the MADT lists (type 1, from the table's
+   entries, not the summary, which keeps only the first) is mapped, its
+   select register at 0 and window at 10h, 14h bytes (82093AA data sheet,
+   "Register Description"); its version register (index 1) is read through
+   them, which gives its inputs (bits 23:16, plus one, at most 120, the
+   most an 8-bit index reaches); and every input is masked, the low half
+   of its redirection entry first with the mask bit, then the high half,
+   and the low half read back masked. Nothing is routed: the timer used is
+   the local controller's own, and routing a line with the interrupt
+   source overrides (on QEMU, ISA line 0 arrives at input 2) is for the
+   first device that needs one. Line: `BISMUTH KERNEL IOAPIC id=0
+   at=0xfec00000 gsi=0 version=0x20 inputs=24 masked=24`. The legacy
+   controllers are masked in step 1, before this.
+
+**The other processors.** Only the first runs any of this. In the
+`processors` scenario the second is left as the firmware left it after
+its MP services ended (waiting, not running kernel code); the kernel
+sends it nothing, and nothing can interrupt it: no I/O controller input
+is unmasked and the local timer is the first processor's own.
+
+**When it goes wrong.** `BISMUTH KERNEL INTERRUPTS ERROR: ` and one of:
+`the processor has no local interrupt controller`, `the local interrupt
+controller is disabled: IA32_APIC_BASE=<value>`, `the local interrupt
+controller is in x2APIC mode: IA32_APIC_BASE=<value>`, `the local
+interrupt controller is at <address>, the ACPI tables say <address>`,
+`an NMI entry names local input <n>`, `an NMI entry has reserved flags`,
+`the local register at <offset> read back <value>`, `the legacy
+controllers' masks read back <value>,<value>`, `int 255 did not return as
+it must`, `a timer tick did not return as it must`, `before interrupts
+are on: in-service=<vectors> requested=<vectors>` (each list at most six
+vectors, then `,...`, or `none`), `the I/O interrupt controller at
+<address> states more inputs than 120: <n>`, `the I/O interrupt
+controller at <address> did not mask input <n>`; a mapping refused prints
+the `DEVICE ERROR` line. The kernel stops with its failure code. On QEMU
+none of these comes; they are tested on the development machine, and
+the return path's two tests and the in-service check were shown in QEMU
+with temporary changes (a register's save dropped, an end of interrupt
+sent for the spurious vector, a self-interrupt left requested).
+
+## Calibrating the timer
+
+The local timer counts at a rate that differs between machines, and
+QEMU's processor states neither a time-stamp counter rate nor a
+constant-rate counter (verification of issue 69), so the kernel measures
+it. The owner's choice (issue 59): against the HPET where the ACPI tables
+list one, else against the legacy interval timer's channel 2. Both sit
+behind one interface, `controllers::Reference`, read as raw counter
+values that `timing::Tally` adds up, wrapping: the HPET's main counter
+up, 64 or 32 bits; channel 2 down, 16 bits.
+
+**The HPET.** From the HPET table (`bismuth_timers::hpet::Description`),
+its base must be non-zero and on a 4 KiB boundary
+(`timing::hpet_table`, `timing::check_hpet_base`; the library's reader
+does not check these). A page-aligned base leaves the registers inside
+its page, so they cannot wrap past the top of the address range; a base
+past the processor's physical addresses is refused by the device
+mapping. A table the reader refuses, or a base refused here, is a
+malformed table: the kernel says so in `BISMUTH KERNEL CLOCK FALLBACK to
+the interval timer: <reason>` and uses the interval timer instead (shown
+in QEMU with the table cut to 40 bytes: `the HPET table is refused`). The
+HPET is mapped as a device, 500h bytes: its general registers and as
+many as 32 timers' at 100h + 20h × N, which pass the 400h of the
+library's `REGISTERS_SIZE` from the 25th timer on, all inside its page.
+Its capabilities register is read, and its period must be from 1 fs to
+the specification's limit of 100 ns (`Capabilities::read`; IA-PC HPET
+1.0a, section 2.3, "General Capabilities and ID Register"); QEMU's reads
+`0x009896808086a201`: 10 ns, a 64-bit counter, three timers.
+
+**Its timers' interrupts are turned off** before its counter can run, so
+that none the firmware left enabled can fire: a timer set for message
+delivery reaches the processor without passing an I/O controller input,
+so masking those inputs does not stop it. For every timer the
+capabilities register says exists (bits 12:8, plus one), the
+configuration and capability register is read and written back with
+Tn_INT_ENB_CNF (bit 2) clear and every other bit as read
+(`timing::hpet_timer_off`), and must read back so. The value is the
+library's `TimerConfiguration::apply` of what was read with only the
+enable cleared; `apply` refuses a route the timer cannot take, and QEMU's
+timers reset to one (`0x00ff010400000030`: route 0, which their routes
+`0x00ff0104` leave out, unused while the interrupt is off), so for such
+a value it is what was read with bit 2 cleared, which is what `apply`
+gives whenever it accepts.
+
+If its configuration says the counter is halted (ENABLE_CNF clear;
+QEMU's firmware leaves it so: `started=1`), the kernel sets ENABLE_CNF,
+keeping the other bits as read. It never writes the main counter, which
+would need it halted first: only differences are used. A 64-bit counter
+is read in halves, high, low, high, and if the two highs differ the low
+half again (`timing::counter_from_halves`); a 32-bit one's readings are
+taken far less than 2^32 ticks apart (42.9 s at 100 MHz).
+
+**Checked against the interval timer.** A clock whose stated rate is
+wrong makes the calibration wrong, and the ticks' time, measured by the
+same clock, agrees with it: with the HPET's stated period doubled (a
+temporary change), the kernel ticked at 200 Hz while saying 100, and its
+check of the ticks passed. So where there are both, the kernel counts
+one against the other before calibrating: it sets the interval timer's
+channel 2 counting (as below) and, if it moves, counts it over 10 ms of
+the HPET (`timing::CHECK_NS`), reading the HPET just before and just
+after each of its readings. The two agree if the interval timer's time
+lies within the HPET's bracket widened by `timing::CLOCK_TOLERANCE_PERCENT`,
+1%, either way (`timing::check_clocks`), so a delay between readings
+widens the bracket rather than making a disagreement. A host that stalls
+the guest for longer than one turn of the interval timer's 16-bit count
+(54.9 ms) between two of its readings makes it lose that turn, which one
+attempt cannot tell from a wrong clock, so the comparison is made up to
+`timing::CHECK_ATTEMPTS`, 3, times. That does not make a wrong clock
+fail every time. A clock up to about 1% wrong is accepted by design, and
+nothing limits how wide the bracket may be, so a host stall inside it
+widens the tolerance by the stall's length and a clock more wrong can
+pass: one 2% wrong with a 100 µs stall at the wrong moment, one twice
+wrong with a 4.9 ms stall. That was not reproduced in QEMU in 60
+attempts. Limiting the bracket's width, as the calibration does with
+`timing::WIDEST_BRACKET_NS`, is left for later.
+They are emulated from the same clock in QEMU: on an idle host the
+interval timer's time was within 0.1% of the middle of the HPET's
+bracket, and on a loaded one, where stalls widen the bracket, they
+agreed on the first attempt on every boot seen ("Measured" below). With
+the doubled period the kernel now stops with `the HPET and the interval
+timer disagree: hpet=10008800ns pit=5003429ns over the same stretch`.
+Where the interval timer does not move, or with only the interval timer,
+there is nothing to check against, and the line says `checked=0`. Line:
+`BISMUTH KERNEL CLOCK hpet at=0xfed00000 period=10000000 bits=64
+started=1 timers=3 checked=1 hpet=10024700ns pit=10014400ns`: the
+attempt they agreed on, the middle of the HPET's bracket and the
+interval timer's time.
+
+**The interval timer**, when no HPET table is listed: channel 2 is set
+counting down from 65536 over and over in rate-generator mode (mode 2),
+in the order gate off, command, count (0, meaning 65536, low byte then
+high), gate on, with port 61h written as `pit::gate_off` and
+`pit::gate_on` give (speaker off); it is read with the counter latch
+command and two reads of port 42h (82C54 data sheet, "Counter Latch
+Command"). Its rate is the PC's 105/88 MHz (`pit::RATE`). Readings must
+be less than 65536 ticks, 54.9 ms, apart: the waits read it every turn,
+microseconds apart. A free-running count serves both the calibration and
+the 100 ms the ticks take, longer than one 16-bit count lasts; so the
+rule that a one-shot count of N times between N and N + 1 periods does
+not apply here, though each reading is still off by up to one tick.
+Line: `BISMUTH KERNEL CLOCK pit channel=2 checked=0`. QEMU leaves its HPET out with
+`-machine hpet=off` (QEMU 11.1 lists the option under `-machine q35,help`),
+which the `no-hpet` scenario uses; `hpet=off,pit=off` leaves the interval
+timer out too, for the `no-clock` scenario.
+
+Either clock must be seen to move within `timing::ADVANCE_READS`
+(100,000) reads, or the kernel says `the reference clock did not move in
+100000 reads`. After that, every reading goes through `timing::Tally`,
+which refuses a clock that goes backwards (`the reference clock went
+backwards: from <reading> to <reading>`): a 64-bit counter read lower
+than before, or a 32-bit one that moved by half its range or more
+between two readings microseconds apart. The interval timer's 16-bit
+count cannot show its direction, since any reading is a step down from
+the last modulo 65536; against the HPET a wrong one would disagree. It
+also refuses a clock that reads the same `timing::STALL_READS` (100,000)
+times in a row during a wait (`the reference clock stopped: it read the
+same 100000 times in a row`). Both were shown in QEMU with temporary
+changes: an HPET read as 2^64 - 1 less its count, which before this
+check ended in `no tick within 50000 us`, and a clock that stops once
+the calibration starts.
+
+**The measurement.** The timer's entry is one-shot and masked, divided by
+16 (step 2 above); it counts down while masked (QEMU confirms: the
+calibration reads a count). The kernel reads the reference, writes the
+initial count 2^32 - 1, which starts the count, and reads the reference
+again; waits until 10 ms of reference time have passed
+(`timing::CALIBRATION_NS`, rounded up to whole ticks: 1,000,000 HPET ticks,
+11,932 interval-timer ticks); reads the reference, the current count and
+the reference again; and stops the timer. The reference time is taken
+between the middles of the two pairs of readings
+(`timing::between_middles`), so a delay next to either access counts
+half. The rate is the counted ticks times the reference's rate over the
+reference ticks, exactly, with the library's `frequency`, rounded to the
+nearest Hz (`timing::calibrated_rate`); a count of zero, a count that ran
+out, or a rate that rounds to zero is refused. The periodic initial count
+for 100 Hz is the rate over 100, rounded to the nearest, from 1 to
+2^32 - 1 (`timing::periodic_count`).
+
+**More than one measurement.** One measurement alone is wrong whenever
+the host stalls the guest inside one of its brackets: the middle of that
+bracket is then far from the moment the count started or was read, and
+the rate is off by up to half the bracket over the 10 ms. A stall
+anywhere else does not matter, since QEMU's HPET, interval timer and local
+timer all follow the host's clock (with QEMU suspended from the host a
+millisecond at a time during the calibration, every measurement whose
+brackets stayed narrow came within 0.13% of nominal). Under QEMU the first
+measurement's brackets are always wide, 0.19 to 0.59 ms on a loaded host
+without forced stalls (0.18 to 0.49 ms on an idle one, against 14 to
+34 µs for the later ones), and it reads up to 2.3% high: likely QEMU
+translating the code it runs for the first time, inside the start
+bracket. That was the old single measurement, and why the rate used to
+read up to 3% high on a loaded host, and 5.7% once. So the kernel measures up to
+`timing::MEASUREMENTS`, 5, times, until two agree (`timing::settle`):
+a measurement whose two brackets together are wider than
+`timing::WIDEST_BRACKET_NS`, 100 µs (so at most 0.5% of error), is set
+aside; of the rest, the first two to agree within
+`timing::AGREE_PER_10000`, 0.5% of the lower, give their mean. If no two
+agree by the fifth, the rate is the median of those not set aside (of all
+of them if every one was), the line says `agreed=0`, and the kernel goes
+on. Each measurement is one 10 ms wait of the reference with its own
+bound, so the calibration takes 20 ms at the least and 50 ms at the most
+where it used to take 10; under QEMU it took three (30 ms) on most boots,
+the first being set aside.
+
+**The ticks.** First the local controller's in-service and request
+registers are read (eight words each, at 100h and 200h; SDM vol. 3A,
+"Interrupt, Task, and Processor Priority", from memory): a vector the
+firmware left in service would hold back every interrupt of its class
+and below until an end of interrupt nobody sends, and one left requested
+would be delivered at once, to a gate that reports it as a fault, so any
+bit set stops the kernel with a line naming the vectors
+(`timing::check_idle`; shown in QEMU with a self-interrupt on vector 64
+left requested, which before this check gave `BISMUTH KERNEL FAULT
+vector=64 interrupt` at the first `sti`). Then the timer's entry is made
+periodic and unmasked on vector 48, the end-of-interrupt register's
+address given to the handler, the initial count written (which starts
+it), and interrupts turned on. The kernel waits for the first tick for at
+most `timing::FIRST_TICK_WAIT_NS`, 2 s, of reference time, then for 10
+more for at most `timing::TICKS_WAIT_NS`, 5 s, reading the reference every
+turn (`timing::count_ticks`). Each count it keeps is the one the wait's
+condition saw, never read again after it, so a tick that lands just after
+can neither add an eleventh nor move the start by a period. Then, with
+the ticks counted, it waits with `hlt` for one more tick with every
+general register holding a known value, as the `int 255` test does, and
+requires them, the stack pointer and the arithmetic flags back
+(`vectors::check_tick_return`). Then it turns interrupts off, masks the
+timer and stops it, whatever happened, before it reports anything.
+
+The elapsed time is the reference time from the turn that saw the first
+tick to the turn that saw the tenth after it. It must be at least
+`timing::LEAST_PERCENT`, 70%, of 10 periods, 70 ms. Ticks are never
+early by the timer's own count, so taking clearly less than their time
+means the calibration or the count is wrong: a timer running twice as
+fast as asked takes at most half. The first tick seen being late
+shortens the time from it to the tenth after it, the later ones keeping
+to the timer's schedule, so 30%, three periods, is left for that. There
+is no most: under QEMU without acceleration the ticks arrive when the
+host gets round to them, so how late they are measures the host, not the
+kernel (with one other QEMU running, ten ticks took 155 ms, about
+15.5 ms each, on nearly every boot; "Measured" below). Line:
+
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=9632`
+
+the clock, the measured rate after the divisor, how many measurements
+were taken, how many of them were set aside for a wide bracket and
+whether two agreed, the divisor, the rate asked, the periodic count, the
+ticks counted after the first, their time in microseconds, and how deep
+the stack went from before the calibration to after the last tick,
+interrupt frames included, measured as the proof's figure is (from the
+stack's top, so it includes `kernel_main`'s and `start_timer`'s frames).
+It grew from 6,720 to about 8,930 bytes with the register tests, whose
+arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
+calibration's several measurements (`calibrate_and_tick` keeps them for
+`timing::settle`), and to 10,400 once the PCI walk joined the kernel.
+
+**Every wait is bounded.** Each is a counted loop that reads the
+reference clock every turn, at most `timing::turn_limit` turns: the
+wait's reference time over `timing::LEAST_TURN_NS`, 50 ns, less than any
+clock read takes, so a clock that keeps time never meets it. The waits on
+the timer also end at their reference time. The bounds as they stand:
+
+| Wait | Ends at, by the reference clock | Turns at most | A clock that stops | A clock that creeps |
+|---|---|---|---|---|
+| The clock moving at all | - | 100,000 reads | `did not move in 100000 reads` | - |
+| The HPET against the interval timer, each attempt | 10 ms of the HPET | 200,000 | `stopped: ... 100000 times in a row` | `a wait reached its bound of 200000 turns` |
+| Each of the calibration's measurements, at most 5 | 10 ms | 200,000 | the same | the same, in under a second |
+| The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
+| The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
+
+A clock that stops is one that reads the same 100,000 times in a row
+(`timing::STALL_READS`): with the HPET frozen once the calibration
+starts (a temporary change that still reads it, so each turn costs what
+it would), the kernel stopped with its line, and the boot took about as
+long as a normal one, 3.6 to 3.9 s end to end: 100,000 turns at the cost
+measured below come to about 0.36 s with the HPET and 0.1 s with the
+interval timer. A clock that creeps moves too seldom to count as
+stopped yet too slowly for the wait's time to come: one that moved a
+tick every 50,000 reads from the calibration on ended at the calibration's
+200,000 turns, the boot taking about 0.6 s longer than a normal one
+with the HPET (4.1 to 4.3 s against 3.5 to 3.6 s) and 0.3 to 0.5 s with
+the interval timer. Before this round every wait had one bound of 4,000,000 turns,
+which with the HPET frozen took 13.9 s on a loaded host (about 3.5 µs a
+turn), and with the interval timer 4.4 s; a single bound of 100,000,000
+turns, tried on the way, took 419 s and 147 s with the creeping clock,
+which is why each wait now has its own. Under QEMU without acceleration
+on an idle host a turn costs about 3.6 µs with the HPET (2,726 to 2,809
+turns in the 10 ms calibration) and 1.0 to 1.2 µs with the interval
+timer (8,278 to 10,226). A timer that never fires ends after 2 s of
+reference time (`no tick within 2000000 us`), which the `timer-masked`
+scenario shows: its kernel leaves the timer's entry masked.
+
+**Measured.** On the development machine (QEMU 11.1 without
+acceleration, debug kernel, a 12-core host). With one measurement, as
+before this change: over twelve runs of the boot test, 204 boots, seven
+of the runs with three more QEMU boots of the normal disk and a release
+build of the workspace running alongside the whole time ("loaded" below),
+the rate ran from 62,105,555 to 66,035,689 Hz, 0.6% below to 5.7% above
+QEMU's nominal 1 GHz over 16 (62,500,000); the highest failed the boot
+test's 5% once. In 150 more loaded boots it ran from 0.04% to 2.98%
+above; with QEMU suspended from the host for 1 ms in every 1.2 ms from
+the `PIC` line to the `TIMER` line (forcing stalls into the calibration),
+from 20.6% below to 43.5% above over 60 boots with the HPET, 31 of them
+past 5%, and from 10.2% below to 19.5% above over 30 with the interval
+timer. With the measurements of this change, on the same disk and load:
+over 210 loaded boots and 917 more, from 0.16% below to 0.19% above
+(62,401,406 to 62,620,544 Hz, the widest seen across both sets, not a
+bound); with forced stalls, from 0.07% below to 0.07% above over
+100 boots with the HPET and from 0.06% below to 0.08% above over 50 with
+the interval timer. Every boot set the first measurement aside; loaded,
+205 of the 210 took three measurements and 5 took four; with forced
+stalls most took three and some four or five, and three of the 150
+reported `agreed=0` (five measurements, four set aside, the one left
+within 0.06% of nominal). Two measurements with narrow brackets in one
+boot were never more than 0.27% apart. The ten ticks took from 91,502 to
+184,034 µs over the same 1,127 loaded boots (the widest seen, not a
+bound), and up to 162 ms and 170,007 µs on loaded hosts before
+this round, when the kernel still refused them; with even one other QEMU
+running, most boots took about 155 ms, the ticks coming about 15.5 ms
+apart. QEMU's timers follow the host's clock and fire when the host gets
+round to them, so under emulation the ticks' time depends on the host,
+not the kernel, and the kernel holds it only from below. The HPET's
+middle over the comparison ran from 10,015,500 to 16,101,100 ns (the
+stretch lasting longer when the host stalls the guest), and the interval
+timer's time was from 6.6% below to 2.2% above it on a loaded host,
+within 0.1% on an idle one; every comparison agreed on its first
+attempt. The `stack=` figure was from 8,928 to 9,056 bytes before this
+change and from 9,632 to 9,664 with it.
+
+**When it goes wrong.** `BISMUTH KERNEL TIMER ERROR: ` and one of: `the
+HPET's period is zero or above 100 ns: capabilities=<value>`, `the
+HPET's timer <n> kept its interrupt on`, `the reference clock did not
+move in <n> reads`, `the reference clock stopped: it read the same <n>
+times in a row`, `the reference clock went backwards: from <reading> to
+<reading>`, `the HPET and the interval timer disagree: hpet=<ns>ns
+pit=<ns>ns over the same stretch`, `a wait reached its bound of <n>
+turns`, `the local timer ran out during the calibration`, `the
+calibration counted no local timer ticks`, `no periodic count for the
+measured rate: <n> Hz`, `no tick within <n> us`, `only <n> ticks arrived
+in the time allowed`, `the ticks took <n> us, less than the least <n>
+us`, `no time for <n> ticks fits in 64 bits`. The kernel stops with its
+failure code. A malformed HPET table (`the HPET table is refused`, `the
+HPET's base is zero or unaligned: <address>`) is not an error but the
+`CLOCK FALLBACK` line.
+
+## The interrupt path
+
+This is the kernel's first interrupt that returns. The two returning
+stubs (`kernel/src/vectors.rs`) push their vector and jump to one path,
+`bismuth_returning`, which:
+
+1. pushes the nine registers a System V function may change (`rax`,
+   `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`) and `rbp`; the function
+   keeps `rbx`, `rbp`, `rsp` and `r12` to `r15` by the calling convention
+   (System V AMD64 psABI, section 3.2.1). There are no vector or x87
+   registers to save: the kernel's target, `x86_64-unknown-none`, is
+   soft-float;
+2. passes the vector in `rdi`, keeps the stack pointer in `rbp`, aligns
+   the stack down to 16 bytes so the call leaves it 8 below a 16-byte
+   boundary at the function's entry, as the convention requires, and
+   clears the direction flag, which the convention requires clear;
+3. calls `vectors::interrupt`, which counts the tick in an atomic static
+   and writes 0 to the end-of-interrupt register (SDM vol. 3A,
+   "End-of-Interrupt (EOI)"), or for the spurious vector counts it and
+   writes nothing, since the controller sets no in-service bit for a
+   spurious interrupt ("Spurious Interrupt"); each end of interrupt is
+   counted, so the self-test can see the spurious vector sends none;
+4. gives the nine registers it saved for the call a pattern, all ones, a
+   safeguard so that the self-test notices a register the path stops
+   saving whatever the call left in it (with the save of `r8`, `r11` or
+   `rbp` dropped, the earlier test, which only compared the registers the
+   handler happened to change, passed; now each stops the kernel with
+   `int 255 did not return as it must`, and with the `int 255` test
+   passed by force, `a timer tick did not return as it must`);
+5. puts the stack pointer back from `rbp`, pops the ten registers, drops
+   the vector and returns with `iretq`, which restores `RIP`, `CS`,
+   `RFLAGS` (interrupt and direction flags included), `RSP` and `SS` from
+   the processor's frame (SDM vol. 3A, "Returning from an Interrupt or
+   Exception Handler" and "64-Bit Mode Stack Frame"; vol. 2A,
+   "IRET/IRETD/IRETQ").
+
+**What it relies on.** Both gates are interrupt gates, so interrupts are
+off while the handler runs and no maskable interrupt nests; the gates
+name no interrupt stack, so it runs on the stack in use, the kernel's,
+since nothing runs in ring 3; the code interrupted keeps nothing below
+its stack pointer (the target has no red zone, `disable-redzone`); the
+handler does not unwind (the kernel aborts on a panic) and touches only
+atomics and the end-of-interrupt register, whose address is stored once,
+before interrupts are turned on, from the controller's checked mapping,
+which is never unmapped. The state it touches is atomic statics; the
+frame tracker and the device area stay in `kernel_main`.
+
+**How deep it goes.** The processor's frame, 40 bytes (the processor
+aligns the stack pointer down to 16 bytes first, which can add 8); the
+vector and ten registers, 88; the return address, 8; and `interrupt`'s
+own frame, a few words in the debug kernel: about 200 bytes on top of
+what was running. The path's alignment adds nothing: the processor's
+five words leave the stack pointer 8 past a multiple of 16 and the
+eleven pushes bring it back to one, so its `and` never changes it; it is
+kept as a cheap safeguard, should the pushes change. The `stack=` figure
+on the `TIMER` line, from 10,400 to 10,432 bytes from the stack's top
+over the boot test's scenarios (9,632 to 9,664 before the PCI walk's
+step joined the kernel, whose lines grew the kernel's line type from 160
+to 256 bytes; 6,720 before the register tests; 8,928 to 9,056 while the
+calibration took one measurement), includes it,
+and the boot test holds it to 16 KiB.
+
+**A fault inside the handler, or with interrupts on.** A fault is
+delivered through its own vector's stub, which reports and stops, on the
+same stack; with interrupts on the report is the same as with them off,
+since the fault stubs do not depend on `RFLAGS.IF` and their gates turn
+interrupts off on the way in. The `fault-interrupts-on` scenario shows
+it: its kernel leaves the timer running and interrupts on after the
+`TIMER` line, so its walk of the PCI buses runs with ticks arriving,
+then waits for one more tick (a counted loop; without one it
+makes no fault and the kernel's normal end fails the test) and runs
+`ud2`, and must report `vector=6 #UD` with `RIP` in its code. A fault
+inside `interrupt` itself would be reported with its `RIP` there; no
+scenario makes one. A non-maskable interrupt still goes to its own
+stack's fault report, so returning from one with `iretq` (which would let
+another in over its frame) does not arise.
+
 ## The PCI buses
 
-Once the leak test has its counts, the kernel finds the devices on the
+Once its timer has ticked, the kernel finds the devices on the
 PCI buses and prints one line for each function it finds. It only reads:
 it sizes no address register (that needs writes, and belongs with the
 first driver), enables nothing and writes no register, the command
 register included. What is walked, what is checked and what the lines
 say is decided in `kernel/src/pci.rs`, which has no hardware code and is
 tested through `xtask`; `kernel/src/ecam.rs` gives it the mappings and
-the reads, and `kernel_main` calls it once, after the leak test and
-before the deliberate faults. Every byte of the MCFG and of the headers
+the reads, and `kernel_main` calls it once, after the leak test and the
+interrupt controllers and timer (`start_timer`), and before the
+deliberate faults. Every byte of the MCFG and of the headers
 is decoded by the `bismuth-pci` library.
 
 **Configuration space.** Each function of a PCI device has 256 bytes of
@@ -931,7 +1496,7 @@ and last bus. The base is bus 0's even when the entry starts at a later
 bus.
 
 **Finding the MCFG.** `acpi::find` reads the root pointer and the table
-of tables again, as `acpi::read` does (the same checked reads: only ACPI
+of tables again, as `acpi::read_tables` does (the same checked reads: only ACPI
 memory inside the reach), then each listed table's header until one has
 the signature `MCFG`, and lends that table whole, exactly its stated
 length; a listed table that may not be read before it stops the search.
@@ -948,9 +1513,10 @@ each entry before walking any:
 **What is mapped.** Configuration space is device memory, so it is
 mapped with `device::map`, uncached. A whole window can be 256 MiB,
 256 MiB of the device area for good and its table frames: mapped
-straight after the local interrupt controller's page, 128 last-level
-tables (one per 2 MiB; the first 2 MiB's table is the controller's) and
-no directory, as the test of `pci::table_frames` counts; at most 129
+straight after the pages mapped before it (on QEMU's machine the local
+interrupt controller's, the I/O interrupt controller's and the HPET's,
+one each), 128 last-level tables (one per 2 MiB; the first 2 MiB's table
+is the local controller's) and no directory, as the test of `pci::table_frames` counts; at most 129
 last-level tables and two directories wherever it starts. QEMU's machine
 has one bus in use. So the kernel maps one bus at a time, 1 MiB, 256
 pages, and only the buses it walks. Each entry's whole window is
@@ -967,14 +1533,17 @@ upward from its start and nothing is mapped past the last mapping, so a
 mapping takes one last-level table for each 2 MiB, one directory for
 each 1 GiB and one directory-pointer table for each 512 GiB it touches
 that the mappings before it did not (`pci::table_frames`, tested against
-the `paging` library's own count). The local interrupt controller's
-page leaves the device area's first last-level table with 511 pages
-free; bus 0's 256 pages fit in it, so the walk of QEMU's machine takes
-no frame, and every second bus after needs one more. The kernel checks
-that each bus's mapping took exactly the frames planned, and the walk's
-line gives them and the frames in use after it, which the boot test
-holds to the leak test's: the block, the four table frames before, and
-these.
+the `paging` library's own count). The three pages mapped before the
+walk on QEMU's machine (two without an HPET) leave the device area's
+first last-level table with 509 pages free; bus 0's 256 pages fit in it,
+so the walk of QEMU's machine takes no frame, and every second bus after
+needs one more: in the `pci-bridge` scenario bus 1's pages run from the
+first table into a second, which bus 2's share, one frame in all. The
+kernel checks that each bus's mapping took exactly the frames planned,
+and the walk's line gives them and the frames in use after it, which the
+boot test holds to the leak test's: the block, the four table frames
+before (the interrupt controllers' and the HPET's pages take none, being
+in the local controller's table), and these.
 
 **The walk.** For each entry in table order, the kernel first checks
 that its buses do not end before they start, that its window fits in 64
@@ -1105,7 +1674,7 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15448`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15624`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
@@ -1140,7 +1709,8 @@ bytes (19,416 with the bus limits added) to 15,448 in the debug kernel
 on every scenario the boot test walks in, 15,464 in the
 `fault-read-hole` kernel (an earlier review measured 14,744 for the
 old code with the pages' lookups taken out, the lookup's reader with
-them). It includes the frame of `kernel_main` and the
+them); with the timer's step before the walk it is 15,624, and 15,640
+in the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
@@ -1204,9 +1774,10 @@ boots like the normal kernel up to `BISMUTH KERNEL TABLES OK` and then,
 on its own descriptor tables, reads the hand-off structure and prints its
 `MEMORY` line (`docs/boot.md`), proves the map of physical memory, reads
 the ACPI tables, sets up its free memory, switches to its own address
-table, maps the local interrupt controller, runs its leak test and walks
-the PCI buses, printing each line, then makes its fault, on its own
-address table, and
+table, maps the local interrupt controller, runs its leak test, sets up
+the interrupt controllers and lets its timer tick and walks the PCI
+buses, printing each line, then makes its fault, on its own address
+table, with interrupts off again but for `fault-interrupts-on`, and
 must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
 exit with 67. The line's vector, name and error code must be
 exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
@@ -1226,11 +1797,12 @@ does QEMU have a 2 MiB block inside the reach that holds no memory.
 | `fault-run-data` | calls a byte of its writable segment | `vector=14 #PF error=0x11` | writable | stack | writable |
 | `fault-guard-page` | reads the guard page below its stack | `vector=14 #PF error=0x0` | code | stack | guard page |
 | `fault-stack-overflow` | calls itself until the stack runs out | `vector=8 #DF error=0x0` | not checked | guard page or the stack's lowest page | - |
-| `fault-last-vector` | raises vector 255 with `int 255` | `vector=255 interrupt error=0x0` | code | stack | - |
+| `fault-unowned-vector` | raises vector 254, the last nobody owns, with `int 254` | `vector=254 interrupt error=0x0` | code | stack | - |
 | `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the map | stack | the map |
 | `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | the map |
 | `fault-read-lower` | reads the free page's physical address as a lower-half address, which the firmware mapped to itself | `vector=14 #PF error=0x0` | code | stack | lower |
 | `fault-run-device` | calls the local interrupt controller's mapping | `vector=14 #PF error=0x11` | the device page | stack | the device page |
+| `fault-interrupts-on` | leaves the timer running and interrupts on, waits for a tick, runs `ud2` | `vector=6 #UD error=0x0` | code | stack | - |
 
 **What they prove.** That the kernel's tables are in use, not the
 firmware's: the line is the kernel's and no firmware banner appears. That
@@ -1245,16 +1817,19 @@ The overflow shows a fault on a broken stack is still reported, on the
 double fault's own stack: it arrives as a double fault, not a page fault,
 because the page fault cannot be delivered on the overflowed stack (its
 RSP is in the guard page or just above it, and the manual leaves its RIP
-undefined, so it is not checked). `fault-last-vector` shows the table
-covers all 256 vectors: with one entry fewer, `int 255` raises a
-general-protection fault instead. The last two show the processor holds
+undefined, so it is not checked). `fault-unowned-vector` shows a vector
+nobody owns still leads to the report; that the table covers all 256
+vectors is shown by every boot's own `int 255`, which with one entry
+fewer would raise a general-protection fault instead.
+`fault-interrupts-on` shows a fault taken with interrupts on and the
+timer ticking is reported the same. `fault-run-map` and `fault-read-hole` show the processor holds
 the map of physical memory to what the boot stage built: its pages do not
 run (0x11, at an address in the map), and a block it leaves out is really
 missing (0x0, a read). And every one of them is taken on the kernel's
 own address table, so the interrupt table, the task state segment, the
 emergency stacks and the stubs are all reached through it: had any of
 them been in the lower half, the first fault after the switch would not
-have been delivered. The new two show the switch removed the firmware's
+have been delivered. `fault-read-lower` and `fault-run-device` show the switch removed the firmware's
 mappings (the page the read hits was the firmware's, mapped to itself,
 until the switch; QEMU's run printed `cr2=0xfe45000`) and that a device
 mapping does not run (0x11 at `0xffff808000000000`, no read of the
@@ -1263,7 +1838,8 @@ controller made).
 **What they do not prove.** Only these vectors are raised; the other
 stubs are checked only through the shared mask and the table's test. The
 non-maskable interrupt and machine check stacks are set up but never used.
-Nothing returns from a handler, so nothing shows that a handler could. The
+Only the timer's and the spurious interrupt's handlers return; a fault
+inside the timer's handler is not made by any scenario. The
 read-only scenario does not show that the kernel's own `CR0.WP` write
 matters, since QEMU's firmware already sets it. And QEMU imitates the
 processor; a real one could differ in details such as the saved RIP of a

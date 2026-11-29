@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-seven scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-two scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -34,9 +34,11 @@ the same kernel file on the development machine: its entry point, its
 segments, its size and the checksum of its pages; and from the memory
 QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
-interrupt hardware its ACPI tables describe.
+interrupt hardware its ACPI tables describe, what its interrupt
+controllers read back, and its timer's rate within a tolerance chosen
+from measured runs.
 
-There are thirty-seven scenarios: a good boot, kernel files that are
+There are forty-two scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
@@ -49,21 +51,38 @@ on the buses it roots), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
-large enough for its frame tracker's bitmap, and eleven deliberate
-faults, all made on the kernel's own address table, two of them through
-the map of physical memory, one at a lower-half address the firmware had
-mapped and one into the kernel's first device mapping. Three run with 5 GiB,
+large enough for its frame tracker's bitmap, a machine without an HPET
+(the timer is measured against the interval timer), one without an HPET
+or an interval timer, a kernel whose timer never fires, and twelve
+deliberate faults, all made on the kernel's own address table, two of
+them through the map of physical memory, one at a lower-half address the
+firmware had mapped, one into the kernel's first device mapping and one
+with interrupts on. Three run with 5 GiB,
 `large-memory`, `acpi-root-in-hole` and the fault `fault-read-hole`; the
 rest, among them `fault-run-map`, run with 256 MiB. Every scenario whose
 kernel ends normally, and every fault scenario, expects its ACPI line, its
 frame tracker's line, the line for its switch to its own address table,
-the line for its first device mapping, its leak test's line and the
-lines of its walk of the PCI buses, one per function QEMU's monitor
-lists for the machine, with the frames the tables took held to the
-tracker's counts. `docs/boot.md`, "How it is
+the line for its first device mapping and its leak test's line, with the
+frames the tables took held to the tracker's counts, then its interrupt
+controllers' lines and its timer's line: the HPET and the interval timer
+agreeing, the tick count exact, the timer's rate within 5% of QEMU's
+with from 2 to 5 measurements behind it, agreeing or not, and the ticks'
+time held from below to the kernel's own floor of 70% and from above
+only to 2 s, since under QEMU without acceleration how late the ticks
+arrive depends on the host, not the kernel (over twelve boot test runs,
+seven of them with three more QEMU boots and a release build running
+alongside: rate 0.6% below to 5.7% above nominal with the calibration's
+single measurement of then, the highest once past the 5% and failing
+that run under load; 0.12% below to 0.13% above over 210 loaded boots
+with its measurements now; ten ticks from 97 to 159 ms, every
+comparison of the clocks agreeing on its first attempt;
+`docs/kernel.md`, "Calibrating the timer"), then the lines of its walk
+of the PCI buses, one per function QEMU's monitor lists for the machine,
+with the frames the buses' mappings took held to the tracker's counts
+too. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
-fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
-on the development machine and a 5 GiB one about 4 s; the code host's
+fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)
+on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
 
 **What the expected lines depend on.** Most expected lines hold what
@@ -88,8 +107,9 @@ Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
-the local interrupt controller, failed its leak test, could not walk
-the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
+the local interrupt controller, failed its leak test, could not set up
+its interrupt controllers, measure its timer or get its ticks, could not
+walk the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
