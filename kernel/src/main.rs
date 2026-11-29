@@ -12,7 +12,8 @@
 //! interrupt controller into its device area, runs its leak test, sets up
 //! the interrupt controllers, calibrates its timer and takes ten timer
 //! interrupts, finds the MCFG among the ACPI tables and walks the PCI
-//! buses it describes, printing a line for each function found, then, if
+//! buses it describes, printing a line for each function found, reaches
+//! the first NVMe controller found and prints what its registers say, then, if
 //! the boot stage found a screen, maps its frame buffer, replays the lines
 //! printed so far onto it and draws every later line there as well as on
 //! the serial port, then prints one more line, and stops.
@@ -28,10 +29,12 @@ mod device;
 mod ecam;
 mod entry;
 mod fault;
+mod found;
 mod frames;
 mod handoff;
 mod load;
 mod mirror;
+mod nvme;
 mod pci;
 mod physical;
 mod port;
@@ -39,6 +42,7 @@ mod proof;
 mod screen;
 mod serial;
 mod space;
+mod storage;
 mod takeover;
 mod timing;
 mod vectors;
@@ -162,12 +166,23 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     };
     // The ACPI tables, through the map. Without them the next steps (the
     // interrupt controllers) cannot be taken, so an error stops the kernel
-    // like the others.
+    // like the others. A listed table it does without that cannot be read
+    // is a line of its own, for the first few, and the reading goes on.
     let memory = AcpiMemory {
         read: &read,
         physical: &physical,
     };
-    let tables = match acpi::read_tables(&read, &memory) {
+    let mut skipped = 0u64;
+    let result = acpi::read_tables(&read, &memory, &mut |skip| {
+        if skipped < acpi::SKIPS_SHOWN {
+            print_line(&serial, &acpi::skip_line(&skip));
+        }
+        skipped = skipped.saturating_add(1);
+    });
+    if let Some(line) = acpi::more_skipped_line(skipped) {
+        print_line(&serial, &line);
+    }
+    let tables = match result {
         Ok(tables) => {
             serial.write_str(acpi::summary_line(&tables.summary).as_str());
             tables
@@ -217,7 +232,22 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // ticked: the buses walked are mapped into the device area after the
     // interrupt controllers' and the HPET's pages, and their table frames
     // counted.
-    ecam::walk_buses(&mut memory, root, &mut devices, &read, &physical, &serial);
+    // What the walk found and the buses' mappings, kept for the drivers
+    // for as long as the kernel runs: this function never returns.
+    let mut kept = found::Kept::new();
+    ecam::walk_buses(
+        &mut memory,
+        root,
+        &mut devices,
+        tables.mcfg,
+        &physical,
+        &mut kept,
+        &serial,
+    );
+    // The first NVMe controller the walk kept: its register block sized,
+    // mapped after the buses' pages, decoding on, its registers read. Any
+    // failure is a line and the kernel goes on.
+    storage::read_controller(&mut memory, root, &mut devices, &physical, &kept, &serial);
     // The screen, if the boot stage found one, last before the deliberate
     // faults: the lines printed so far are replayed onto it from the early
     // text, and from here every line is drawn there too, the fault reports

@@ -16,7 +16,10 @@
 //! - [`Console`]: a grid of character cells on a surface, kept in bytes
 //!   the caller lends and drawn from them, never read from the surface,
 //!   with a cursor, control characters, wrapping and scrolling, written to
-//!   through [`core::fmt::Write`].
+//!   through [`core::fmt::Write`];
+//! - `ReadingConsole`, with the `read-back` feature and in the library's
+//!   tests: the console as it was before it kept a grid, which scrolls by
+//!   moving pixels, the reference the console's picture is held to.
 //!
 //! Nothing here touches the hardware: asking the firmware for a mode and
 //! mapping the frame buffer are the caller's work, and the frame buffer
@@ -57,6 +60,8 @@ mod console;
 pub mod font;
 mod glyphs;
 mod mode;
+#[cfg(any(test, feature = "read-back"))]
+mod reading;
 mod surface;
 
 pub use console::{Console, covered};
@@ -64,6 +69,8 @@ pub use mode::{
     BYTES_PER_PIXEL, Channel, Colour, Layout, MODE_INFORMATION_SIZE, ModeInformation, PixelFormat,
     pixel_format,
 };
+#[cfg(any(test, feature = "read-back"))]
+pub use reading::ReadingConsole;
 pub use surface::{Rect, Surface};
 
 /// Why a mode, a buffer or a console was refused.

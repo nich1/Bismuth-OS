@@ -1506,79 +1506,6 @@ fn a_new_console_forgets_what_its_grid_held() {
     assert_eq!(read_grid(console.surface(), 2, 1, 1, INK, PAPER), ["ab"]);
 }
 
-/// The console as it was before it kept a grid: each character drawn as
-/// it comes, and a scroll that reads the surface and moves its pixels up
-/// (`Surface::scroll_up`). The picture the console is held to.
-struct ReadingConsole<'a> {
-    surface: Surface<'a>,
-    scale: u32,
-    columns: u32,
-    rows: u32,
-    column: u32,
-    row: u32,
-}
-
-impl<'a> ReadingConsole<'a> {
-    fn new(surface: Surface<'a>, scale: u32) -> ReadingConsole<'a> {
-        let columns = surface.width() / (8 * scale);
-        let rows = surface.height() / (16 * scale);
-        ReadingConsole {
-            surface,
-            scale,
-            columns,
-            rows,
-            column: 0,
-            row: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.surface.clear(PAPER);
-        self.column = 0;
-        self.row = 0;
-    }
-
-    fn next_line(&mut self) {
-        if self.row + 1 < self.rows {
-            self.row += 1;
-        } else {
-            let grid = Rect {
-                x: 0,
-                y: 0,
-                width: self.columns * 8 * self.scale,
-                height: self.rows * 16 * self.scale,
-            };
-            self.surface.scroll_up(grid, 16 * self.scale, PAPER);
-        }
-    }
-
-    fn write_char(&mut self, character: char) {
-        match character {
-            '\n' => {
-                self.column = 0;
-                self.next_line();
-            }
-            '\r' => self.column = 0,
-            '\t' => self.column = ((self.column / 8 + 1) * 8).min(self.columns),
-            other => {
-                if self.column >= self.columns {
-                    self.column = 0;
-                    self.next_line();
-                }
-                self.surface.draw_glyph(
-                    self.column * 8 * self.scale,
-                    self.row * 16 * self.scale,
-                    font::glyph(other),
-                    self.scale,
-                    INK,
-                    PAPER,
-                );
-                self.column += 1;
-            }
-        }
-    }
-}
-
 /// Writes `text` to a cleared console and to a cleared [`ReadingConsole`]
 /// on screens of the same shape, a form feed standing for a clear of
 /// both, and asserts that every byte of the two buffers, padding
@@ -1596,8 +1523,8 @@ fn same_as_reading(
     let mut cells = vec![0x5A; (columns * rows) as usize + spare];
     let surface = Surface::new(&mut kept.bytes, kept.layout).unwrap();
     let mut console = Console::new(surface, &mut cells, scale, INK, PAPER).unwrap();
-    let mut reference =
-        ReadingConsole::new(Surface::new(&mut read.bytes, read.layout).unwrap(), scale);
+    let surface = Surface::new(&mut read.bytes, read.layout).unwrap();
+    let mut reference = ReadingConsole::new(surface, scale, INK, PAPER).unwrap();
     console.clear();
     reference.clear();
     for character in text.chars() {
@@ -1611,7 +1538,7 @@ fn same_as_reading(
     }
     assert_eq!(
         console.cursor(),
-        (reference.column, reference.row),
+        reference.cursor(),
         "{columns} by {rows} at {scale}: {text:?}"
     );
     if let Some(at) = (0..kept.bytes.len()).find(|&at| kept.bytes[at] != read.bytes[at]) {

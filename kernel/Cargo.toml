@@ -33,6 +33,8 @@ bismuth-timers = { path = "../timers" }
 # The MCFG and the configuration header, for the kernel's walk of the PCI
 # buses.
 bismuth-pci = { path = "../pci" }
+# The NVMe controller's registers, read through its mapping.
+bismuth-nvme = { path = "../nvme" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only

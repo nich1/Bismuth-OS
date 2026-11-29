@@ -320,7 +320,14 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-12,144 bytes (12,160 with 5 GiB; 11,888 with the timer and the walk but
+16,064 bytes, with 256 MiB and with 5 GiB alike, and 16,080 in the
+`fault-read-hole` kernel, since `kernel_main` holds what the
+PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
+before that 12,896 with 256 MiB and with 5 GiB alike, and 12,912 in the
+`fault-read-hole` kernel (12,144, and 12,160 with 5 GiB, before the ACPI
+reading came to keep the MCFG and skip the tables it cannot read, which grew
+`kernel_main`'s frame by 752 bytes, as the `TIMER` figure shows
+too; 11,888 with the timer and the walk but
 not the screen, whose step, merged in after them, grew `kernel_main`'s
 frame by 256 bytes, as the `TIMER` and `PCI WALK` figures show too;
 11,696 with the timer and not the PCI walk, 11,712 with
@@ -400,27 +407,72 @@ outlives the reading.
 names one (revision 2 or more and a non-zero address), else the RSDT, and
 it must have the signature the root pointer said; then, in the order the
 table of tables lists them, the header of every listed table; the first
-MADT is read whole, and so is the first HPET table (signature `HPET`,
+MADT is read whole, and so are the first HPET table (signature `HPET`,
 IA-PC HPET 1.0a, section 3.2.4), which the timer's calibration reads
-with the `bismuth-timers` library ("Calibrating the timer"). QEMU lists
-its HPET table after the MADT, so the reading goes on past it (`acpi::
-read_tables`). A listed table that may not be read stops the reading,
-even if it is neither of those. The reading comes before the
-deliberate faults, which now run on the kernel's own address table and
-so after the switch; the local interrupt controller's address it gives is
-what the kernel maps first.
+with the `bismuth-timers` library ("Calibrating the timer"), and the
+first MCFG, which the walk of the PCI buses reads with the `bismuth-pci`
+library ("The PCI buses"). QEMU lists its HPET table and MCFG after the
+MADT, so the reading goes on past it (`acpi::read_tables`), once, for all
+three. The reading comes before the deliberate faults, which now run on
+the kernel's own address table and so after the switch; the local
+interrupt controller's address it gives is what the kernel maps first.
+
+**What is needed, and what is skipped.** The kernel needs the root
+pointer, the table of tables and the MADT: any of them that may not be
+read or that the reader refuses stops the reading, and so does a list
+with no MADT. Any other listed table it cannot read is skipped: a header
+that may not be read (out of ACPI memory, past the reach, in a block the
+map leaves out) or that states a length shorter than a header (zero, for
+example), and an HPET table or MCFG whose stated length runs out of ACPI
+memory. On real firmware some listed tables lie in reserved memory, which
+the kernel may not read; nothing ensures the MADT is not among them ("A
+known limit", below). A table whose header cannot be read cannot be told
+apart, so it may be the MADT; it is skipped like any other, and the first
+MADT listed after it whose header can be read is the one read. Only when
+the list has no MADT whose header can be read does the reading end with
+no MADT, and the error line says how many tables were skipped. A skipped
+HPET table or MCFG is as if none were listed (the
+next one listed of the same signature is read instead): the clock falls
+back to the interval timer and the PCI buses are not walked. Only the
+kept tables are read past their header, so a failing checksum is found
+only in those: the MADT's stops the kernel, the HPET table's is the
+`CLOCK FALLBACK` line, and the MCFG's is `BISMUTH KERNEL PCI NO MCFG: `
+and the reader's reason, and the kernel carries on without the buses.
+
+Each skipped table is a line before the `ACPI` line (or its error line),
+`BISMUTH KERNEL ACPI SKIPPED entry <n>: ` and the reason as an error line
+words it, `<n>` counting the table of tables' entries from 0, for example
+
+`BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`
+
+A table of tables can list millions of entries, so only the first 8
+skipped get a line of their own (`acpi::SKIPS_SHOWN`); if there are more,
+one more line, `BISMUTH KERNEL ACPI SKIPPED <n> more`, gives the count of
+the rest. The `listed-table-skipped` scenario boots a boot stage built
+with `move-listed-table`, which points the first entry at 640 KiB, and
+checks the skip line and the counts.
 
 **The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
 lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
-pic=<0 or 1>`, under QEMU with one processor:
+pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n>`, under QEMU
+with one processor:
 
-`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1`
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
   entries (type 9) that are enabled and whose ID no local APIC entry
   has, whatever the ID, since firmware may list a processor in both
   forms. Firmware uses the x2APIC entry for IDs of 255 and up, which do
-  not fit the older entry.
+  not fit the older entry. An ID listed twice in the same form is one
+  processor, since each processor's local APIC has its own ID: the first
+  entry for it decides, and the others are not counted. The count takes
+  two passes over the entries with bitmaps on the stack, so its time
+  grows with the number of entries, not its square: one of the 256 local
+  APIC IDs, and one of the x2APIC IDs below 32,768
+  (`acpi::X2APIC_IDS_CHECKED`, 4 KiB). An x2APIC entry with a larger ID
+  is counted without the check for a repeat, so firmware that lists such
+  an ID twice has it counted twice. Compared pairwise, as before, 16,000
+  entries took 24 s on the development machine.
 - `more`: entries not enabled but "online capable", which can be brought
   online while the system runs. The flag means something only from MADT
   revision 5 and only when "enabled" is clear, so below revision 5 this
@@ -433,20 +485,29 @@ pic=<0 or 1>`, under QEMU with one processor:
 - `overrides`: how many interrupt source overrides (type 2).
 - `pic`: whether the two legacy 8259 controllers are present (the
   `PCAT_COMPAT` flag).
+- `x2nmis`: how many local x2APIC NMI entries (type 10, section
+  5.2.12.13) there are. They are read but not acted on: they name
+  processors by the 32-bit UID of their x2APIC entries, and the kernel
+  runs its processor in xAPIC mode from its local APIC entry. Once x2APIC
+  mode is supported, a processor's UID comes from its x2APIC entry when
+  it has one, the type 10 entries with that UID or 0xFFFFFFFF (all) set
+  its LINT0 and LINT1 entries as type 4 entries do now, and those are
+  written through the x2APIC's model-specific registers.
+- `listed`, `read`, `skipped`: how many tables the table of tables lists,
+  how many of them were read (their header, and the whole of the MADT,
+  the HPET table and the MCFG) and how many were skipped. `listed` is
+  their sum.
 
 Addresses are hexadecimal without leading zeros. This line only reports
 what is there; the controllers are programmed from the MADT's own
-entries, not from this summary ("The interrupt controllers", below). The
-summary's processor count still compares each x2APIC entry with every
-entry of the table, a cost that grows with the square of the entries;
-this task does not touch it, and bounding it is for the task that starts
-the other processors.
+entries, not from this summary ("The interrupt controllers", below).
 
 **When it goes wrong.** Each way is its own line, `BISMUTH KERNEL ACPI
 ERROR: ` and then either `the hand-off gives no root pointer` (the
 firmware gave none, or the structure is older than 1.2), or `the <what>
 at <address> <problem>`, where `<what>` is `root pointer`, `RSDT`,
-`XSDT`, `table` (a listed table, while its header is read) or `MADT`, and
+`XSDT`, `table` (a listed table, while its header is read), `MADT`, or,
+on a skip line only, `HPET table` or `MCFG`, and
 `<problem>` is one of the refusals above (`reaches past the map of
 physical memory`, `is in a 2 MiB block the map leaves out`, `is in memory
 the map does not cover`, `is not in ACPI memory`), what the reader
@@ -455,7 +516,8 @@ extended checksum`, `states a length shorter than its fields`, `states a
 length past its bytes`, `names no table of tables`, `is not a whole number
 of entries`, `has an entry too short for its type at offset <n>`, `has an
 entry running past its end at offset <n>`, `is cut short`), or `lists no
-MADT`. For example `BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000
+MADT`, followed by ` it could read; tables skipped: <n>` when some were.
+For example `BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000
 fails its checksum`. No revision is refused: the reader takes any root
 pointer revision below 2 (1 is not defined) as the 20-byte form and any
 from 2 as the longer one, whose length and extended checksum must hold,
@@ -469,9 +531,13 @@ that take it away on purpose see the error.
 
 **A known limit.** On real firmware the tables can lie in memory the map
 leaves out or does not cover, such as reserved memory, or in memory of
-another kind; today that is a clean error line naming the table and its
-address, and giving such memory a mapping of its own, or accepting other
-kinds, is a later task.
+another kind. A table the kernel does without is then skipped with its
+line; the root pointer or the table of tables there is a clean error line
+naming it and its address. So is a MADT whose header can be read but whose
+whole table cannot; a MADT whose header cannot be read is skipped, and if
+no later one can be read, the error line says the list has no MADT it
+could read and how many tables were skipped. Giving such memory a mapping of its
+own, or accepting other kinds, is a later task.
 
 ## Free memory
 
@@ -538,7 +604,8 @@ kernel because that function never returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes). When an interrupt handler needs to
+figure (11,280 to 11,424 bytes when it was added; 16,064 now, "The map
+of physical memory"). When an interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
 
@@ -1030,9 +1097,10 @@ tested through `xtask`. In order:
    as NMI. QEMU's MADT has one entry, FFh, conforming flags, LINT1, so
    LINT1 reads `0x400` (NMI, edge, active high) and LINT0 `0x10700`. The
    newer form for x2APIC processors (type 10, section 5.2.12.13), which
-   the ACPI reader returns as unknown, is not read: it describes
-   processors listed in x2APIC entries, and this one runs in xAPIC mode
-   with an 8-bit ID. An NMI that arrives goes to vector 2's stub, the
+   the ACPI reader returns as `LocalX2ApicNmi` and the `ACPI` line counts
+   (`x2nmis`), is not acted on: it describes processors listed in x2APIC
+   entries, and this one runs in xAPIC mode with an 8-bit ID ("The ACPI
+   tables" says what x2APIC mode will need). An NMI that arrives goes to vector 2's stub, the
    fault report on its own stack, as before.
 
    **The return path's own test.** Then, interrupts still off, the kernel
@@ -1305,7 +1373,15 @@ arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
 calibration's several measurements (`calibrate_and_tick` keeps them for
 `timing::settle`), and to 10,400 once the PCI walk joined the kernel,
 and to 10,656 once the screen did (`kernel_main`'s frame, which the
-figure includes, 256 bytes larger).
+figure includes, 256 bytes larger), and to 11,408 once the ACPI reading
+came to keep the MCFG and skip the tables it cannot read (the same
+frame, 752 bytes larger), and to 14,576 once `kernel_main`
+held what the walk keeps ("Reaching a device"). At its deepest over the
+boot test's scenarios, 14,688 in the `screen-scroll` kernel (112 bytes
+more than the normal kernel, as on its `PHYSICAL MAP` and `PCI WALK`
+lines, 16,176 and 20,632, so most likely `kernel_main`'s frame; not
+looked into further; 14,608 with `fault-interrupts-on`), that leaves 1,696 bytes under the
+boot test's bound of 16 KiB.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1451,8 +1527,12 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 10,656 to 10,688 bytes from the stack's top
-over the boot test's scenarios (10,400 to 10,432 before the screen's
+on the `TIMER` line, from 14,576 to 14,608 bytes from the stack's top
+over the boot test's scenarios, and 14,688 in the `screen-scroll` kernel
+(11,408 to 11,440 before `kernel_main`
+held the walk's record; 10,656 to 10,688 before the ACPI reading
+came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
+752 bytes; 10,400 to 10,432 before the screen's
 step joined the kernel; 9,632 to 9,664 before the PCI walk's
 step joined the kernel, whose lines grew the kernel's line type from 160
 to 256 bytes; 6,720 before the register tests; 8,928 to 9,056 while the
@@ -1478,10 +1558,11 @@ another in over its frame) does not arise.
 ## The PCI buses
 
 Once its timer has ticked, the kernel finds the devices on the
-PCI buses and prints one line for each function it finds. It only reads:
-it sizes no address register (that needs writes, and belongs with the
-first driver), enables nothing and writes no register, the command
-register included. What is walked, what is checked and what the lines
+PCI buses and prints one line for each function it finds. The walk only
+reads: it sizes no address register, enables nothing and writes no
+register, the command register included; it keeps what it found and the
+buses' mappings for the drivers, the first of which sizes and writes
+("Reaching a device"). What is walked, what is checked and what the lines
 say is decided in `kernel/src/pci.rs`, which has no hardware code and is
 tested through `xtask`; `kernel/src/ecam.rs` gives it the mappings and
 the reads, and `kernel_main` calls it once, after the leak test and the
@@ -1503,18 +1584,20 @@ range of buses, with the base address, the segment group, and the first
 and last bus. The base is bus 0's even when the entry starts at a later
 bus.
 
-**Finding the MCFG.** `acpi::find` reads the root pointer and the table
-of tables again, as `acpi::read_tables` does (the same checked reads: only ACPI
-memory inside the reach), then each listed table's header until one has
-the signature `MCFG`, and lends that table whole, exactly its stated
-length; a listed table that may not be read before it stops the search.
-QEMU's is the fourth table the XSDT lists, after the FACP, the MADT and
-the HPET, at `0xf776000` in the capture `acpi/tests/data/qemu-q35.md`
-describes, on which `acpi::find` is tested. No MCFG is not an error: the kernel prints
-`BISMUTH KERNEL PCI NO MCFG`, then the walk's line with nothing walked,
-and carries on. The library checks the table (its checksum, its
-signature, a whole number of entries) and the kernel prints a line for
-each entry before walking any:
+**Finding the MCFG.** `acpi::read_tables` keeps the first MCFG listed
+that it can read, whole, exactly its stated length, while it reads the
+other tables ("The ACPI tables"); an unreadable one is skipped there
+with its line. QEMU's is the fourth table the XSDT lists, after the FACP,
+the MADT and the HPET, at `0xf776000` in the capture
+`acpi/tests/data/qemu-q35.md` describes, on which that is tested. No
+MCFG is not an error: the kernel prints `BISMUTH KERNEL PCI NO MCFG`,
+then the walk's line with nothing walked, and carries on. The library
+checks the table (its checksum, its signature, a whole number of
+entries); one it refuses is not an error either, since the kernel can do
+without the buses: it prints `BISMUTH KERNEL PCI NO MCFG: ` and the
+reason, such as `the MCFG at 0xf776000 fails its checksum`, then the
+walk's line with nothing walked. Otherwise it prints a line for each
+entry before walking any:
 
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`
 
@@ -1682,13 +1765,14 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15880`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=20520`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
 table frames the buses took, the frames the tracker has in use after the
-walk, and how deep below the stack's top the search for the MCFG and
-the walk took the stack, measured as for the proof of the map. On QEMU's
+walk, and how deep below the stack's top the walk took the stack,
+measured as for the proof of the map. The walk does not search for the
+MCFG: the ACPI reading keeps it, and the walk is handed it. On QEMU's
 default machine the walk finds what its monitor lists (`info pci`): the
 host bridge (`0000:00:00.0`, `8086:29c0`), the display adapter
 (`00:01.0`, `1234:1111`), and the LPC bridge (`00:1f.0`, `8086:2918`)
@@ -1705,8 +1789,9 @@ kernel's lines hold 256 (`acpi::Line`).
 
 **The stack.** The walk keeps one function's 64-byte header and a few
 lines of 256 bytes, the 256-bit set of buses reached with the last bus
-each may lead to (256 bytes); no table of what was found is kept, each
-function is printed as it is read. The deepest part was the mapping of
+each may lead to (256 bytes); each function is printed as it is read,
+and what is kept of it, with each bus's mapping, goes into the record
+`kernel_main` holds ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
 a bus: `Ecam::map_bus` held both the table builder's reader
 (`physical::OwnTables`) and the lookup's (`physical::Tables`), each with
 a 4 KiB buffer, about 9 KiB of frame, and called the builder's
@@ -1719,18 +1804,19 @@ on every scenario the boot test walks in, 15,464 in the
 old code with the pages' lookups taken out, the lookup's reader with
 them); with the timer's step before the walk it was 15,624, and 15,640
 in the `fault-read-hole` kernel; with the screen's step in the kernel
-too, 15,880, and 15,896 in the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+too, 15,880, and 15,896 in the `fault-read-hole` kernel (all of these
+with the walk searching the ACPI tables for the MCFG itself); since the
+ACPI reading keeps the MCFG for the walk and skips the tables it cannot
+read, 16,856, and 16,872 in the `fault-read-hole` kernel: 976 bytes
+more, 752 of them `kernel_main`'s larger frame; with the record of what
+the walk keeps in `kernel_main`'s frame too, 20,520, and 20,536 in the
+`fault-read-hole` kernel. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
 **When it goes wrong.** What is about one function is skipped, as
 above. What is not stops the kernel: each is its own line, `BISMUTH
-KERNEL PCI ERROR: ` and then: what the ACPI reading refused while looking for the
-MCFG, in its own words (for example `the MCFG at 0xf776000 is not in
-ACPI memory`); `the MCFG at <address> ` and `fails its checksum` (or
-another refusal of its table), `has the wrong signature`, `is shorter
-than its reserved bytes` or `is not a whole number of entries`; `the
-MCFG's entry <n> ends before it starts: buses <bb>-<bb>`, `... has a
+KERNEL PCI ERROR: ` and then: `the MCFG's entry <n> ends before it starts: buses <bb>-<bb>`, `... has a
 window past 2^64 from <address>`, `... shares buses with an earlier
 entry of segment <ssss>`, `... may not be mapped: ` and the device
 area's reason (for example `the range overlaps memory the map covers at
@@ -1774,6 +1860,258 @@ those documents; the kernel makes it its rule. That a read of an absent
 function on PCI Express may also set error status bits for the
 unsupported request is from the PCI Express Base Specification's
 completion rules, not checked section by section.
+
+## Reaching a device
+
+Once the walk is done, the kernel takes the first step of its first
+driver: it finds the NVMe controller, reaches its registers and reads
+what it says about itself. Nothing is written to a disk, no command is
+sent, and the controller is left as it was found apart from memory
+decoding: the kernel does not reset it, enable it, give it queues or
+change its bus mastering, which under QEMU the firmware leaves on, with
+the controller enabled (see "What it leaves as found", below). The one
+exception is a sizing that fails because the address register does not
+read as found afterwards: then both memory and I/O decoding are left
+off, and the register may still hold what the sizing wrote. What the
+walk keeps, the writes to configuration space and the sizing of an
+address register are decided in `kernel/src/found.rs`; which controller,
+what is read and the lines in `kernel/src/nvme.rs`; both have no
+hardware code and are tested through `xtask`. `kernel/src/ecam.rs` gives
+them configuration space and `kernel/src/storage.rs` takes the steps,
+called once from `kernel_main` after the walk and before the screen.
+
+**What the walk keeps.** The walk used to print each function and drop
+each bus's mapping once it moved on. It now keeps, in a record that
+`kernel_main` holds for as long as the kernel runs (`found::Kept`), every
+function it found and followed, with where it is, its vendor and device
+IDs and its class, and the mapping (`device::Registers`) of every bus it
+walked, so a driver reaches a function's configuration space again
+through its bus's mapping, without mapping the bus a second time: the
+device area never gives addresses back, and each bus is 1 MiB of it. The
+record needs no heap: it holds the first 64 functions and the first 32
+buses' mappings, about 3.1 KiB in `kernel_main`'s frame. Past either
+bound the walk goes on as before, printing every function, and what is
+past it is not kept: a function past the 64th is not in the record, and a
+bus mapped past the 32nd is read while the walk is on it and then no
+longer reachable (its mapping is not undone; nothing is). A function on
+such a bus is kept, but has no way back to its configuration space, and a
+driver for it gets an error line saying so. Either way the walk then
+prints, after its own line,
+
+`BISMUTH KERNEL PCI NOT KEPT functions=<n> buses=<n>: the walk keeps the first 64 functions and the first 32 buses' mappings`
+
+which no machine the boot test runs reaches (QEMU's have at most eight
+functions and three buses); its counts are tested on the development
+machine. A function the walk skipped is not kept: a bridge it did not
+follow, or a function whose address registers the reader refused, which
+no driver could use.
+
+**Writing configuration space.** A function's register is reached
+through its bus's mapping at the function's own 4 KiB, `(device × 8 +
+function) × 4096` bytes in (PCI Express Base Specification, "PCI Express
+Enhanced Configuration Access Mechanism (ECAM)"), and refused unless its
+four bytes lie inside those 4 KiB (`found::offset_in_bus`); then the
+mapping's own check refuses it unless it lies inside the bus and its
+address is a multiple of 4 (`space::register_at`, "Device memory"). A
+write is checked exactly as a read, by the same two checks, before
+anything is written, and is one aligned volatile 32-bit store
+(`Registers::write_u32`). A write can move what a device decodes, turn its
+decoding off or let it start accesses of its own, so the only way to a
+function's configuration space for reading and writing is `ecam::config`,
+an `unsafe fn` whose contract is that nothing else drives the function
+and that every value written has no effect the caller has not accounted
+for. The command register is the low half of the dword at 0x04 and the
+status register the high half ("Configuration Space Organization"); the
+status bits are cleared by writing ones ("Device Status"), so the
+kernel writes the command register as a dword whose high half is zero,
+which changes none of them.
+
+**Sizing an address register.** The PCI Local Bus Specification 3.0
+("Base Addresses", and its implementation note on sizing) gives the
+procedure, and `found::size_bar` follows it over any configuration space
+(`found::Config`), which the tests give as a fake function:
+
+1. Read the command register and the register; a 64-bit register (bits
+   2:1 of a memory register `10`) in the last of the six slots is refused
+   before anything is written, and a slot past the six is refused.
+2. Turn memory and I/O decoding off in the command register (bits 1 and
+   0, "Device Control"), every other bit as it was, and read it back: a
+   function whose decoding stays on is refused, the command register
+   written back, the address register untouched; so is one whose command
+   register may not be read back. With decoding off, the register's
+   passing values decode nothing, so no access of anyone's can land on
+   the device while it holds all ones.
+3. Write all ones to the register, and to its high half for a 64-bit
+   one, and read both back.
+4. Write back what each held, the low half first.
+5. Read each half back again. A half that does not read what was written
+   back, or may not be read, may still hold all ones, so decoding is not
+   turned back on: the command register is written with memory and I/O
+   decoding off and every other bit as found, and the register refused
+   with what it reads and the words that decoding was left off.
+6. Only then write the command register back as it was, and read it
+   back: one that does not take its value back is refused with what it
+   reads.
+7. Work out the size from the values read back with all ones, with the
+   `bismuth-pci` library's `bar_size`: the bits that stayed zero are the
+   size; none set is a register that is not implemented; an I/O register
+   whose upper 16 bits read back as zero decodes 16 address bits.
+
+Whatever fails once decoding is off, the address register is written back
+before the failure is reported: every register an all-ones write reached
+is put back. The command register is written back as found only once
+both halves read as found; otherwise decoding stays off, and the device
+answers at none of its memory or I/O addresses until a driver deals with
+it. A write
+the kernel's own checks refuse reaches nothing, so after a refused write
+of the command register it holds what the write before left there. The
+library is strict, as its
+verifier noted: a 64-bit register whose high bits are hard-wired to zero
+(a device that decodes fewer address bits than 64) reads back as no power
+of two and is refused, after it is put back. No device the kernel meets
+has been seen to do that; loosening it waits for one. The tests cover a
+32-bit, a 64-bit (QEMU's NVMe controller's, 16 KiB at
+`0xc000000000`), a prefetchable, two I/O (one with its upper 16 bits
+hard-wired) and an unimplemented register, high bits hard-wired, a
+reserved width, a register, a high half and a command register that do
+not take their values back, decoding that does not turn off, a refusal
+at each step, that no address register is ever written with decoding
+on, and that decoding is never turned back on while a half holds
+anything but what it held (a fake that watches every write of the
+command register, for halves that do not take their values back and for
+a refused putting back).
+
+**The controller.** The kernel takes the first function the walk kept of
+class 01, subclass 08, interface 02: mass storage, non-volatile memory,
+NVM Express. Its first address register (MLBAR, with MUBAR its high
+half: NVM Express 1.4, "PCI Header") holds the controller's registers.
+The kernel sizes it, and refuses one that is not implemented, not memory,
+at address 0 (the firmware did not place it) or larger than 2 MiB: the
+registers take 4 KiB and the doorbells follow, 512 KiB more for the
+65,536 queue pairs the specification allows at the narrowest stride, and
+the device area never gives addresses back. It maps the whole of it with
+`device::map`, uncached, and checks that the mapping took exactly the
+table frames its place in the device area calls for (`pci::table_frames`)
+and that each of its pages leads where it should. Under QEMU it is a
+64-bit register at `0xc000000000`, 768 GiB, far beyond the map of
+physical memory, which `device::map` accepts: it holds no memory and
+shares no 2 MiB block with any. Then it turns memory decoding on in the
+command register (bit 1), if it is not on already, and reads it back;
+nothing else in the command register changes, bus mastering (bit 2)
+included, which stays as the firmware left it. Then it reads, through the
+mapping, CAP (two 32-bit reads, low half first), VS, CC and CSTS (NVM
+Express 1.4, "Register Definition"), in that order, aligned 32-bit reads
+as section 3, "Controller Registers", allows, none of them a register
+whose read clears anything, and decodes them with the `bismuth-nvme`
+library. It writes nothing to the controller.
+
+**The line.** Under QEMU, in the `pci-devices` scenario:
+
+`BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:0xc000000000 size=0x4000 version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 ready=1 fatal=0 frames=0 in-use=9`
+
+where the controller is; its first address register as the firmware left
+it, in the walk's notation, and the bytes it decodes; the version (VS);
+from CAP the most entries an I/O queue may have (MQES, zero-based, plus
+one), whether queues must be physically contiguous (CQR), the doorbell
+stride in bytes (4 << DSTRD), the time to wait for ready to change (TO,
+in 500 ms) and the smallest and largest memory page (2^(12 + MPSMIN),
+2^(12 + MPSMAX)); from CC whether the controller is enabled (EN), or, for
+a value the library does not decode, ` cc=<value>` in its place, as the
+library's verifier advised against trusting what firmware leaves there;
+from CSTS whether it is ready (RDY) and whether it has had a fatal error
+(CFS); and the table frames the mapping took and the frames in use after
+it. Where the block is mapped is left out: it follows from the device
+area, and the longest line the fields can make must fit the kernel's
+256-byte line (a test builds it). QEMU's monitor (`info pci`) gives the
+register as `BAR0: 64 bit memory at 0xc000000000 [0xc000003fff]`, 16 KiB,
+and gives the same when asked after the kernel has sized it and halted
+at its last line (the `screen` disk booted by hand with the controller
+added), so the register was put back; its `xp /8wx 0xc000000000` then
+read `0x0f0107ff 0x00400820 0x00010400 0x00000000 0x00000000 0x00460001
+0x00000000 0x00000001`, the line's registers;
+the registers are the capture stored with the library
+(`nvme/tests/data/qemu-registers.md`: CAP `0x00400820_0F0107FF`, VS
+`0x00010400`, CC `0x00460001`, CSTS `0x00000001`), and the firmware's own
+NVMe driver left the controller enabled and ready, as the capture says.
+The mapping goes at `0xffff808000103000`, after bus 0's MiB, its four
+pages in the device area's first last-level table, so it takes no frame;
+the screen then goes 16 KiB further on, at `0xffff808000107000`, with the
+same two frames. With no such function the kernel prints
+
+`BISMUTH KERNEL NVME none: no function of class 01 08 02 among those the PCI walk kept`
+
+and carries on; that is the line on QEMU's default machine, on
+`pci-bridge`, and on `pci-host-bridge`, whose controller is behind a
+host bridge the walk does not follow ("Other host bridges").
+
+**What it leaves as found.** Under QEMU the firmware leaves the
+controller's command register at `0x0007`, I/O and memory decoding and
+bus mastering all on (QEMU's monitor, `xp /1wx 0xe0028004` read
+`0x00100007`, the same with and without the kernel's step), and leaves
+the controller enabled and ready (CC.EN 1, CSTS.RDY 1) with the admin
+queues its own NVMe driver set up, in memory the firmware owned (read
+under QEMU: both queues lay in a region of boot-services memory). So
+memory decoding was already on (`enable_memory` writes nothing; the
+sizing turns decoding off and back on), and the controller could still
+start accesses of its own, at
+whatever its left-over queues point to; the kernel gives it no command,
+no doorbell write and no queue memory, so nothing of the kernel's asks it
+to. That the controller starts no access unasked, and that the memory
+those queues lie in is not memory the kernel has since given out, is not
+established. Both are dealt with when the driver first resets the
+controller, its next step, which is when bus mastering is decided too.
+Until then one rule follows: the kernel must not start giving out
+boot-services memory ("Free memory" says it may one day) before the
+controller is reset or its bus mastering is turned off, or a controller
+still running would point at memory in use.
+
+**When it goes wrong.** Every failure is a line, `BISMUTH KERNEL NVME
+ERROR: <ssss:bb:dd.f> ` and the reason, and the kernel carries on to the
+screen: `its bus is not among the mappings the PCI walk kept`; `sizing
+its first address register: ` and `there is no address register in slot
+<n>`, `a 64-bit address register in its last slot, <n>`, `decoding did
+not turn off for the sizing: the command register reads <value>`, `the
+register at <offset> reads <value> after <value> was written back` (the
+command register, or an address register's half, followed then by `, so
+memory and I/O decoding were left off`), `the register at <offset> may
+not be read back after <value> was written back, so memory and I/O
+decoding were left off`, `the address register's read-back is not a size: low=<value> high=<value>`,
+`the address register has a reserved width: low=<value> high=<value>` or
+a refused access in the device area's words (`the register may not be
+read at <offset>`, which a write gives too, or `the register is not
+4-byte aligned at <address>`); `its first address register is not
+implemented`, `... is not memory`, `... has no address`; `its register
+block is larger than 2 MiB: <bytes>`; `its register block may not be
+mapped: ` and the device area's reason; `its register block took <n>
+table frames, not the <n> planned`; `turning memory decoding on: memory
+decoding did not turn on: the command register reads <value>`; `its
+registers may not be read: ` and the refusal. Each is tested on the
+development machine; QEMU's machines give none. A mapping that fails part
+way may have taken table frames, which the screen's line, after, counts
+in use as they are.
+
+**Where the rules come from.** PCI Local Bus Specification 3.0, chapter
+6, "Configuration Space": "Configuration Space Organization" for the
+command and status registers' place, "Device Control" for the command
+register's bits (I/O space 0, memory space 1, bus master 2), "Device
+Status" for the status bits cleared by writing ones, "Base Addresses"
+for the address registers' layout and the sizing procedure (decoding off,
+all ones, the bits that read back as zero), and appendix D, "Class
+Codes", for base class 01; PCI Express Base Specification, ECAM, for the
+4 KiB of each function; NVM Express Base Specification 1.4, "PCI
+Header" (MLBAR, MUBAR) and "Register Definition" (CAP, VS, CC and CSTS at
+0x00, 0x08, 0x14 and 0x1C, their fields as `bismuth-nvme` reads them).
+Checked against the NVM Express 1.4 text: that its registers may be read
+with aligned 32-bit accesses, CAP as two halves (section 3, "Controller
+Registers"), and that none of CAP, VS, CC and CSTS is cleared by reading;
+not found stated there in so many words, that reading them has no other
+effect. Written from memory and not checked section by section: the
+subclass 08 and interface 02 for NVM Express (from the PCI Code and ID
+Assignment Specification); that the sizing note asks for decoding off
+rather than merely advising it; the 512 KiB of doorbells behind the 2 MiB
+bound; and that the firmware's NVMe driver
+may leave the controller enabled after boot services end (seen under
+QEMU, not read anywhere).
 
 ## The screen
 
@@ -1841,7 +2179,9 @@ the third, whose tables are new. Where it goes follows from what was
 mapped before it: without an HPET a page sooner, at
 `0xffff808000102000`, two frames again; behind the `pci-bridge`
 scenario's three buses at `0xffff808000303000`, in the second table
-the walk made and two more. Before the timer and the walk came first it
+the walk made and two more; after the `pci-devices` scenario's NVMe
+controller's 16 KiB at `0xffff808000107000`, two frames ("Reaching a
+device"). Before the timer and the walk came first it
 went at `0xffff808000001000` and took one frame.
 
 **Lending it.** The library draws into a `&mut [u8]`. `device::lend_bytes`
@@ -1931,9 +2271,11 @@ the line and the cut are tested on the development machine
 
 **Nothing reads.** The display library's methods that read pixels back,
 `Surface::pixel`, `Surface::scroll_up`, `Surface::into_bytes`,
-`Console::surface` and `Console::into_surface`, exist only in its own
-tests and with its `read-back` feature, which `xtask` turns on to render
-the expected picture and the kernel does not: built for the kernel, the
+`Console::surface` and `Console::into_surface`, and its
+`ReadingConsole`, the console as it was before it kept a grid, which
+scrolls by moving pixels, exist only in its own tests and with its
+`read-back` feature, which `xtask` turns on to render the expected
+picture with the reading console and the kernel does not: built for the kernel, the
 library has no call that reads the frame buffer, so kernel code that
 tried would not compile. The kernel still holds the frame buffer as the
 `&mut [u8]` `device::lend_bytes` gives, which it only hands to
@@ -1997,10 +2339,12 @@ while the console drew gave a whole report after a whole line three
 times out of three, where drawing each piece had cut the line before the
 report once in three.
 
-**What was printed before.** The kernel's lines up to the screen's, 1,970
-bytes under QEMU (1,998 with 5 GiB, up to 2,348 with the boot test's
-added devices: the controllers', the timer's and a line per PCI function
-come before the screen), are kept as they are printed in a buffer of
+**What was printed before.** The kernel's lines up to the screen's, 2,090
+bytes under QEMU (2,119 with 5 GiB, up to 2,469 with the boot test's
+added devices: the controllers', the timer's, a line per PCI function
+and the NVMe line come before the screen; 1,970 before the NVMe line
+and the `ACPI` line's `x2nmis=`, `listed=`, `read=` and `skipped=`),
+are kept as they are printed in a buffer of
 4 KiB in the same static (`screen::Early`) and drawn first when the
 console is ready, after it clears the screen. The buffer was 2 KiB while
 the screen came straight after the leak test, at about 750 bytes; with
@@ -2021,7 +2365,7 @@ bgr or mask> scale=<n> cells=<columns>x<rows> fb=<address> at=<address>
 frames=<n> in-use=<n> replayed=<bytes> lost=<bytes>`, the first line drawn
 as it is printed, under QEMU:
 
-`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=1970 lost=0`
+`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=2090 lost=0`
 
 the resolution and format as the library read them, the scale and cells,
 the frame buffer's physical address and where it is mapped, the table
@@ -2067,8 +2411,8 @@ library refuses or past the limits, and no frame is missing there.
 screen, from the fault's handler, on whatever stack it runs on (the
 double fault's, the non-maskable interrupt's and the machine check's own
 16 KiB stacks among them). A whole report, drawn with a scroll, took
-3,120 bytes of the double fault's stack and of the non-maskable
-interrupt's, and 1,080 without a display (figures below). The
+3,343 bytes of the double fault's stack and 3,344 of the non-maskable
+interrupt's, and 1,064 without a display (figures below). The
 `screen-fault` scenario captures one (`docs/testing.md`, "The screen").
 
 **What it costs.** Measured on the development machine under QEMU without
@@ -2123,18 +2467,28 @@ acceleration, with the debug kernel the boot test runs:
   instrumentation saw 22,280, and the first version of this section
   gave 19,096). The proof's figure on the `PHYSICAL MAP` line, 11,776
   then, was the same as before the screen; with the timer and the PCI
-  walk merged in it is 12,144 ("The map of physical memory").
+  walk merged in it was 12,144, and 12,896 once the ACPI reading
+  came to keep the MCFG and skip the tables it cannot read, and it is
+  16,064 with the walk's record
+  ("The map of physical memory").
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
-  full so that it scrolled, went to 3,120 bytes below the top of the
-  double fault's stack (`fault-stack-overflow`) and of the non-maskable
-  interrupt's (QEMU's `nmi` while the kernel halted after its last
-  line), and 1,080 and 1,079 with `-vga none`, where nothing is drawn.
-  Measured in a copy of the kernel whose handler, after the report, finds
-  the lowest byte of its stack that is no longer zero (the stacks are
-  zeroed statics, used by nothing before); 60 lines of 175 characters
-  printed first filled the screen. The version that drew each piece as it
-  came took 2,640 and 1,080 measured the same way: collecting the line
-  costs about 480 bytes more when it is drawn.
+  full so that it scrolled, went to 3,343 bytes below the top of the
+  double fault's stack (`fault-stack-overflow`) and 3,344 below the top
+  of the non-maskable interrupt's (QEMU's `nmi` while the kernel halted
+  after its last line), and 1,064 for both with `-vga none`, where
+  nothing is drawn, leaving 13,040 of the 16 KiB. Measured in a copy of
+  the kernel whose handler, after the report, finds the lowest byte of
+  each stack that is no longer zero (the stacks are zeroed statics, used
+  by nothing before); 60 lines of 175 characters printed just before the
+  deliberate fault filled the screen. A review measured the same four
+  figures the same way before the first NVMe step was merged in, and
+  3,104 before the console kept a grid (3,120 was given here then): the
+  grid's drawing costs about 240 bytes more. An `nmi` sent before the
+  kernel had finished drawing its last line took only 1,064 with a
+  display: the console's flag was held, so the handler drew nothing. The
+  version that drew each piece as it came took 2,640 and 1,080 measured
+  the same way: collecting the line costs about 480 bytes more when it is
+  drawn.
 - Memory: 4 KiB for the early buffer, 512 bytes for the line being
   collected and about 100 bytes for the console, in the kernel's writable
   data, and 32 KiB for the grid in its zeroed data; two table frames from

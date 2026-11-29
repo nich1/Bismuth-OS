@@ -14,7 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use bismuth_display::{Console, ModeInformation, Surface};
+use bismuth_display::{ModeInformation, ReadingConsole, Surface, covered};
 
 use crate::Result;
 use crate::kernel_screen;
@@ -268,9 +268,17 @@ pub fn mode(width: u32, height: u32) -> ModeInformation {
     }
 }
 
-/// `text` as the kernel's console draws it on a cleared screen of `mode`,
-/// at the scale and in the colours `kernel/src/screen.rs` picks, as a
-/// picture.
+/// `text` as the kernel's console must draw it on a cleared screen of
+/// `mode`, at the scale and in the colours `kernel/src/screen.rs` picks, as
+/// a picture.
+///
+/// Drawn by the display library's `ReadingConsole`, the console as it was
+/// before it kept a grid, which scrolls by moving pixels and draws glyphs
+/// its own way, not by the `Console` the kernel uses: a mistake in the
+/// console's grid, its scroll or its glyph drawing is then in the screen
+/// QEMU shows and not in this picture. The reading console's cells cover
+/// the whole screen, so a mode where the kernel's grid covers less is
+/// refused.
 pub fn render(mode: &ModeInformation, text: &str) -> Result<Picture> {
     let display = bismuth_handoff::Display {
         frame_buffer: 0,
@@ -282,15 +290,19 @@ pub fn render(mode: &ModeInformation, text: &str) -> Result<Picture> {
     let mut bytes = vec![0u8; checked.layout.size()];
     let surface = Surface::new(&mut bytes, checked.layout)
         .map_err(|error| format!("no surface: {error:?}"))?;
-    let mut cells = vec![0u8; kernel_screen::GRID_CELLS];
-    let mut console = Console::new(
+    let mut console = ReadingConsole::new(
         surface,
-        &mut cells,
         checked.scale,
         kernel_screen::FOREGROUND,
         kernel_screen::BACKGROUND,
     )
     .map_err(|error| format!("no console: {error:?}"))?;
+    let (columns, rows) = console.size();
+    if covered(columns, rows, kernel_screen::GRID_CELLS) != (columns, rows) {
+        return Err(format!(
+            "the kernel's grid covers less than the {columns} by {rows} cells of this mode"
+        ));
+    }
     console.clear();
     for character in text.chars() {
         console.write_char(character);
