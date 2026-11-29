@@ -237,6 +237,12 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         },
         device: lapic.address(),
     });
+    // Lines enough to scroll the screen, for the boot test's capture.
+    if cfg!(feature = "screen-scroll") {
+        for number in 1..=screen::SCROLL_LINES {
+            screen::scroll_line(number, &mut |text| serial.write_str(text));
+        }
+    }
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);

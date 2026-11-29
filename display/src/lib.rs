@@ -6,13 +6,16 @@
 //!   bytes and checked into a [`Layout`]: size, the step from one line to
 //!   the next, and how a [`Colour`] becomes a pixel;
 //! - [`Surface`]: pixels in bytes the caller lends, with a pixel set, a
-//!   rectangle filled, a glyph drawn and a rectangle scrolled, all clipped
-//!   to the visible area;
+//!   rectangle filled and a glyph drawn, all clipped to the visible area;
+//!   with the `read-back` feature, and in the library's tests, also a
+//!   pixel read and a rectangle scrolled, which read the bytes back (the
+//!   kernel does not turn it on, so its surface can only be written);
 //! - [`font`]: a fixed-width font for the printable ASCII characters,
 //!   eight by sixteen pixels a cell, drawn for this project, with a
 //!   replacement shape for every other character;
-//! - [`Console`]: a grid of character cells on a surface, with a cursor,
-//!   control characters, wrapping, scrolling and colours, written to
+//! - [`Console`]: a grid of character cells on a surface, kept in bytes
+//!   the caller lends and drawn from them, never read from the surface,
+//!   with a cursor, control characters, wrapping and scrolling, written to
 //!   through [`core::fmt::Write`].
 //!
 //! Nothing here touches the hardware: asking the firmware for a mode and
@@ -56,7 +59,7 @@ mod glyphs;
 mod mode;
 mod surface;
 
-pub use console::Console;
+pub use console::{Console, covered};
 pub use mode::{
     BYTES_PER_PIXEL, Channel, Colour, Layout, MODE_INFORMATION_SIZE, ModeInformation, PixelFormat,
     pixel_format,
@@ -102,4 +105,6 @@ pub enum Error {
     ZeroScale,
     /// A surface too small for one character cell at the console's scale.
     SurfaceTooSmall,
+    /// A console's grid with no room for one cell.
+    NoCells,
 }

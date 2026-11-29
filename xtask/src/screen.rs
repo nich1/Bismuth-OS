@@ -282,8 +282,10 @@ pub fn render(mode: &ModeInformation, text: &str) -> Result<Picture> {
     let mut bytes = vec![0u8; checked.layout.size()];
     let surface = Surface::new(&mut bytes, checked.layout)
         .map_err(|error| format!("no surface: {error:?}"))?;
+    let mut cells = vec![0u8; kernel_screen::GRID_CELLS];
     let mut console = Console::new(
         surface,
+        &mut cells,
         checked.scale,
         kernel_screen::FOREGROUND,
         kernel_screen::BACKGROUND,

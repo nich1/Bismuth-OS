@@ -1879,6 +1879,69 @@ near black so the screen is calm when it holds little. How it looks is
 the owner's call; the boot test keeps a picture (`docs/testing.md`, "The
 screen").
 
+**The grid.** The console keeps what each cell shows in a grid in
+ordinary memory, one byte a cell (the character's ASCII code, and DEL for
+every character drawn as the replacement shape), and draws from the grid
+and the font only: nothing the kernel runs reads the frame buffer. A
+scroll moves the grid's rows up one, blanks the bottom one, and draws only
+the cells whose character changed. A cell that shows the same character
+after the scroll as before, such as the `BISMUTH KERNEL ` most lines start
+with or the blank cells after a short line, is not drawn again, and
+neither is a character written into a cell that already shows it. That is
+the whole of the choice: a cell is drawn whole or not at all, and only its
+one byte is compared, which is simple to get right and is held, over 400
+random texts and chosen ones, to the picture the old scroll gave
+(`display/src/tests.rs`). The console knows what a cell shows only once it
+has drawn or cleared it; the kernel clears the screen before its first
+line, so in the kernel every cell is known. On a console never cleared, a
+scroll draws a cell it never drew as the background, where the old scroll
+moved whatever pixels were there.
+
+The kernel has no heap, so the grid is a static, `mirror::GRID`, of
+`screen::GRID_CELLS` bytes, 32 KiB, all zero until used, so it takes
+memory but no room in the kernel file. It is guarded as the mirror's own
+static is, by a flag taken with an atomic swap and never waited for, with
+one difference: the flag is never given back. `mirror::lend_grid` lends
+the cells once, for good, to the console, as `device::lend_bytes` lends
+the frame buffer, and the console then lives in the mirror's state and is
+used only under the mirror's flag. The grid is not in the mirror's static
+itself because the console holds it as a borrowed slice, and a static
+cannot lend part of itself to a value it also holds; it is not on the
+stack, where 32 KiB would not fit beside the kernel's own frames (the
+timer's bound is 16 KiB). A fault report still reaches the screen when
+the mirror's flag is free and is never kept waiting: the grid is reached
+only through the console, under that flag, which a writer takes or gives
+up on at once.
+
+The bound: 32,768 cells hold every mode up to 3840 by 2160 at the scale
+the kernel picks. The most within that is 28,320 (3840 by 944 to 959,
+which a height under 960 keeps at scale 1: 480 by 59); QEMU's 1280 by 800
+takes 8,000, 1920 by 1080 and 3840 by 2160 3,960 each. A mode with more
+cells, which the kernel's limits allow (1599 by 16384 is 199 by 1024
+cells at scale 1), is drawn on as many whole rows from the top as the
+grid holds, with every column, and the rest of the screen stays as the
+clear left it; fewer columns only when one row has more cells than the
+grid, which no accepted mode has (the widest is 2,048). The kernel then
+prints `BISMUTH KERNEL SCREEN GRID cells=<columns>x<rows> of
+<columns>x<rows> held=32768` after its `SCREEN` line, the cells drawn on
+and the screen's: a line of its own, since the `SCREEN` line has no room
+left under 160 characters. QEMU's standard display gives no such mode;
+the line and the cut are tested on the development machine
+(`kernel/src/screen.rs`).
+
+**Nothing reads.** The display library's methods that read pixels back,
+`Surface::pixel`, `Surface::scroll_up`, `Surface::into_bytes`,
+`Console::surface` and `Console::into_surface`, exist only in its own
+tests and with its `read-back` feature, which `xtask` turns on to render
+the expected picture and the kernel does not: built for the kernel, the
+library has no call that reads the frame buffer, so kernel code that
+tried would not compile. The kernel still holds the frame buffer as the
+`&mut [u8]` `device::lend_bytes` gives, which it only hands to
+`Surface::new`. A type that can only be written, lent in its place, would
+close that too, but every write the library makes goes through byte
+slices, so it would change the library throughout, and the device
+mapping's code belongs to other work; it is not done here.
+
 **How a line reaches the screen.** Every line the kernel prints goes
 through the serial writer, `serial::Com1::write_str`, the fault report and
 the panic handler's included, and most are printed in a dozen pieces or
@@ -1965,7 +2028,9 @@ the frame buffer's physical address and where it is mapped, the table
 frames the mapping took and the frames in use after it (the PCI walk's
 in-use plus those), and the bytes drawn from the buffer and lost. It is
 kept under 160 characters, one line of cells at scale 1 (the pixels a
-line takes are on the boot stage's line). Without a display it prints
+line takes are on the boot stage's line). When the grid covers fewer
+cells than the screen has, the `GRID` line above follows it. Without a
+display it prints
 `BISMUTH KERNEL SCREEN none: the hand-off gives no display`. Every way of
 not using the screen is a line, `BISMUTH KERNEL SCREEN ERROR: ` and the
 reason, and the kernel carries on with the serial port only: a mode the
@@ -1974,7 +2039,9 @@ unknown: <n>`, `the mode has no pixels`, `a line is shorter than the
 width`, `a colour's mask is empty`, `the masks overlap`, `a mask is not
 one run of bits`, `the masks do not cover 32 bits`, `the frame buffer's
 size overflows`, `the frame buffer is smaller than the mode needs`, `the
-screen is smaller than one cell`); a mode past the kernel's limits (`the
+screen is smaller than one cell`, `the console's grid holds no cell`); a
+grid lent before, which only a second start could meet (`the console's
+grid is lent already`); a mode past the kernel's limits (`the
 mode is wider than 16384 pixels: <n>`, `the mode is taller than 16384
 lines: <n>`, `the mode needs more than 512 MiB of frame buffer, bytes:
 <n>`); a mapping `device::map` refuses or that
@@ -2013,17 +2080,38 @@ acceleration, with the debug kernel the boot test runs:
   billion time-stamp ticks; a 256 MiB boot that reaches the kernel's end
   took 3.2 s with a display against 2.6 s with `-vga none` in the same
   run of the boot test, the firmware's own display work included.
-- A scroll moves every cell row but the top one up, one line of pixels at
-  a time, and clears one row: at 1280 by 800 with scale 1, 784 lines of
-  5120 bytes, 4,014,080 bytes read from the frame buffer and as many
-  written, and 81,920 bytes cleared. Each took about 0.35 s (1.3 to 1.5
-  billion ticks), most of it the debug build's byte-by-byte copy under
-  QEMU's emulation; the boot test's lines never fill the 50 rows (a
-  normal boot draws 23 lines from the tables' line on, none longer than
-  160 characters, so none wraps), so no scenario scrolls. On real hardware the reads are the slow part: the
-  mapping is uncached, and every read waits for the device. Keeping a
-  copy of the screen in ordinary memory and only writing the frame buffer
-  is a later task.
+- A scroll used to move every cell row but the top one up, one line of
+  pixels at a time, and clear one row: at 1280 by 800 with scale 1,
+  4,014,080 bytes read from the frame buffer and as many written, and
+  81,920 bytes cleared. It now reads nothing from the frame buffer and
+  writes only the cells whose character changed ("The grid"). Measured in
+  copies of the kernel before and after the change (not committed), each
+  printing 50 short lines to fill the screen and then timing, with the
+  time-stamp counter, the forty lines of `screen::scroll_line`, which
+  take 48 rows and so 48 scrolls, each with the drawing of its new line;
+  three boots each, alternating, with the debug kernel the boot test
+  runs: 58.6 to 60.3 billion ticks before (1.22 to 1.26 billion a row,
+  about 0.28 s at the development machine's 4.4 GHz, if QEMU's counter
+  runs at the host's rate), 28.7 to 33.1 billion after (0.60 to 0.69
+  billion a row, about 0.15 s): about twice as fast. After the change a
+  row drew 2,828 cells on average (135,734 in all), about a third of the
+  8,000, since the scroll lines change most of their letters from one to
+  the next; the serial port's share, timed with `-vga none`, is about
+  50 million ticks for all 48. Almost all of the rest is the debug
+  build's code under QEMU's emulation: with the `display` library built
+  optimised (`opt-level = 2` for that package, tried in the copies only),
+  one boot each took 0.80 billion ticks before and 0.43 billion after,
+  about 3.8 and 2.0 ms a row. QEMU's frame buffer is ordinary host
+  memory, where a read costs what a write does, so these figures say
+  little about real hardware, where the mapping is uncached and every
+  read waits for the device: there the old scroll's four million reads
+  were the slow part, and they are gone. Nothing was measured on real
+  hardware.
+- The glyph drawing writes each line of a glyph through one slice now,
+  not one pixel at a time: with a pixel at a time, the first version of
+  the grid made the `screen-scroll` scenario take 53 s; with a slice a
+  line it took 10.8 s, against 3.0 s for `screen`, in the same run of the
+  boot test.
 - The stack: starting the screen went to 19,048 bytes below the kernel
   stack's top (the lookups copy whole tables onto the stack, as for the
   local interrupt controller), against 5,304 for the path without a
@@ -2049,7 +2137,8 @@ acceleration, with the debug kernel the boot test runs:
   costs about 480 bytes more when it is drawn.
 - Memory: 4 KiB for the early buffer, 512 bytes for the line being
   collected and about 100 bytes for the console, in the kernel's writable
-  data; two table frames from the tracker under QEMU.
+  data, and 32 KiB for the grid in its zeroed data; two table frames from
+  the tracker under QEMU.
 
 ## The fault scenarios
 

@@ -1072,6 +1072,8 @@ const SENTINEL: u8 = 0xC3;
 struct Screen {
     layout: Layout,
     bytes: Vec<u8>,
+    /// The console's grid, exactly one byte a cell.
+    cells: Vec<u8>,
     columns: u32,
     rows: u32,
     scale: u32,
@@ -1087,6 +1089,7 @@ impl Screen {
         Screen {
             layout,
             bytes,
+            cells: vec![0xA5; (columns * rows) as usize],
             columns,
             rows,
             scale,
@@ -1095,7 +1098,7 @@ impl Screen {
 
     fn console(&mut self) -> Console<'_> {
         let surface = Surface::new(&mut self.bytes, self.layout).unwrap();
-        let console = Console::new(surface, self.scale, INK, PAPER).unwrap();
+        let console = Console::new(surface, &mut self.cells, self.scale, INK, PAPER).unwrap();
         assert_eq!(
             (console.columns(), console.rows()),
             (self.columns, self.rows)
@@ -1253,31 +1256,50 @@ fn the_bottom_line_scrolls_and_the_new_line_is_background() {
     assert_eq!(grid, ["def", "gh "]);
     assert_eq!(cursor, (2, 1));
 
-    // The new bottom row is the background at the time of the scroll,
-    // pixel for pixel, and the edges below and right of the grid keep
-    // what the clear left there.
+    // A new console on the same screen, not cleared, knows none of its
+    // cells. It starts at the top: the third newline scrolls, and draws
+    // every cell it moves as the background, the new bottom row too,
+    // where reading the pixels would have moved "4444" and "5" up. The
+    // edges below and right of the grid keep what the clear left there.
     let mut console = screen.console();
-    let other = Colour::rgb(0x40, 0, 0x40);
-    console.set_colours(INK, other);
-    // A new console starts at the top: the third newline scrolls.
-    console.write_str("\n\n\n").unwrap();
-    let surface = console.surface();
-    let (paper, other_value) = (
-        surface.layout().encode(PAPER),
-        surface.layout().encode(other),
+    console.write_str("\n\n").unwrap();
+    assert_eq!(
+        read_grid(console.surface(), 4, 3, 1, INK, PAPER),
+        ["333 ", "4444", "5   "]
     );
+    console.write_str("\n").unwrap();
+    let surface = console.surface();
+    let paper = surface.layout().encode(PAPER);
     for y in 0..surface.height() {
         for x in 0..surface.width() {
-            let value = surface.pixel(x, y).unwrap();
-            if x >= 32 || y >= 48 {
-                assert_eq!(value, paper, "edge pixel ({x}, {y})");
-            } else if y >= 32 {
-                assert_eq!(value, other_value, "new row pixel ({x}, {y})");
-            }
+            assert_eq!(surface.pixel(x, y), Some(paper), "pixel ({x}, {y})");
         }
     }
-    assert_eq!(read_grid(surface, 4, 2, 1, INK, PAPER), ["4444", "5   "]);
     screen.check_padding();
+}
+
+#[test]
+fn a_scroll_draws_the_moved_rows_from_the_grid_not_from_the_pixels() {
+    let mut screen = Screen::new(4, 2, 1, (0, 0));
+    let mut console = screen.console();
+    console.clear();
+    console.write_str("abcd\nefgh").unwrap();
+    // The bottom row's pixels changed behind the console's back: a scroll
+    // that read the frame buffer would move them up.
+    console.surface_mut().fill(
+        Rect {
+            x: 0,
+            y: 16,
+            width: 32,
+            height: 16,
+        },
+        EDGE,
+    );
+    console.write_str("\n").unwrap();
+    assert_eq!(
+        read_grid(console.surface(), 4, 2, 1, INK, PAPER),
+        ["efgh", "    "]
+    );
 }
 
 #[test]
@@ -1305,11 +1327,11 @@ fn scrolling_leaves_the_edges_outside_the_grid_alone() {
 }
 
 #[test]
-fn clearing_fills_everything_and_homes_the_cursor() {
+fn clearing_fills_everything_blanks_the_grid_and_homes_the_cursor() {
     let (_, _, mut screen) = run(5, 2, "hello\nthere");
-    let mut console = screen.console();
     let blue = Colour::rgb(0, 0, 0x80);
-    console.set_colours(INK, blue);
+    let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
+    let mut console = Console::new(surface, &mut screen.cells, 1, INK, blue).unwrap();
     console.write_str("x\ny").unwrap();
     assert_eq!(console.cursor(), (1, 1));
     console.clear();
@@ -1321,27 +1343,333 @@ fn clearing_fills_everything_and_homes_the_cursor() {
             assert_eq!(surface.pixel(x, y), Some(value));
         }
     }
+    // The grid is blank after a clear: the same characters in the same
+    // cells are drawn again.
+    console.write_str("x\ny").unwrap();
+    assert_eq!(
+        read_grid(console.surface(), 5, 2, 1, INK, blue),
+        ["x    ", "y    "]
+    );
     screen.check_padding();
 }
 
 #[test]
-fn colours_apply_to_what_is_drawn_after_them() {
-    let mut screen = Screen::new(4, 1, 1, (0, 0));
+fn a_console_draws_in_the_colours_it_was_made_with() {
+    let mut screen = Screen::new(4, 2, 1, (3, 2));
+    let (green, black) = (Colour::rgb(0, 0xFF, 0), Colour::rgb(0, 0, 0));
+    let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
+    let mut console = Console::new(surface, &mut screen.cells, 1, green, black).unwrap();
+    console.clear();
+    console.write_str("ab\ncd\nef").unwrap();
+    assert_eq!(
+        read_grid(console.surface(), 4, 2, 1, green, black),
+        ["cd  ", "ef  "]
+    );
+}
+
+/// Fills the cell at `column`, `row` (scale 1) with [`EDGE`], behind the
+/// console's back.
+fn spoil(console: &mut Console, column: u32, row: u32) {
+    console.surface_mut().fill(
+        Rect {
+            x: column * 8,
+            y: row * 16,
+            width: 8,
+            height: 16,
+        },
+        EDGE,
+    );
+}
+
+/// Whether the cell at `column`, `row` (scale 1) is all [`EDGE`].
+fn spoiled(console: &Console, column: u32, row: u32) -> bool {
+    let edge = console.surface().layout().encode(EDGE);
+    (0..16).all(|dy| {
+        (0..8).all(|dx| console.surface().pixel(column * 8 + dx, row * 16 + dy) == Some(edge))
+    })
+}
+
+#[test]
+fn a_cell_that_shows_its_character_already_is_not_drawn_again() {
+    let mut screen = Screen::new(3, 2, 1, (0, 0));
     let mut console = screen.console();
     console.clear();
-    let (green, black) = (Colour::rgb(0, 0xFF, 0), Colour::rgb(0, 0, 0));
-    console.write_str("ab").unwrap();
-    console.set_colours(green, black);
-    console.write_str("cd").unwrap();
-    let surface = console.surface();
-    assert_eq!(read_cells(surface, 0..2, 1, 1, INK, PAPER), ["ab"]);
-    assert_eq!(read_cells(surface, 2..4, 1, 1, green, black), ["cd"]);
-    // Clearing uses the background of the time.
+    console.write_str("ab\nab").unwrap();
+    // The same character again: nothing drawn. Another: drawn.
+    spoil(&mut console, 0, 1);
+    spoil(&mut console, 1, 1);
+    console.write_str("\rax").unwrap();
+    assert!(spoiled(&console, 0, 1));
+    assert!(!spoiled(&console, 1, 1));
+    // A scroll moves "ab" over "ab": cells 0 and 1 of the top row keep
+    // their characters and are not drawn; the third, blank over blank,
+    // neither. The bottom row is drawn where it was not blank.
+    spoil(&mut console, 0, 0);
+    spoil(&mut console, 2, 0);
+    spoil(&mut console, 2, 1);
+    console.write_str("\n").unwrap();
+    assert!(spoiled(&console, 0, 0));
+    assert!(spoiled(&console, 2, 0));
+    assert!(spoiled(&console, 2, 1));
+    assert!(!spoiled(&console, 1, 0));
+    assert!(!spoiled(&console, 0, 1) && !spoiled(&console, 1, 1));
+    console.write_str("\n").unwrap();
+    assert!(!spoiled(&console, 0, 0) && !spoiled(&console, 1, 0));
+}
+
+#[test]
+fn scrolling_by_many_rows_keeps_the_last_lines() {
+    let (grid, cursor, _) = run(5, 3, "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nlast!");
+    assert_eq!(grid, ["l8   ", "l9   ", "last!"]);
+    assert_eq!(cursor, (5, 2));
+    // A hundred newlines blank the screen; a line three rows long, after
+    // them, wraps and scrolls on its own.
+    let text = format!("abc\n{}{}", "\n".repeat(100), "0123456789abcdefghij");
+    let (grid, cursor, _) = run(5, 3, &text);
+    assert_eq!(grid, ["56789", "abcde", "fghij"]);
+    assert_eq!(cursor, (5, 2));
+    let (grid, cursor, _) = run(5, 3, &format!("{text}!"));
+    assert_eq!(grid, ["abcde", "fghij", "!    "]);
+    assert_eq!(cursor, (1, 2));
+    // One row: every line scrolls.
+    let (grid, _, _) = run(4, 1, "abcdefgh\nij");
+    assert_eq!(grid, ["ij  "]);
+}
+
+#[test]
+fn the_grid_covers_every_column_and_the_rows_that_fit() {
+    assert_eq!(covered(160, 50, 32768), (160, 50));
+    assert_eq!(covered(160, 50, 8000), (160, 50));
+    assert_eq!(covered(160, 50, 7999), (160, 49));
+    assert_eq!(covered(160, 50, 160), (160, 1));
+    assert_eq!(covered(160, 50, 159), (159, 1));
+    assert_eq!(covered(160, 50, 1), (1, 1));
+    assert_eq!(covered(160, 50, 0), (0, 0));
+    assert_eq!(covered(2048, 1024, 32768), (2048, 16));
+    assert_eq!(covered(1, 1, usize::MAX), (1, 1));
+    assert_eq!(covered(u32::MAX, u32::MAX, usize::MAX), (u32::MAX, 1));
+    // Cells are counted up to `u32::MAX`, so that no index into the grid
+    // overflows.
+    assert_eq!(covered(3, 1 << 31, 1 << 33), (3, u32::MAX / 3));
+}
+
+#[test]
+fn a_grid_smaller_than_the_screen_uses_the_part_it_covers() {
+    let blank = || vec!["      ".to_string(); 4];
+    // 6 by 4 cells and a grid of 13: all six columns, two rows. Text
+    // wraps at the sixth column and scrolls at the second row; the rows
+    // below stay as the clear left them.
+    let mut screen = Screen::new(6, 4, 1, (2, 3));
+    let mut cells = vec![0; 13];
+    let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
+    let mut console = Console::new(surface, &mut cells, 1, INK, PAPER).unwrap();
+    assert_eq!((console.columns(), console.rows()), (6, 2));
     console.clear();
+    console.write_str("abcdefgh\nij\nkl").unwrap();
+    let mut expected = blank();
+    expected[0] = "ij    ".into();
+    expected[1] = "kl    ".into();
+    assert_eq!(read_grid(console.surface(), 6, 4, 1, INK, PAPER), expected);
+    assert_eq!(console.cursor(), (2, 1));
+    screen.check_padding();
+    // A grid smaller than one row: that many columns of the top row.
+    let mut cells = vec![0; 4];
+    let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
+    let mut console = Console::new(surface, &mut cells, 1, INK, PAPER).unwrap();
+    assert_eq!((console.columns(), console.rows()), (4, 1));
+    console.clear();
+    console.write_str("abcdef").unwrap();
+    let mut expected = blank();
+    expected[0] = "ef    ".into();
+    assert_eq!(read_grid(console.surface(), 6, 4, 1, INK, PAPER), expected);
+    // A grid of no cells is refused.
+    let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
     assert_eq!(
-        read_grid(console.surface(), 4, 1, 1, green, black),
-        ["    "]
+        Console::new(surface, &mut [], 1, INK, PAPER).map(|_| ()),
+        Err(Error::NoCells)
     );
+}
+
+#[test]
+fn a_new_console_forgets_what_its_grid_held() {
+    // A grid lent again still holds the last console's characters; the
+    // new console must not take them for what the screen shows.
+    let mut screen = Screen::new(2, 1, 1, (0, 0));
+    let mut console = screen.console();
+    console.clear();
+    console.write_str("ab").unwrap();
+    Surface::new(&mut screen.bytes, screen.layout)
+        .unwrap()
+        .clear(EDGE);
+    let mut console = screen.console();
+    console.write_str("ab").unwrap();
+    assert_eq!(read_grid(console.surface(), 2, 1, 1, INK, PAPER), ["ab"]);
+}
+
+/// The console as it was before it kept a grid: each character drawn as
+/// it comes, and a scroll that reads the surface and moves its pixels up
+/// (`Surface::scroll_up`). The picture the console is held to.
+struct ReadingConsole<'a> {
+    surface: Surface<'a>,
+    scale: u32,
+    columns: u32,
+    rows: u32,
+    column: u32,
+    row: u32,
+}
+
+impl<'a> ReadingConsole<'a> {
+    fn new(surface: Surface<'a>, scale: u32) -> ReadingConsole<'a> {
+        let columns = surface.width() / (8 * scale);
+        let rows = surface.height() / (16 * scale);
+        ReadingConsole {
+            surface,
+            scale,
+            columns,
+            rows,
+            column: 0,
+            row: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.surface.clear(PAPER);
+        self.column = 0;
+        self.row = 0;
+    }
+
+    fn next_line(&mut self) {
+        if self.row + 1 < self.rows {
+            self.row += 1;
+        } else {
+            let grid = Rect {
+                x: 0,
+                y: 0,
+                width: self.columns * 8 * self.scale,
+                height: self.rows * 16 * self.scale,
+            };
+            self.surface.scroll_up(grid, 16 * self.scale, PAPER);
+        }
+    }
+
+    fn write_char(&mut self, character: char) {
+        match character {
+            '\n' => {
+                self.column = 0;
+                self.next_line();
+            }
+            '\r' => self.column = 0,
+            '\t' => self.column = ((self.column / 8 + 1) * 8).min(self.columns),
+            other => {
+                if self.column >= self.columns {
+                    self.column = 0;
+                    self.next_line();
+                }
+                self.surface.draw_glyph(
+                    self.column * 8 * self.scale,
+                    self.row * 16 * self.scale,
+                    font::glyph(other),
+                    self.scale,
+                    INK,
+                    PAPER,
+                );
+                self.column += 1;
+            }
+        }
+    }
+}
+
+/// Writes `text` to a cleared console and to a cleared [`ReadingConsole`]
+/// on screens of the same shape, a form feed standing for a clear of
+/// both, and asserts that every byte of the two buffers, padding
+/// included, and the two cursors are the same.
+fn same_as_reading(
+    columns: u32,
+    rows: u32,
+    scale: u32,
+    extra: (u32, u32),
+    spare: usize,
+    text: &str,
+) {
+    let mut kept = Screen::new(columns, rows, scale, extra);
+    let mut read = Screen::new(columns, rows, scale, extra);
+    let mut cells = vec![0x5A; (columns * rows) as usize + spare];
+    let surface = Surface::new(&mut kept.bytes, kept.layout).unwrap();
+    let mut console = Console::new(surface, &mut cells, scale, INK, PAPER).unwrap();
+    let mut reference =
+        ReadingConsole::new(Surface::new(&mut read.bytes, read.layout).unwrap(), scale);
+    console.clear();
+    reference.clear();
+    for character in text.chars() {
+        if character == '\u{c}' {
+            console.clear();
+            reference.clear();
+        } else {
+            console.write_char(character);
+            reference.write_char(character);
+        }
+    }
+    assert_eq!(
+        console.cursor(),
+        (reference.column, reference.row),
+        "{columns} by {rows} at {scale}: {text:?}"
+    );
+    if let Some(at) = (0..kept.bytes.len()).find(|&at| kept.bytes[at] != read.bytes[at]) {
+        let line = kept.layout.line_bytes();
+        panic!(
+            "{columns} by {rows} at {scale}, extra {extra:?}: byte {at} (line {}, pixel {}) \
+             differs from the reading console's after {text:?}",
+            at / line,
+            at % line / 4
+        );
+    }
+}
+
+#[test]
+fn the_picture_is_the_one_a_reading_scroll_gives_for_chosen_texts() {
+    for text in [
+        "",
+        "one line",
+        "a\nb\nc\nd\ne\nf\ng",
+        "BISMUTH KERNEL A\nBISMUTH KERNEL B\nBISMUTH KERNEL CC\nBISMUTH KERNEL D\nBISMUTH",
+        "a line longer than a row wraps, and wraps again, and scrolls twice or more\n",
+        "exactly\nfills\n\n\n\nthen\tsome\ttabs\r\rover\u{e9}\u{7}\n",
+        "x\u{c}after a clear\nthe grid\nis blank\nagain\n",
+    ] {
+        same_as_reading(7, 3, 1, (3, 5), 0, text);
+        same_as_reading(7, 3, 2, (0, 0), 5, text);
+        same_as_reading(1, 1, 1, (1, 1), 0, text);
+    }
+}
+
+#[test]
+fn the_picture_is_the_one_a_reading_scroll_gives_over_random_input() {
+    let mut random = Random(0x5EED_0F6E_1D00);
+    let alphabet = [
+        'a', 'B', '7', ' ', ' ', '.', '\n', '\n', '\n', '\r', '\t', '\u{7}', '\u{e9}', '\u{c}',
+    ];
+    for _ in 0..400 {
+        let columns = 1 + random.below(12) as u32;
+        let rows = 1 + random.below(6) as u32;
+        let scale = 1 + random.below(2) as u32;
+        let extra = (random.below(8) as u32, random.below(16) as u32);
+        let spare = random.below(3) as usize * random.below(40) as usize;
+        // Runs of one character make cells that keep their character
+        // across a scroll as well as cells that change.
+        let mut text = String::new();
+        while text.len() < random.below(300) as usize {
+            let character = alphabet[random.below(alphabet.len() as u64) as usize];
+            let run = if character == '\u{c}' {
+                1
+            } else {
+                1 + random.below(4)
+            };
+            for _ in 0..run {
+                text.push(character);
+            }
+        }
+        same_as_reading(columns, rows, scale, extra, spare, &text);
+    }
 }
 
 #[test]
@@ -1399,7 +1727,8 @@ fn a_console_needs_a_scale_and_room_for_one_cell() {
         let layout = layout(width, height, width, RGB, NO_MASKS);
         let mut bytes = vec![0; layout.size()];
         let surface = Surface::new(&mut bytes, layout).unwrap();
-        Console::new(surface, scale, INK, PAPER).map(|c| (c.columns(), c.rows()))
+        let mut cells = vec![0; 240 * 67];
+        Console::new(surface, &mut cells, scale, INK, PAPER).map(|c| (c.columns(), c.rows()))
     };
     assert_eq!(console(8, 16, 1), Ok((1, 1)));
     assert_eq!(console(1920, 1080, 1), Ok((240, 67)));
@@ -1622,7 +1951,8 @@ fn picture() {
         let start = (top * WIDTH + 8) as usize * 4;
         let window = layout(WIDTH - 16, lines * 16, WIDTH, BGR, NO_MASKS);
         let surface = Surface::new(&mut bytes[start..], window).unwrap();
-        let mut console = Console::new(surface, scale, foreground, background).unwrap();
+        let mut cells = vec![0; 104 * 24];
+        let mut console = Console::new(surface, &mut cells, scale, foreground, background).unwrap();
         console.clear();
         console.write_str(text).unwrap();
     }

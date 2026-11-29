@@ -61,7 +61,23 @@ impl Checked {
             self.layout.height().checked_div(cell_height).unwrap_or(0),
         )
     }
+
+    /// The columns and rows of [`Checked::cells`] the console's grid of
+    /// [`GRID_CELLS`] covers: all of them for every mode up to 3840 by 2160,
+    /// fewer rows past that.
+    pub fn grid(&self) -> (u32, u32) {
+        let (columns, rows) = self.cells();
+        bismuth_display::covered(columns, rows, GRID_CELLS)
+    }
 }
+
+/// The cells the console keeps in ordinary memory, one byte each, and
+/// draws from, so that it never reads the frame buffer: 32 KiB. Every mode
+/// up to 3840 by 2160 fits at the scale [`scale_for`] picks, the most
+/// being 28,320 cells (3840 by 944 to 959: 480 by 59 at scale 1); QEMU's
+/// 1280 by 800 takes 8,000. A mode with more cells is drawn on the rows
+/// the grid holds (`docs/kernel.md`, "The screen").
+pub const GRID_CELLS: usize = 32 * 1024;
 
 /// Why the kernel does not draw on the screen, apart from the mapping's own
 /// refusals (`space::DeviceError`).
@@ -83,6 +99,8 @@ pub enum ScreenError {
     TooTall(u32),
     /// The mode needs more than [`MOST_BYTES`]: this many.
     TooLarge(u64),
+    /// The console's grid was lent before: the screen was started twice.
+    GridLent,
 }
 
 /// The widest and tallest mode the kernel draws into, in pixels, and the
@@ -393,6 +411,72 @@ pub fn line(report: &Report, out: &mut dyn FnMut(&str)) {
     out("\n");
 }
 
+/// How many lines a kernel built with the `screen-scroll` feature prints
+/// before its last line: with the 23 lines a normal boot draws before them
+/// and the eight rows the long ones wrap onto, enough to scroll QEMU's 50
+/// rows over twenty times.
+pub const SCROLL_LINES: u64 = 40;
+
+/// The longest of them, in characters: past 160, so it wraps at scale 1.
+pub const SCROLL_LONGEST: usize = 200;
+
+/// Line `number` (1 to [`SCROLL_LINES`]) of the `screen-scroll` kernel:
+/// `BISMUTH KERNEL SCROLL line=<number> `, then letters, and a newline.
+/// Every fifth line is [`SCROLL_LONGEST`] characters long; the others
+/// have from none to 116 letters, so that after a scroll some cells keep
+/// their character (the common start, the blank ends) and some change.
+pub fn scroll_line(number: u64, out: &mut dyn FnMut(&str)) {
+    const START: &str = "BISMUTH KERNEL SCROLL line=";
+    out(START);
+    decimal(out, number);
+    out(" ");
+    // The start's 27 characters, the number's one or two, the space.
+    let written = START.len() + if number < 10 { 2 } else { 3 };
+    let letters = if number.is_multiple_of(5) {
+        SCROLL_LONGEST.saturating_sub(written)
+    } else {
+        (number.wrapping_mul(29) % 117) as usize
+    };
+    let mut chunk = [0u8; 32];
+    let mut left = letters;
+    let mut at = 0u64;
+    while left > 0 {
+        let length = left.min(chunk.len());
+        for slot in chunk.iter_mut().take(length) {
+            *slot = b'a' + (number.wrapping_add(at) % 26) as u8;
+            at = at.wrapping_add(1);
+        }
+        out(core::str::from_utf8(chunk.get(..length).unwrap_or_default()).unwrap_or("?"));
+        left -= length;
+    }
+    out("\n");
+}
+
+/// Only when the console's grid covers fewer cells than the screen has:
+/// `BISMUTH KERNEL SCREEN GRID cells=<columns>x<rows> of <columns>x<rows>
+/// held=<cells>`, and a newline: the cells drawn on, from the top left, of
+/// the screen's, and what the grid holds. The rest of the screen stays as
+/// the clear left it. A line of its own, since the `SCREEN` line has no
+/// room left at 160 characters.
+pub fn grid_line(report: &Report, out: &mut dyn FnMut(&str)) {
+    let (columns, rows) = report.checked.cells();
+    let (covered_columns, covered_rows) = report.checked.grid();
+    if (covered_columns, covered_rows) == (columns, rows) {
+        return;
+    }
+    out("BISMUTH KERNEL SCREEN GRID cells=");
+    decimal(out, u64::from(covered_columns));
+    out("x");
+    decimal(out, u64::from(covered_rows));
+    out(" of ");
+    decimal(out, u64::from(columns));
+    out("x");
+    decimal(out, u64::from(rows));
+    out(" held=");
+    decimal(out, GRID_CELLS as u64);
+    out("\n");
+}
+
 /// `BISMUTH KERNEL SCREEN none: the hand-off gives no display`, and a
 /// newline: the boot stage found nothing to draw into.
 pub fn none_line(out: &mut dyn FnMut(&str)) {
@@ -426,7 +510,9 @@ pub fn reason(error: ScreenError) -> (&'static str, Option<u64>) {
             DisplayError::ZeroScale | DisplayError::SurfaceTooSmall => {
                 ("the screen is smaller than one cell", None)
             }
+            DisplayError::NoCells => ("the console's grid holds no cell", None),
         },
+        ScreenError::GridLent => ("the console's grid is lent already", None),
         ScreenError::Frames { taken, .. } => (
             "the mapping took another number of table frames than expected:",
             Some(taken),
@@ -863,6 +949,166 @@ mod tests {
         assert_eq!(drawn, [shorter + "a", "é\n".to_string()]);
         // The longest line the kernel prints fits with room to spare.
         assert_eq!(LINE_BYTES, 512);
+    }
+
+    /// The cells of a `width` by `height` mode at the kernel's scale.
+    fn cells_at_scale(width: u32, height: u32) -> u64 {
+        let scale = scale_for(width, height);
+        u64::from(width / (8 * scale)) * u64::from(height / (16 * scale))
+    }
+
+    #[test]
+    fn the_grid_holds_every_mode_up_to_3840_by_2160() {
+        // Every width and height from one cell up: the most cells is
+        // 28,320, first at 3840 by 944 (480 by 59 at scale 1), under the
+        // 32,768 the grid holds.
+        let mut most = (0, 0, 0);
+        for width in 8..=3840 {
+            for height in 16..=2160 {
+                let cells = cells_at_scale(width, height);
+                if cells > most.0 {
+                    most = (cells, width, height);
+                }
+            }
+        }
+        assert_eq!(most, (28_320, 3840, 944));
+        assert!(most.0 <= GRID_CELLS as u64);
+        assert_eq!(GRID_CELLS, 32_768);
+        // Common modes, as the boot stage may find them.
+        for (width, height, cells) in [
+            (1280, 800, 8_000),
+            (1920, 1080, 3_960),
+            (2560, 1440, 3_180),
+            (3840, 2160, 3_960),
+            (1599, 2160, 26_865),
+        ] {
+            assert_eq!(cells_at_scale(width, height), cells, "{width} by {height}");
+        }
+    }
+
+    /// A checked QEMU-like mode of `width` by `height`.
+    fn checked_mode(width: u32, height: u32) -> Checked {
+        let mode = ModeInformation {
+            horizontal_resolution: width,
+            vertical_resolution: height,
+            pixels_per_scan_line: width,
+            ..qemu_mode()
+        };
+        check(&display(mode, u64::from(width) * u64::from(height) * 4)).unwrap()
+    }
+
+    #[test]
+    fn a_screen_with_more_cells_than_the_grid_is_drawn_on_the_rows_it_holds() {
+        // QEMU's mode and the largest within 3840 by 2160: all of it.
+        for (width, height) in [(1280, 800), (3840, 959), (3840, 2160)] {
+            let checked = checked_mode(width, height);
+            assert_eq!(checked.grid(), checked.cells(), "{width} by {height}");
+        }
+        // 4096 by 959: 512 by 59 cells at scale 1, 30,208 of them, fit;
+        // 5120 by 959, 640 by 59, does not: 51 rows of 640.
+        assert_eq!(checked_mode(4096, 959).grid(), (512, 59));
+        let wide = checked_mode(5120, 959);
+        assert_eq!(wide.cells(), (640, 59));
+        assert_eq!(wide.grid(), (640, 51));
+        let largest = checked_mode(16384, 959);
+        assert_eq!(largest.cells(), (2048, 59));
+        assert_eq!(largest.grid(), (2048, 16));
+        let narrow = checked_mode(1599, 16384);
+        assert_eq!(narrow.cells(), (199, 1024));
+        assert_eq!(narrow.grid(), (199, 164));
+        // The line says so; a screen the grid holds gets none.
+        let report = |checked| Report {
+            checked,
+            physical: 0x8000_0000,
+            address: DEVICE_BASE,
+            frames: 1,
+            in_use: 13,
+            replayed: 0,
+            lost: 0,
+        };
+        assert_eq!(
+            text(|out| grid_line(&report(largest), out)),
+            "BISMUTH KERNEL SCREEN GRID cells=2048x16 of 2048x59 held=32768\n"
+        );
+        assert_eq!(
+            text(|out| grid_line(&report(narrow), out)),
+            "BISMUTH KERNEL SCREEN GRID cells=199x164 of 199x1024 held=32768\n"
+        );
+        assert_eq!(
+            text(|out| grid_line(&report(checked_mode(1280, 800)), out)),
+            ""
+        );
+        assert_eq!(
+            text(|out| grid_line(&report(checked_mode(4096, 959)), out)),
+            ""
+        );
+        assert_eq!(
+            text(|out| grid_line(&report(wide), out)),
+            "BISMUTH KERNEL SCREEN GRID cells=640x51 of 640x59 held=32768\n"
+        );
+    }
+
+    #[test]
+    fn the_scroll_lines_have_their_lengths() {
+        let lines: Vec<String> = (1..=SCROLL_LINES)
+            .map(|number| text(|out| scroll_line(number, out)))
+            .collect();
+        assert_eq!(lines.len(), 40);
+        assert_eq!(
+            lines[0],
+            format!("BISMUTH KERNEL SCROLL line=1 {}\n", {
+                let letters: String = (0..29)
+                    .map(|at| (b'a' + ((1 + at) % 26) as u8) as char)
+                    .collect();
+                letters
+            })
+        );
+        for (index, line) in lines.iter().enumerate() {
+            let number = index as u64 + 1;
+            let start = format!("BISMUTH KERNEL SCROLL line={number} ");
+            assert!(line.starts_with(&start), "{line:?}");
+            assert!(line.ends_with('\n'));
+            let length = line.len() - 1;
+            let letters = &line[start.len()..length];
+            assert!(
+                letters
+                    .bytes()
+                    .enumerate()
+                    .all(|(at, byte)| { byte == b'a' + ((number + at as u64) % 26) as u8 })
+            );
+            if number.is_multiple_of(5) {
+                assert_eq!(length, SCROLL_LONGEST, "line {number}");
+            } else {
+                assert_eq!(letters.len() as u64, number * 29 % 117, "line {number}");
+                assert!(length < 160, "line {number} wraps");
+            }
+        }
+        // A count of letters one past a whole number of 32-byte pieces
+        // (102 times 29 is 33 more than a multiple of 117): the last
+        // letter is written too.
+        let line = text(|out| scroll_line(102, out));
+        assert_eq!(line.len(), "BISMUTH KERNEL SCROLL line=102 ".len() + 33 + 1);
+        assert!(line.ends_with("abcde\n"), "{line:?}");
+        // Eight lines wrap, past 160 characters.
+        assert_eq!(lines.iter().filter(|line| line.len() > 161).count(), 8);
+        assert_eq!(SCROLL_LONGEST, 200);
+        const { assert!(SCROLL_LONGEST < LINE_BYTES) };
+    }
+
+    #[test]
+    fn the_grid_refusals_have_their_lines() {
+        for (error, line) in [
+            (
+                ScreenError::Mode(DisplayError::NoCells),
+                "the console's grid holds no cell",
+            ),
+            (ScreenError::GridLent, "the console's grid is lent already"),
+        ] {
+            assert_eq!(
+                text(|out| error_line(error, out)),
+                format!("BISMUTH KERNEL SCREEN ERROR: {line}\n")
+            );
+        }
     }
 
     #[test]
