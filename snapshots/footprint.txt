@@ -1,5 +1,5 @@
 boot image bytes: 217600
-kernel file bytes: 531741
+kernel file bytes: 531437
 kernel loaded pages: 155
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
@@ -90,7 +90,7 @@ unsafe blocks in boot/src/display.rs: 0
 unsafe blocks in boot/src/handoff.rs: 0
 unsafe blocks in boot/src/leave.rs: 0
 unsafe blocks in boot/src/load.rs: 0
-unsafe blocks in boot/src/main.rs: 20
+unsafe blocks in boot/src/main.rs: 26
 unsafe blocks in boot/src/map.rs: 5
 unsafe blocks in boot/src/memory.rs: 6
 unsafe blocks in boot/src/physical.rs: 0
@@ -135,7 +135,7 @@ unsafe blocks in kernel/src/handoff.rs: 1
 unsafe blocks in kernel/src/lend.rs: 1
 unsafe blocks in kernel/src/load.rs: 5
 unsafe blocks in kernel/src/main.rs: 21
-unsafe blocks in kernel/src/mirror.rs: 5
+unsafe blocks in kernel/src/mirror.rs: 4
 unsafe blocks in kernel/src/nvme.rs: 0
 unsafe blocks in kernel/src/pci.rs: 0
 unsafe blocks in kernel/src/physical.rs: 13
@@ -248,7 +248,7 @@ unsafe fn declarations in boot/src/display.rs: 0
 unsafe fn declarations in boot/src/handoff.rs: 0
 unsafe fn declarations in boot/src/leave.rs: 0
 unsafe fn declarations in boot/src/load.rs: 0
-unsafe fn declarations in boot/src/main.rs: 6
+unsafe fn declarations in boot/src/main.rs: 8
 unsafe fn declarations in boot/src/map.rs: 0
 unsafe fn declarations in boot/src/memory.rs: 3
 unsafe fn declarations in boot/src/physical.rs: 0
@@ -372,7 +372,7 @@ unsafe impls in kernel/src/handoff.rs: 0
 unsafe impls in kernel/src/lend.rs: 1
 unsafe impls in kernel/src/load.rs: 0
 unsafe impls in kernel/src/main.rs: 0
-unsafe impls in kernel/src/mirror.rs: 2
+unsafe impls in kernel/src/mirror.rs: 1
 unsafe impls in kernel/src/nvme.rs: 0
 unsafe impls in kernel/src/pci.rs: 0
 unsafe impls in kernel/src/physical.rs: 0

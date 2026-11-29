@@ -2407,6 +2407,46 @@ fn madt_copy_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> 
     )
 }
 
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `unreadable-tables`, whose table of tables names 640 KiB nine
+/// times and then QEMU's tables but its FACP: the kernel prints a skip line
+/// for each of the first eight, entries 0 to 7, none for the ninth, then
+/// one line with the count of the rest, and ends normally.
+fn skip_lines_limited_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let skip = |entry: u64| {
+        format!(
+            "BISMUTH KERNEL ACPI SKIPPED entry {entry}: the table at 0xa0000 is in memory the map \
+             does not cover"
+        )
+    };
+    let mut scenario = one_skip_scenario("skip-lines-limited", kernel, boot, &skip(0))?;
+    let at = line_starting(&scenario, "BISMUTH KERNEL ACPI SKIPPED ")?;
+    scenario
+        .lines
+        .splice(at + 1..at + 1, (1..SKIP_LINES).map(skip));
+    scenario.lines.insert(
+        at + SKIP_LINES as usize,
+        format!(
+            "BISMUTH KERNEL ACPI SKIPPED {} more",
+            UNREADABLE_TABLES - SKIP_LINES
+        ),
+    );
+    let acpi = at + SKIP_LINES as usize + 1;
+    scenario.lines[acpi] = scenario.lines[acpi].replace(
+        "read=[=acpi_tables-1] skipped=1",
+        &format!("read=[=acpi_tables-{UNREADABLE_TABLES}] skipped={UNREADABLE_TABLES}"),
+    );
+    scenario.absent.push(skip(SKIP_LINES));
+    Ok(scenario)
+}
+
+/// How many skipped tables the kernel gives a line of their own
+/// (`acpi::SKIPS_SHOWN`, which a unit test holds this to), and how many
+/// the `unreadable-tables` boot image makes it skip (`boot/src/main.rs`,
+/// `unreadable_tables`).
+const SKIP_LINES: u64 = 8;
+const UNREADABLE_TABLES: u64 = 9;
+
 /// The real kernel file `kernel` on a machine with two processors and room
 /// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
 /// too, not enabled, so the kernel must count two.
@@ -2549,6 +2589,30 @@ fn no_hpet_scenario(kernel: &[u8]) -> Result<Scenario> {
     // No HPET page in the device area, so the screen comes a page sooner.
     with_walk(&mut scenario, &DEFAULT_FUNCTIONS, 1, 0, false)?;
     scenario.machine = Some(NO_HPET);
+    Ok(scenario)
+}
+
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `damage-hpet`, whose HPET table fails its checksum: the kernel
+/// skips it (QEMU's XSDT lists it third, entry 2), finds no other, says it
+/// falls back to the interval timer and why, measures its timer against
+/// that as on a machine without an HPET, and ends normally, its screen a
+/// page sooner, since the HPET is not mapped.
+fn hpet_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    const REASON: &str = "the HPET table at [hex] fails its checksum";
+    let mut scenario = one_skip_scenario(
+        "hpet-refused",
+        kernel,
+        boot,
+        &format!("BISMUTH KERNEL ACPI SKIPPED entry 2: {REASON}"),
+    )?;
+    let at = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
+    let mut lines = vec![format!(
+        "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: {REASON}"
+    )];
+    lines.extend(timer_lines(Reference::Pit)[3..].iter().cloned());
+    scenario.lines.splice(at..at + 2, lines);
+    with_walk(&mut scenario, &DEFAULT_FUNCTIONS, 1, 0, false)?;
     Ok(scenario)
 }
 
@@ -2799,6 +2863,8 @@ const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
 const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
 const DAMAGED_MCFG_BOOT: &str = "target/boot-damaged-mcfg/BOOTX64.EFI";
 const DAMAGED_MADT_COPY_BOOT: &str = "target/boot-damaged-madt-copy/BOOTX64.EFI";
+const DAMAGED_HPET_BOOT: &str = "target/boot-damaged-hpet/BOOTX64.EFI";
+const UNREADABLE_TABLES_BOOT: &str = "target/boot-unreadable-tables/BOOTX64.EFI";
 
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
@@ -2874,6 +2940,13 @@ fn test(update: bool) -> Result<()> {
         &build_boot(&["qemu-exit", "damage-madt-copy"])?,
         &damaged_madt_copy,
     )?;
+    let damaged_hpet = root().join(DAMAGED_HPET_BOOT);
+    copy_file(&build_boot(&["qemu-exit", "damage-hpet"])?, &damaged_hpet)?;
+    let unreadable = root().join(UNREADABLE_TABLES_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "unreadable-tables"])?,
+        &unreadable,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -2902,7 +2975,9 @@ fn test(update: bool) -> Result<()> {
     all.push(listed_table_skipped_scenario(&kernel, moved_table)?);
     all.push(mcfg_refused_scenario(&kernel, damaged_mcfg)?);
     all.push(madt_copy_refused_scenario(&kernel, damaged_madt_copy)?);
+    all.push(skip_lines_limited_scenario(&kernel, unreadable)?);
     all.push(no_hpet_scenario(&kernel)?);
+    all.push(hpet_refused_scenario(&kernel, damaged_hpet)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
     all.push(no_display_scenario(&kernel)?);
@@ -4842,6 +4917,49 @@ mod tests {
     }
 
     #[test]
+    fn the_limited_skip_lines_scenario_expects_eight_lines_then_the_count() {
+        assert_eq!(super::SKIP_LINES, super::kernel_acpi::SKIPS_SHOWN);
+        assert_eq!(super::SKIP_LINES, 8);
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boot = PathBuf::from("unreadable-tables.efi");
+        let limited = super::skip_lines_limited_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (limited.name, limited.boot.clone(), limited.exit_code),
+            ("skip-lines-limited", Some(boot), 65)
+        );
+        assert_eq!(limited.lines[..13], normal.lines[..13]);
+        for entry in 0..8 {
+            assert_eq!(
+                limited.lines[13 + entry],
+                format!(
+                    "BISMUTH KERNEL ACPI SKIPPED entry {entry}: the table at 0xa0000 is in memory \
+                     the map does not cover"
+                )
+            );
+        }
+        assert_eq!(limited.lines[21], "BISMUTH KERNEL ACPI SKIPPED 1 more");
+        // QEMU's six tables but the FACP, after the nine.
+        let printed = "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+                       ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=14 read=5 skipped=9 \
+                       stack=16328";
+        assert!(super::line_matches(&limited.lines[22], printed));
+        assert!(!super::line_matches(
+            &limited.lines[22],
+            &printed.replace("read=5", "read=6")
+        ));
+        assert_eq!(limited.lines[23..], normal.lines[14..]);
+        // A ninth skip line fails it.
+        assert_eq!(
+            limited.absent,
+            [
+                "BISMUTH KERNEL ACPI SKIPPED entry 8: the table at 0xa0000 is in memory the map \
+              does not cover"
+            ]
+        );
+    }
+
+    #[test]
     fn the_acpi_line_holds_the_readings_stack_to_its_bound() {
         let line = super::acpi_line(1);
         let printed = "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
@@ -4901,6 +5019,58 @@ mod tests {
         // Every line but the skip, the ACPI line, the walk's and the
         // screen's is a normal boot's.
         assert_eq!(refused.lines.len(), normal.lines.len() + 1 - 5);
+    }
+
+    #[test]
+    fn the_refused_hpet_scenario_falls_back_to_the_interval_timer_and_says_why() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let no_hpet = super::no_hpet_scenario(&kernel).expect("scenario");
+        let boot = PathBuf::from("damaged-hpet.efi");
+        let refused = super::hpet_refused_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (refused.name, refused.boot.clone(), refused.exit_code),
+            ("hpet-refused", Some(boot), 65)
+        );
+        // On the machine as QEMU makes it, HPET and all.
+        assert_eq!(refused.machine, None);
+        assert_eq!(refused.lines[..13], normal.lines[..13]);
+        assert_eq!(
+            refused.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum"
+        );
+        assert!(super::line_matches(
+            &refused.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at 0xf777000 fails its checksum"
+        ));
+        assert!(super::line_matches(
+            &refused.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1 \
+             stack=16328"
+        ));
+        // Then a normal boot's lines up to the I/O controller's, the
+        // fallback line with the same reason, and the interval timer's
+        // clock and timer lines, as without an HPET.
+        assert_eq!(refused.lines[15..22], normal.lines[14..21]);
+        assert_eq!(
+            refused.lines[22],
+            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails \
+             its checksum"
+        );
+        assert_eq!(refused.lines[23..25], no_hpet.lines[21..23]);
+        assert_eq!(
+            refused.lines[23],
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0"
+        );
+        // The rest as without an HPET: no HPET page, so the screen a page
+        // sooner.
+        assert_eq!(refused.lines[25..], no_hpet.lines[23..]);
+        assert_eq!(
+            refused.lines.last().map(String::as_str),
+            Some("BISMUTH KERNEL OK")
+        );
+        assert_eq!(refused.lines.len(), normal.lines.len() + 2);
     }
 
     #[test]

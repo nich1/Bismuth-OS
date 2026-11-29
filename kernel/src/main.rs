@@ -406,32 +406,9 @@ impl acpi::Memory for AcpiMemory<'_> {
 /// whose tokens it keeps for good, lent from its static.
 struct Memory {
     tracker: frames::Frames<'static>,
-    tables: TablesLoan,
+    tables: &'static mut frames::TableFrames,
     regions: frames::Copied<'static>,
     plan: frames::Plan,
-}
-
-/// The record of table frames as [`Memory`] holds it: the loan from its
-/// static, in a field that is not itself a reference, so that the steps
-/// that lend tables borrow it (`&mut memory.tables`) as they did when the
-/// record was a value inside `Memory`. The screen's step
-/// (`mirror::map`) borrows it so too, and was left as it is while another
-/// change rewrote that file; that change is in, so the field can now be
-/// the plain reference and those borrows `memory.tables`, a later change.
-struct TablesLoan(&'static mut frames::TableFrames);
-
-impl core::ops::Deref for TablesLoan {
-    type Target = frames::TableFrames;
-
-    fn deref(&self) -> &frames::TableFrames {
-        self.0
-    }
-}
-
-impl core::ops::DerefMut for TablesLoan {
-    fn deref_mut(&mut self) -> &mut frames::TableFrames {
-        self.0
-    }
 }
 
 /// The start of the line printed when the kernel cannot track its memory.
@@ -613,7 +590,7 @@ fn switch(
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };
@@ -753,7 +730,7 @@ fn map_checked(
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };
@@ -948,7 +925,7 @@ fn track_frames(
     let tracker = frames::build(setup, &plan, copied.regions(), bitmap)?;
     Ok(Memory {
         tracker,
-        tables: TablesLoan(tables),
+        tables,
         regions: copied,
         plan,
     })

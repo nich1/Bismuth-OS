@@ -38,6 +38,7 @@ scenario fault-stack-overflow: all
 scenario fault-unowned-vector: all
 scenario fault-write-read-only: all
 scenario frames-no-room: PHYSICAL MAP, ACPI
+scenario hpet-refused: all
 scenario kernel-panic: none
 scenario large-memory: all
 scenario linked-low: none
@@ -62,6 +63,7 @@ scenario screen: all
 scenario screen-fault: all
 scenario screen-scroll: all
 scenario shared-page: none
+scenario skip-lines-limited: all
 scenario timer-masked: PHYSICAL MAP, ACPI
 scenario too-large: none
 scenario top-page: none
