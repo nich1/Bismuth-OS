@@ -34,6 +34,8 @@
     clippy::fallible_impl_from
 )]
 
+pub mod queue;
+
 #[cfg(test)]
 mod tests;
 
@@ -1104,6 +1106,30 @@ pub fn trim_spaces(text: &[u8]) -> &[u8] {
     text
 }
 
+/// `byte` as a line may show it: itself if it is one of the code values an
+/// ASCII string of the specification may hold, 20h to 7Eh (Base 1.4, 1.5,
+/// "ASCII strings"), but for the double quote, which a line puts around such
+/// a string; `?` for the double quote and anything else. Identify strings
+/// are bytes from a device, so nothing in them is trusted.
+pub fn printable(byte: u8) -> u8 {
+    match byte {
+        b'"' => b'?',
+        0x20..=0x7E => byte,
+        _ => b'?',
+    }
+}
+
+/// The largest transfer a command may move (MDTS with CAP.MPSMIN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferLimit {
+    /// MDTS 0: no limit.
+    None,
+    /// This many bytes.
+    Bytes(u64),
+    /// 2 ^ this many bytes, past what 64 bits hold.
+    PowerOfTwo(u32),
+}
+
 /// The Identify Controller data (Base 1.4, "Identify Controller Data
 /// Structure"), in a buffer of at least 4096 bytes.
 #[derive(Debug, Clone, Copy)]
@@ -1140,6 +1166,22 @@ impl<'a> IdentifyController<'a> {
     pub fn max_transfer_shift(&self) -> Option<u8> {
         let [shift] = take(self.0, 77);
         (shift != 0).then_some(shift)
+    }
+
+    /// The largest transfer, in bytes: 2 ^ MDTS pages of CAP's smallest
+    /// page, 2 ^ (12 + MPSMIN) bytes (Base 1.4, Figure 247, MDTS: "in units
+    /// of the minimum memory page size (CAP.MPSMIN) and ... reported as a
+    /// power of two"), for the controller whose CAP reads `cap`.
+    pub fn max_transfer(&self, cap: &Capabilities) -> TransferLimit {
+        let Some(shift) = self.max_transfer_shift() else {
+            return TransferLimit::None;
+        };
+        // At most 255 + 27.
+        let power = u32::from(shift).wrapping_add(u32::from(cap.min_page_shift));
+        match 1u64.checked_shl(power) {
+            Some(bytes) => TransferLimit::Bytes(bytes),
+            None => TransferLimit::PowerOfTwo(power),
+        }
     }
 
     /// SQES bits 3:0, byte 512: the submission entry size required.

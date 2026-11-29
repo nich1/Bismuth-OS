@@ -103,10 +103,26 @@ enforces itself, so that a loaded host cannot fail it, and from below
 to 1 us, which a clock that moves at all gives (60 to 120 us measured across runs), the
 only guard on which way the kept clock's counter moves, and not a tight
 one (`docs/kernel.md`, "Reaching a device", "Not tested"); then its
+bring-up's two lines: the controller enabled with the kernel's three
+frames as its admin queues and buffer (their addresses as any address),
+AQA, the command register with bus mastering and Interrupt Disable on,
+CC and CSTS exactly, and three frames more in use; then what it says of
+itself, held only to what does not depend on QEMU's version (the CI
+runs Ubuntu 24.04's 8.2.2, the development machine 11.1.0): the serial
+and the 512 KiB largest transfer exactly, as the test gives both on
+QEMU's command line (`serial=bismuth0`, `mdts=7`), the model and the
+firmware revision as any printable quoted string of their fields'
+lengths, the namespaces as at least 1, MSI and MSI-X as absent or off,
+and left enabled (`docs/kernel.md`, "Reaching a device", "What the boot
+test holds them to"); each wait held
+from 1 us to CAP.TO's 7.5 s, which the kernel enforces itself, so that
+a loaded host cannot fail it (8 to 12 us for ready and 52 to 57 us for
+the completion on the boots read); then its
 screen's line, with the frame
 buffer's place in the device area and its table frames worked out from
 what was mapped there before it (the NVMe controller's 16 KiB among it)
-and held to the tracker's counts as well; and every scenario that
+and held to the tracker's counts as well (with the NVMe driver's three
+frames on `pci-devices`); and every scenario that
 reaches the kernel expects the boot stage's display line, whose
 resolution the screen's line repeats. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the

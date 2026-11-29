@@ -27,6 +27,7 @@ mod controllers;
 mod cpu;
 mod deliberate;
 mod device;
+mod dma;
 mod ecam;
 mod entry;
 mod fault;
@@ -95,6 +96,7 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     );
     let devices = first_loan(space::device_area(), "the device area", &serial);
     let kept = first_loan(ecam::kept(), "the record of what the walk keeps", &serial);
+    let driver = first_loan(storage::driver(), "the NVMe driver's record", &serial);
     let read = entry::check_handoff(handoff).and_then(|()| {
         // SAFETY: the entry checks passed and the address is the window
         // the entry contract names, which the boot stage mapped and wrote.
@@ -259,9 +261,20 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     );
     // The first NVMe controller the walk kept: its register block sized,
     // mapped after the buses' pages, decoding on, its registers read, then
-    // reset, timed by the clock, and its bus mastering turned off. Any
-    // failure is a line and the kernel goes on.
-    storage::read_controller(&mut memory, root, devices, &physical, kept, &clock, &serial);
+    // reset, timed by the clock, and its bus mastering turned off; then
+    // brought up with admin queues of the kernel's own and asked who it
+    // is, what it was given kept in `driver` for good. Any failure is a
+    // line and the kernel goes on.
+    storage::read_controller(
+        &mut memory,
+        root,
+        devices,
+        &physical,
+        kept,
+        &clock,
+        driver,
+        &serial,
+    );
     // The screen, if the boot stage found one, last before the deliberate
     // faults: the lines printed so far are replayed onto it from the early
     // text, and from here every line is drawn there too, the fault reports

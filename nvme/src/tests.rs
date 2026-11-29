@@ -981,6 +981,53 @@ fn identify_controller_fields_are_read() {
 }
 
 #[test]
+fn the_largest_transfer_is_mdts_pages_of_the_smallest_page() {
+    let mut bytes = controller_data();
+    let read = |bytes: &[u8], cap: u64| {
+        IdentifyController::read(bytes)
+            .unwrap()
+            .max_transfer(&Capabilities::read(cap))
+    };
+    // MDTS 7 with 4 KiB pages (MPSMIN 0): 512 KiB.
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(512 << 10));
+    // With 64 KiB pages (MPSMIN 4, bits 51:48): 8 MiB.
+    assert_eq!(read(&bytes, 4 << 48), TransferLimit::Bytes(8 << 20));
+    // MDTS 0: no limit.
+    bytes[77] = 0;
+    assert_eq!(read(&bytes, 0), TransferLimit::None);
+    // MDTS 1: two pages.
+    bytes[77] = 1;
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(8192));
+    // The last power 64 bits hold, and the first they do not.
+    bytes[77] = 51;
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(1 << 63));
+    bytes[77] = 52;
+    assert_eq!(read(&bytes, 0), TransferLimit::PowerOfTwo(64));
+    // The largest: MDTS 255 with MPSMIN 15, 2 ^ 282.
+    bytes[77] = 255;
+    assert_eq!(read(&bytes, 0xF << 48), TransferLimit::PowerOfTwo(282));
+}
+
+#[test]
+fn only_the_specifications_ascii_codes_are_printed_as_they_are() {
+    // 20h to 7Eh (Base 1.4, 1.5), but the double quote.
+    for byte in 0..=255u8 {
+        let expected = match byte {
+            b'"' => b'?',
+            0x20..=0x7E => byte,
+            _ => b'?',
+        };
+        assert_eq!(printable(byte), expected, "{byte:#x}");
+    }
+    assert_eq!(printable(0x1F), b'?');
+    assert_eq!(printable(0x20), b' ');
+    assert_eq!(printable(0x7E), b'~');
+    assert_eq!(printable(0x7F), b'?');
+    assert_eq!(printable(0), b'?');
+    assert_eq!(printable(0xFF), b'?');
+}
+
+#[test]
 fn trim_spaces_removes_only_trailing_spaces() {
     assert_eq!(trim_spaces(b"  a b  "), b"  a b");
     assert_eq!(trim_spaces(b"    "), b"");

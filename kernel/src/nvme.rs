@@ -6,9 +6,15 @@
 //! error line; then the reset that takes it from the firmware (CC.EN
 //! cleared, CSTS.RDY waited for against the reference clock, within
 //! CAP.TO), bus mastering turned off after it whatever it gave (`take`),
-//! and its line and error lines. `kernel/src/storage.rs` takes the steps; the `bismuth-nvme` library decodes every register and gives the
-//! value CC is written with. CC is the only register written: no enable, no
-//! queues, no command.
+//! and its line and error lines; then the bring-up under the kernel's
+//! ownership ([`bring_up`]): the admin queue registers written with the
+//! kernel's own queues, bus mastering back on with pin interrupts off, the
+//! controller enabled, one Identify Controller command sent and its
+//! completion polled for against the clock, and its lines; on a failure,
+//! the controller reset again and its bus mastering turned off.
+//! `kernel/src/storage.rs` takes the steps; the `bismuth-nvme` library
+//! decodes every register, gives the values written and keeps the queues'
+//! bookkeeping (`bismuth_nvme::queue`).
 //!
 //! This file has no hardware code, so `xtask` also compiles it on the
 //! development machine (with `#[path]`) and runs the tests at the bottom.
@@ -16,12 +22,17 @@
 // `xtask` tests the decisions; some items only the kernel uses.
 #![cfg_attr(test, allow(dead_code))]
 
-use bismuth_nvme::{Capabilities, Configuration, ControllerStatus, Version, register};
+use bismuth_nvme::queue::{Pair, Polled, QueueError, Stray};
+use bismuth_nvme::{
+    Admin, AdminQueues, Capabilities, CommandStatus, Completion, Configuration, ControllerStatus,
+    DataPointer, Identify, IdentifyController, PageSize, Queue, TransferLimit, Version, printable,
+    register, trim_spaces,
+};
 use bismuth_pci::Bar;
 use bismuth_timers::{Rate, Rounding};
 
 use crate::acpi::Line;
-use crate::found::{self, ConfigError, Found, Kept, Mastering, SizedBar};
+use crate::found::{self, ConfigError, Found, Kept, Mastering, Messages, SizedBar};
 use crate::pci::{self, Location};
 use crate::space::DeviceError;
 use crate::timing::{self, Counter, Tally, TimerError};
@@ -100,8 +111,9 @@ pub fn block(sized: &SizedBar) -> Result<Block, NvmeError> {
 pub trait Controller {
     /// The register `offset` bytes into the block.
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError>;
-    /// Writes `value` to the register `offset` bytes into the block. Only
-    /// [`reset`] writes, and only CC.
+    /// Writes `value` to the register `offset` bytes into the block:
+    /// [`reset`] writes CC; [`bring_up`] writes AQA, ASQ, ACQ and CC, and
+    /// the admin queues' two doorbells.
     fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError>;
 }
 
@@ -625,6 +637,895 @@ fn push_reset_reason(line: &mut Line, error: ResetError) {
                 }
             })
             .push_hex(csts.into());
+        }
+    }
+}
+
+/// The admin submission queue's entries: one frame of 64-byte entries.
+pub const SUBMISSION_ENTRIES: u32 = 64;
+/// The admin completion queue's entries: one frame of 16-byte entries.
+pub const COMPLETION_ENTRIES: u32 = 256;
+/// The order the four dwords of a completion entry are read in: DW3,
+/// which holds the phase tag, first, then DW0 to DW2. A controller that
+/// writes an entry in several writes updates the phase tag in the last
+/// (NVM Express 1.4, 4.6), so what is read after a new phase tag is the
+/// new entry's. [AdminMemory::read_completion] reads in this order.
+pub const COMPLETION_READ_ORDER: [usize; 4] = [3, 0, 1, 2];
+
+/// The memory page the controller is told of (CC.MPS): 4 KiB, a frame.
+const PAGE_BYTES: u64 = 4096;
+
+/// The memory the kernel lends the controller for the admin queues and
+/// one data buffer: three frames, each 4 KiB, page-aligned and physically
+/// contiguous, as the admin queues must be (NVM Express 1.4, 3.1.8, AQA)
+/// and as one PRP entry with offset 0 names a whole page (4.3). The
+/// controller reads the submission queue and writes the completion queue
+/// and the buffer whenever it likes once it is enabled with bus mastering
+/// on, so the kernel reaches them only through these methods.
+pub trait AdminMemory {
+    /// The admin submission queue's physical address.
+    fn submission_queue(&self) -> u64;
+    /// The admin completion queue's physical address.
+    fn completion_queue(&self) -> u64;
+    /// The data buffer's physical address.
+    fn data_buffer(&self) -> u64;
+    /// Writes `entry` into submission slot `slot`; `None`, and nothing
+    /// written, if the slot lies outside the queue's frame.
+    fn write_submission(&mut self, slot: u16, entry: &[u8; 64]) -> Option<()>;
+    /// The 16 bytes of completion slot `slot`, its last dword (the phase
+    /// tag's) read first and the other three after, so that what is read
+    /// after a new phase tag is the new entry's (4.6); zeros outside the
+    /// frame.
+    fn read_completion(&mut self, slot: u16) -> [u8; 16];
+    /// The data buffer's bytes, in place.
+    ///
+    /// # Safety
+    ///
+    /// The controller must not write the buffer while the reference lives:
+    /// no command that names it may be outstanding, and none may be sent.
+    unsafe fn data(&self) -> &[u8; 4096];
+}
+
+/// How far the bring-up got, for what a failure must undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Nothing that lets the controller act: at most the admin queue
+    /// registers written, while it is disabled with bus mastering off.
+    Idle,
+    /// Bus mastering asked for, the controller not yet enabled.
+    Mastering,
+    /// CC.EN asked for.
+    Enabling,
+}
+
+/// The controller enabled with the kernel's admin queues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enabled {
+    /// The interrupt messages as found: both off.
+    pub messages: Messages,
+    /// The queues' and the buffer's physical addresses, as ASQ and ACQ read
+    /// back and as the Identify command's PRP1 is given.
+    pub submission: u64,
+    pub completion: u64,
+    pub data: u64,
+    /// AQA as written and read back.
+    pub aqa: u32,
+    /// The command register as read back with bus mastering on.
+    pub command: u16,
+    /// CC as read back after EN was written, and CSTS as the wait last
+    /// read it.
+    pub cc: u32,
+    pub csts: u32,
+    /// The wait for ready, rounded up to whole microseconds.
+    pub waited_us: u64,
+}
+
+/// A way the queues' setup or the enable fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnableError {
+    /// The configuration space could not be read for the interrupt
+    /// messages.
+    Messages(ConfigError),
+    /// MSI or MSI-X is on, so the controller could send interrupt messages
+    /// once it masters the bus: nothing was written.
+    MessagesOn(Messages),
+    /// CAP's memory pages do not include 4 KiB: smallest and largest, as
+    /// powers of two.
+    PageSize { min: u8, max: u8 },
+    /// CAP does not list the NVM command set (CAP.CSS bit 37).
+    CommandSet,
+    /// The controller is not idle as the reset should have left it: CSTS
+    /// as read, RDY or CFS set (7.6.1, step 2).
+    NotIdle(u32),
+    /// A register read was refused: the offsets are the kernel's own.
+    Read(DeviceError),
+    /// A register write was refused, so it was not written.
+    Write(DeviceError),
+    /// The register at `offset` read `read` after `wrote` was written.
+    NotTaken { offset: u64, wrote: u32, read: u32 },
+    /// Bus mastering could not be turned on with pin interrupts off.
+    Mastering(ConfigError),
+    /// The reference clock failed in the wait for ready.
+    Clock(TimerError),
+    /// Not ready within CAP.TO, `limit_ms`, after EN was set: CSTS as last
+    /// read.
+    NeverReady { csts: u32, limit_ms: u64 },
+    /// Ready, but with fatal status set: CSTS as last read.
+    Fatal(u32),
+}
+
+/// What the controller says of itself (NVM Express 1.4, Figure 247), its
+/// strings as given, untrusted: they are printed trimmed of trailing spaces
+/// and with every byte outside 20h to 7Eh (and the double quote) shown as
+/// `?` (`bismuth_nvme::printable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// MN, bytes 63:24.
+    pub model: [u8; 40],
+    /// SN, bytes 23:04.
+    pub serial: [u8; 20],
+    /// FR, bytes 71:64.
+    pub firmware: [u8; 8],
+    /// NN, bytes 519:516.
+    pub namespaces: u32,
+    /// MDTS, byte 77, with CAP.MPSMIN.
+    pub max_transfer: TransferLimit,
+    /// The wait for the completion, from the doorbell's write to the turn
+    /// that saw it, rounded up to whole microseconds.
+    pub waited_us: u64,
+}
+
+/// A way the Identify command fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifyError {
+    /// The pair refused the command (it never does with an empty queue).
+    Submit(QueueError),
+    /// The entry's slot lay outside the submission queue's frame.
+    Slot(u16),
+    /// A doorbell's offset does not fit (it always does under 2 MiB).
+    Doorbell,
+    /// A register read or write was refused.
+    Read(DeviceError),
+    Write(DeviceError),
+    /// The reference clock failed in the wait for the completion.
+    Clock(TimerError),
+    /// No completion within `limit_ms`; CSTS as last read.
+    Timeout {
+        csts: u32,
+        limit_ms: u64,
+    },
+    /// Fatal status set while waiting: CSTS as read.
+    Fatal(u32),
+    /// A new completion entry that is not the command's: what was wrong,
+    /// and its SQ identifier, command identifier and SQ head pointer.
+    Stray {
+        why: Stray,
+        queue: u16,
+        command: u16,
+        head: u16,
+    },
+    /// The command completed with an error status: SCT, SC, DNR and M.
+    Failed {
+        code_type: u8,
+        code: u8,
+        do_not_retry: bool,
+        more: bool,
+    },
+    /// The buffer is shorter than an Identify data structure (it never is:
+    /// it is a whole frame).
+    Truncated,
+    /// The pair still has a command outstanding after the completion: the
+    /// buffer may still be written, so it is not read.
+    Outstanding(u32),
+}
+
+/// The state the controller was left in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    /// Enabled and ready, with the kernel's admin queues (the submission
+    /// queue's tail and head and the completion queue's head at 1, the
+    /// phase tag expected 1), bus mastering on, pin interrupts off, no
+    /// command outstanding.
+    Enabled,
+    /// As the reset left it: disabled, bus mastering off; nothing that let
+    /// it act was done.
+    AsReset,
+    /// Never enabled; bus mastering, turned on, turned off again.
+    MasteringOff(Result<Mastering, ConfigError>),
+    /// Reset again and its bus mastering turned off, as `take` does.
+    Disabled {
+        reset: Result<Reset, ResetError>,
+        master: Result<Mastering, ConfigError>,
+    },
+}
+
+/// What the bring-up came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BroughtUp {
+    pub at: Location,
+    pub enabled: Result<Enabled, EnableError>,
+    /// The Identify command, if the controller was enabled.
+    pub identity: Option<Result<Identity, IdentifyError>>,
+    pub left: Left,
+    /// The frames in use with the three frames taken.
+    pub in_use: u64,
+}
+
+/// Brings the controller `reached` describes up under the kernel's
+/// ownership and asks it who it is, as the NVM Express 1.4 initialisation
+/// has it (7.6.1), from the state [`take`] left: disabled, not ready, bus
+/// mastering off.
+///
+/// 1. Its interrupt messages are read from its capability list and must
+///    be off ([`found::messages`]); CAP must allow 4 KiB pages and the NVM
+///    command set; CSTS must read RDY 0 and CFS 0 (step 2).
+/// 2. AQA, ASQ and ACQ are written with the kernel's queues, each read
+///    back (step 3; 3.1.8 to 3.1.10, written only while EN is 0).
+/// 3. Bus mastering is turned on, with pin interrupts off
+///    ([`found::start_bus_mastering`]): the first point at which every
+///    address the controller holds is the kernel's. Before it, ASQ and ACQ
+///    named the firmware's queues; nothing after it gives the controller
+///    an address but the Identify command's buffer. And before EN, since
+///    an enabled controller may reach its admin queues.
+/// 4. CC is written with its fields and EN 0 (step 4: round robin, 4 KiB
+///    pages, the NVM command set, 64- and 16-byte entries), then with EN
+///    1 (step 5), each read back; then CSTS is read until RDY is 1 within
+///    CAP.TO by `clock` (step 6; 3.1.6, RDY), fatal status an error.
+/// 5. One Identify Controller command (step 7; 5.15, CNS 01h) goes in
+///    slot 0 of the submission queue, its buffer the data frame (PRP1,
+///    offset 0, one page: 5.15.1, "Data Pointer"), and the tail doorbell is
+///    written (3.1.24). The completion queue's head slot is then read until
+///    its phase tag is new, CSTS read between for fatal status, within
+///    CAP.TO by `clock` (the specification gives a command no bound; the
+///    controller's own bound for ready is used); the head doorbell is
+///    written with the new head (3.1.25), whatever the entry; the entry
+///    must be the command's (`bismuth_nvme::queue::Pair::poll`) and
+///    successful. Only then is the buffer read.
+///
+/// On a failure the controller is left as safe as what was done allows:
+/// reset again and bus mastering turned off if EN was written; bus
+/// mastering turned off if only that was turned on; nothing more if
+/// neither ([`Left`]). The frames stay the controller's for good whatever
+/// happens: the caller never frees them.
+pub fn bring_up(
+    controller: &mut impl Controller,
+    config: &mut impl found::Config,
+    memory: &mut impl AdminMemory,
+    pair: &mut Pair,
+    reached: &Reached,
+    clock: &impl Clock,
+) -> BroughtUp {
+    let capabilities = reached.values.capabilities;
+    let mut stage = Stage::Idle;
+    let enabled = enable(
+        controller,
+        config,
+        &*memory,
+        capabilities,
+        clock,
+        &mut stage,
+    );
+    let identity = enabled
+        .is_ok()
+        .then(|| identify(controller, memory, pair, capabilities, clock));
+    let failed = enabled.is_err() || matches!(identity, Some(Err(_)));
+    let left = if failed {
+        leave(controller, config, capabilities, clock, stage)
+    } else {
+        Left::Enabled
+    };
+    BroughtUp {
+        at: reached.at,
+        enabled,
+        identity,
+        left,
+        in_use: 0,
+    }
+}
+
+/// Undoes what `stage` says was done.
+fn leave(
+    controller: &mut impl Controller,
+    config: &mut impl found::Config,
+    capabilities: u64,
+    clock: &impl Clock,
+    stage: Stage,
+) -> Left {
+    match stage {
+        Stage::Idle => Left::AsReset,
+        Stage::Mastering => Left::MasteringOff(found::stop_bus_mastering(config)),
+        Stage::Enabling => {
+            let reset = reset(controller, capabilities, clock);
+            let master = found::stop_bus_mastering(config);
+            Left::Disabled { reset, master }
+        }
+    }
+}
+
+/// Writes `value` to the register at `offset` and reads it back.
+fn write_checked(
+    controller: &mut impl Controller,
+    offset: u64,
+    value: u32,
+) -> Result<(), EnableError> {
+    controller
+        .write(offset, value)
+        .map_err(EnableError::Write)?;
+    let read = controller.read(offset).map_err(EnableError::Read)?;
+    if read != value {
+        return Err(EnableError::NotTaken {
+            offset,
+            wrote: value,
+            read,
+        });
+    }
+    Ok(())
+}
+
+/// Steps 1 to 4 of [`bring_up`]; `stage` says how far they got.
+fn enable(
+    controller: &mut impl Controller,
+    config: &mut impl found::Config,
+    memory: &impl AdminMemory,
+    capabilities: u64,
+    clock: &impl Clock,
+    stage: &mut Stage,
+) -> Result<Enabled, EnableError> {
+    let cap = Capabilities::read(capabilities);
+    let messages = found::messages(config).map_err(EnableError::Messages)?;
+    if messages.any_on() {
+        return Err(EnableError::MessagesOn(messages));
+    }
+    let page = PageSize::new(PAGE_BYTES, &cap).map_err(|_| EnableError::PageSize {
+        min: cap.min_page_shift,
+        max: cap.max_page_shift,
+    })?;
+    if !cap.nvm_command_set {
+        return Err(EnableError::CommandSet);
+    }
+    let csts = controller
+        .read(register::CSTS as u64)
+        .map_err(EnableError::Read)?;
+    let status = ControllerStatus::read(csts);
+    if status.ready || status.fatal {
+        return Err(EnableError::NotIdle(csts));
+    }
+    // The constants are inside 2 to 4096.
+    let aqa =
+        AdminQueues::new(SUBMISSION_ENTRIES, COMPLETION_ENTRIES).map_or(0, AdminQueues::encode);
+    write_checked(controller, register::AQA as u64, aqa)?;
+    let (submission, completion) = (memory.submission_queue(), memory.completion_queue());
+    for (at, address) in [
+        (register::ASQ as u64, submission),
+        (register::ACQ as u64, completion),
+    ] {
+        // Two aligned 32-bit writes, the low half first (section 3 allows
+        // aligned 32-bit accesses to every register).
+        write_checked(controller, at, address as u32)?;
+        write_checked(controller, at + 4, (address >> 32) as u32)?;
+    }
+    *stage = Stage::Mastering;
+    let command = found::start_bus_mastering(config).map_err(EnableError::Mastering)?;
+    let configured = Configuration {
+        enable: false,
+        ..Configuration::nvm(page)
+    };
+    write_checked(controller, register::CC as u64, configured.encode())?;
+    *stage = Stage::Enabling;
+    write_checked(
+        controller,
+        register::CC as u64,
+        Configuration::nvm(page).encode(),
+    )?;
+    let limit_ms = u64::from(cap.timeout) * TIMEOUT_UNIT_MS;
+    let (seen, last) =
+        wait_for(controller, clock, limit_ms, true, true).map_err(|error| match error {
+            ResetError::Clock { error, .. } => EnableError::Clock(error),
+            ResetError::Read(error) => EnableError::Read(error),
+            // `wait_for` gives no other.
+            _ => EnableError::NeverReady { csts: 0, limit_ms },
+        })?;
+    let Some(ticks) = seen else {
+        return Err(EnableError::NeverReady {
+            csts: last,
+            limit_ms,
+        });
+    };
+    if ControllerStatus::read(last).fatal {
+        return Err(EnableError::Fatal(last));
+    }
+    Ok(Enabled {
+        messages,
+        submission,
+        completion,
+        data: memory.data_buffer(),
+        aqa,
+        command,
+        cc: Configuration::nvm(page).encode(),
+        csts: last,
+        waited_us: microseconds(clock, ticks),
+    })
+}
+
+/// `ticks` of `clock`, in whole microseconds rounded up.
+fn microseconds(clock: &impl Clock, ticks: u64) -> u64 {
+    clock
+        .rate()
+        .to_nanoseconds(ticks, Rounding::Up)
+        .map_or(u64::MAX, |ns| ns.div_ceil(1000))
+}
+
+/// What a turn of the wait for the completion found.
+enum Seen {
+    Entry(Polled),
+    Fatal(u32),
+    Refused(DeviceError),
+}
+
+/// Step 5 of [`bring_up`].
+fn identify(
+    controller: &mut impl Controller,
+    memory: &mut impl AdminMemory,
+    pair: &mut Pair,
+    capabilities: u64,
+    clock: &impl Clock,
+) -> Result<Identity, IdentifyError> {
+    let cap = Capabilities::read(capabilities);
+    let stride = cap.doorbell_stride;
+    let doorbell = |kind| {
+        register::doorbell(pair.id(), kind, stride)
+            .map(|at| at as u64)
+            .map_err(|_| IdentifyError::Doorbell)
+    };
+    let (tail_at, head_at) = (doorbell(Queue::Submission)?, doorbell(Queue::Completion)?);
+    let command = Admin::Identify {
+        target: Identify::Controller,
+        data: DataPointer {
+            prp1: memory.data_buffer(),
+            prp2: 0,
+        },
+    }
+    .encode();
+    let submitted = pair.submit(command).map_err(IdentifyError::Submit)?;
+    memory
+        .write_submission(submitted.slot, submitted.command.bytes())
+        .ok_or(IdentifyError::Slot(submitted.slot))?;
+    controller
+        .write(tail_at, submitted.tail.into())
+        .map_err(IdentifyError::Write)?;
+    let limit_ms = u64::from(cap.timeout) * TIMEOUT_UNIT_MS;
+    let ns = limit_ms.saturating_mul(1_000_000);
+    let limit = clock.rate().to_ticks(ns, Rounding::Up).unwrap_or(u64::MAX);
+    let mut tally = Tally::new(clock.counter(), clock.read());
+    let mut last = 0;
+    let (ticks, seen) = timing::wait(
+        &mut tally,
+        limit,
+        timing::turn_limit(ns),
+        || clock.read(),
+        || {
+            let entry = Completion::from_bytes(memory.read_completion(pair.completion_slot()));
+            match pair.poll(entry) {
+                Polled::Empty => match controller.read(register::CSTS as u64) {
+                    Ok(csts) if ControllerStatus::read(csts).fatal => Some(Seen::Fatal(csts)),
+                    Ok(csts) => {
+                        last = csts;
+                        None
+                    }
+                    Err(error) => Some(Seen::Refused(error)),
+                },
+                polled => Some(Seen::Entry(polled)),
+            }
+        },
+        || clock.pause(),
+    )
+    .map_err(IdentifyError::Clock)?;
+    let (posted, stray) = match seen {
+        None => {
+            return Err(IdentifyError::Timeout {
+                csts: last,
+                limit_ms,
+            });
+        }
+        Some(Seen::Fatal(csts)) => return Err(IdentifyError::Fatal(csts)),
+        Some(Seen::Refused(error)) => return Err(IdentifyError::Read(error)),
+        Some(Seen::Entry(Polled::Done(posted))) => (posted, None),
+        Some(Seen::Entry(Polled::Stray { posted, why })) => (posted, Some(why)),
+        // A turn that finds nothing new goes on waiting.
+        Some(Seen::Entry(Polled::Empty)) => {
+            return Err(IdentifyError::Timeout {
+                csts: last,
+                limit_ms,
+            });
+        }
+    };
+    // The slot is given back whatever the entry was.
+    controller
+        .write(head_at, posted.head.into())
+        .map_err(IdentifyError::Write)?;
+    let completion = posted.completion;
+    if let Some(why) = stray {
+        return Err(IdentifyError::Stray {
+            why,
+            queue: completion.submission_queue(),
+            command: completion.command_id(),
+            head: completion.submission_head(),
+        });
+    }
+    if let CommandStatus::Failure { code_type, code } = completion.status() {
+        return Err(IdentifyError::Failed {
+            code_type,
+            code,
+            do_not_retry: completion.do_not_retry(),
+            more: completion.more(),
+        });
+    }
+    if pair.outstanding() != 0 {
+        return Err(IdentifyError::Outstanding(pair.outstanding()));
+    }
+    // SAFETY: the one command that named the buffer, the Identify just
+    // sent, has completed: the pair matched the completion to it by its
+    // identifier and SQ identifier and found no command outstanding (just
+    // checked), so the controller has no command that names the buffer
+    // (it writes host memory only for a command's data, a completion
+    // entry, which goes to the completion queue, or an interrupt message,
+    // and MSI and MSI-X are off). Nothing is sent while the reference
+    // lives: it ends with this function, which sends nothing more.
+    let bytes = unsafe { memory.data() };
+    let data = IdentifyController::read(bytes).map_err(|_| IdentifyError::Truncated)?;
+    let mut identity = Identity {
+        model: [0; 40],
+        serial: [0; 20],
+        firmware: [0; 8],
+        namespaces: data.namespaces(),
+        max_transfer: data.max_transfer(&cap),
+        waited_us: microseconds(clock, ticks),
+    };
+    copy(&mut identity.model, data.model_number());
+    copy(&mut identity.serial, data.serial_number());
+    copy(&mut identity.firmware, data.firmware_revision());
+    Ok(identity)
+}
+
+/// Copies as much of `from` as fits into `to`.
+fn copy(to: &mut [u8], from: &[u8]) {
+    for (to, from) in to.iter_mut().zip(from) {
+        *to = *from;
+    }
+}
+
+/// `text`, trimmed of trailing spaces, between double quotes, each byte as
+/// `bismuth_nvme::printable` shows it.
+fn push_string(line: &mut Line, text: &[u8]) {
+    line.push("\"");
+    for &byte in trim_spaces(text) {
+        let shown = [printable(byte)];
+        line.push(core::str::from_utf8(&shown).unwrap_or("?"));
+    }
+    line.push("\"");
+}
+
+/// `0`, `1` or `none`, for a capability's enable bit.
+fn push_message(line: &mut Line, on: Option<bool>) {
+    match on {
+        Some(on) => line.push_decimal(on.into()),
+        None => line.push("none"),
+    };
+}
+
+/// `BISMUTH KERNEL NVME ENABLE <ssss:bb:dd.f> msi=<0|1|none>
+/// msix=<0|1|none> asq=<address> acq=<address> data=<address> aqa=<value>
+/// command=<value> cc=<value> ready=<0|1> fatal=<0|1> waited=<n>us
+/// in-use=<n>` once the controller is enabled: the interrupt messages as
+/// found, the queues' and the buffer's physical addresses, AQA, the command
+/// register with bus mastering on, CC and CSTS as read back and the wait
+/// for ready, and the frames in use with the three taken. Otherwise
+/// `BISMUTH KERNEL NVME ENABLE ERROR: <ssss:bb:dd.f> `, what went wrong,
+/// `; ` and the state left.
+pub fn enable_line(brought: &BroughtUp) -> Line {
+    let enabled = match brought.enabled {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            let mut line = Line::new("BISMUTH KERNEL NVME ENABLE ERROR: ");
+            pci::push_location(&mut line, brought.at).push(" ");
+            push_enable_reason(&mut line, error);
+            push_left(&mut line, brought.left);
+            return line;
+        }
+    };
+    let status = ControllerStatus::read(enabled.csts);
+    let mut line = Line::new("BISMUTH KERNEL NVME ENABLE ");
+    pci::push_location(&mut line, brought.at).push(" msi=");
+    push_message(&mut line, enabled.messages.msi);
+    line.push(" msix=");
+    push_message(&mut line, enabled.messages.msix);
+    line.push(" asq=")
+        .push_hex(enabled.submission)
+        .push(" acq=")
+        .push_hex(enabled.completion)
+        .push(" data=")
+        .push_hex(enabled.data)
+        .push(" aqa=")
+        .push_hex(enabled.aqa.into())
+        .push(" command=")
+        .push_hex(enabled.command.into())
+        .push(" cc=")
+        .push_hex(enabled.cc.into())
+        .push(" ready=")
+        .push_decimal(status.ready.into())
+        .push(" fatal=")
+        .push_decimal(status.fatal.into())
+        .push(" waited=")
+        .push_decimal(enabled.waited_us)
+        .push("us in-use=")
+        .push_decimal(brought.in_use);
+    line
+}
+
+/// `BISMUTH KERNEL NVME IDENTIFY <ssss:bb:dd.f> model="<MN>" serial="<SN>"
+/// firmware="<FR>" namespaces=<NN> max-transfer=<bytes|none|2^n>
+/// waited=<n>us left=enabled` once the controller has said who it is;
+/// otherwise `BISMUTH KERNEL NVME IDENTIFY ERROR: <ssss:bb:dd.f> `, what
+/// went wrong, `; ` and the state left. `None` if the command was not sent.
+pub fn identify_line(brought: &BroughtUp) -> Option<Line> {
+    let identity = match brought.identity? {
+        Ok(identity) => identity,
+        Err(error) => {
+            let mut line = Line::new("BISMUTH KERNEL NVME IDENTIFY ERROR: ");
+            pci::push_location(&mut line, brought.at).push(" ");
+            push_identify_reason(&mut line, error);
+            push_left(&mut line, brought.left);
+            return Some(line);
+        }
+    };
+    let mut line = Line::new("BISMUTH KERNEL NVME IDENTIFY ");
+    pci::push_location(&mut line, brought.at).push(" model=");
+    push_string(&mut line, &identity.model);
+    line.push(" serial=");
+    push_string(&mut line, &identity.serial);
+    line.push(" firmware=");
+    push_string(&mut line, &identity.firmware);
+    line.push(" namespaces=")
+        .push_decimal(identity.namespaces.into())
+        .push(" max-transfer=");
+    match identity.max_transfer {
+        TransferLimit::None => line.push("none"),
+        TransferLimit::Bytes(bytes) => line.push_decimal(bytes),
+        TransferLimit::PowerOfTwo(power) => line.push("2^").push_decimal(power.into()),
+    };
+    line.push(" waited=")
+        .push_decimal(identity.waited_us)
+        .push("us left=");
+    match brought.left {
+        Left::Enabled => line.push("enabled"),
+        // Not reached: a successful Identify leaves it enabled.
+        _ => line.push("?"),
+    };
+    Some(line)
+}
+
+/// Why the three frames for the admin queues and the buffer could not be
+/// had. Nothing was written to the controller: it stays as the reset left
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoFrames {
+    /// The tracker had no free frame; the frames taken were given back.
+    Free,
+    /// The frame at this address may not be lent as usable memory; it and
+    /// the frames not lent yet were given back, those lent stay in use.
+    Refused(u64),
+}
+
+/// `BISMUTH KERNEL NVME ENABLE ERROR: <ssss:bb:dd.f> ` and why the frames
+/// could not be had, then the state left, as the reset left it.
+pub fn frames_error_line(at: Location, error: NoFrames) -> Line {
+    let mut line = Line::new("BISMUTH KERNEL NVME ENABLE ERROR: ");
+    pci::push_location(&mut line, at).push(" ");
+    match error {
+        NoFrames::Free => line.push("no free frame for its admin queues and buffer"),
+        NoFrames::Refused(address) => line
+            .push("a frame for its admin queues may not be lent at ")
+            .push_hex(address),
+    };
+    push_left(&mut line, Left::AsReset);
+    line
+}
+
+/// `BISMUTH KERNEL NVME ENABLE ERROR: <ssss:bb:dd.f> not tried: the reset
+/// did not leave it disabled with bus mastering off`, when [`take`]'s
+/// line was an error line: the controller is left as that line says.
+pub fn not_tried_line(at: Location) -> Line {
+    let mut line = Line::new("BISMUTH KERNEL NVME ENABLE ERROR: ");
+    pci::push_location(&mut line, at)
+        .push(" not tried: the reset did not leave it disabled with bus mastering off");
+    line
+}
+
+/// `; ` and the state `left`, for an error line.
+fn push_left(line: &mut Line, left: Left) {
+    line.push("; ");
+    match left {
+        Left::Enabled => line.push("left enabled"),
+        Left::AsReset => line.push("left disabled, bus mastering off, as the reset left it"),
+        Left::MasteringOff(Ok(master)) => line
+            .push("left disabled, bus mastering turned off again: command=")
+            .push_hex(master.command.into()),
+        Left::MasteringOff(Err(error)) => {
+            line.push("bus mastering left on: ");
+            found::push_reason(line, &error);
+            line
+        }
+        Left::Disabled {
+            reset: Ok(reset),
+            master: Ok(master),
+        } => line
+            .push("reset again in ")
+            .push_decimal(reset.waited_us)
+            .push("us, bus mastering turned off: command=")
+            .push_hex(master.command.into()),
+        Left::Disabled {
+            reset: Err(_),
+            master: Ok(master),
+        } => line
+            .push("not reset again (see the reset line after), bus mastering turned off: command=")
+            .push_hex(master.command.into()),
+        Left::Disabled {
+            master: Err(error), ..
+        } => {
+            line.push("bus mastering left on: ");
+            found::push_reason(line, &error);
+            line
+        }
+    };
+}
+
+/// What went wrong before or in the enable, in words.
+fn push_enable_reason(line: &mut Line, error: EnableError) {
+    match error {
+        EnableError::Messages(error) => {
+            line.push("reading its interrupt messages: ");
+            found::push_reason(line, &error);
+        }
+        EnableError::MessagesOn(messages) => {
+            line.push("an interrupt message is on, so nothing was written: msi=");
+            push_message(line, messages.msi);
+            line.push(" msix=");
+            push_message(line, messages.msix);
+        }
+        EnableError::PageSize { min, max } => {
+            line.push("its memory pages do not include 4096 bytes: ")
+                .push_decimal(1u64.checked_shl(min.into()).unwrap_or(0))
+                .push("-")
+                .push_decimal(1u64.checked_shl(max.into()).unwrap_or(0));
+        }
+        EnableError::CommandSet => {
+            line.push("it does not support the NVM command set");
+        }
+        EnableError::NotIdle(csts) => {
+            line.push("not idle after the reset: csts=")
+                .push_hex(csts.into());
+        }
+        EnableError::Read(error) => {
+            line.push("a register may not be read: ");
+            pci::push_device(line, error);
+        }
+        EnableError::Write(error) => {
+            line.push("a register may not be written: ");
+            pci::push_device(line, error);
+        }
+        EnableError::NotTaken {
+            offset,
+            wrote,
+            read,
+        } => {
+            line.push("the register at ")
+                .push_hex(offset)
+                .push(" reads ")
+                .push_hex(read.into())
+                .push(" after ")
+                .push_hex(wrote.into())
+                .push(" was written");
+        }
+        EnableError::Mastering(error) => {
+            line.push("turning bus mastering on: ");
+            found::push_reason(line, &error);
+        }
+        EnableError::Clock(error) => {
+            line.push("CC.EN written; the clock failed: ");
+            timing::push_timer_reason(line, error);
+        }
+        EnableError::NeverReady { csts, limit_ms } => {
+            line.push("not ready ")
+                .push_decimal(limit_ms)
+                .push(" ms after CC.EN was written: csts=")
+                .push_hex(csts.into());
+        }
+        EnableError::Fatal(csts) => {
+            line.push("fatal status once ready: csts=")
+                .push_hex(csts.into());
+        }
+    }
+}
+
+/// What went wrong with the Identify command, in words.
+fn push_identify_reason(line: &mut Line, error: IdentifyError) {
+    match error {
+        IdentifyError::Submit(error) => {
+            line.push(match error {
+                QueueError::Size => "the queues' sizes were refused",
+                QueueError::Full => "the submission queue is full",
+                QueueError::Busy => "every command identifier is outstanding",
+            });
+        }
+        IdentifyError::Slot(slot) => {
+            line.push("slot ")
+                .push_decimal(slot.into())
+                .push(" is outside the queue's frame");
+        }
+        IdentifyError::Doorbell => {
+            line.push("a doorbell's offset does not fit");
+        }
+        IdentifyError::Read(error) => {
+            line.push("a register may not be read: ");
+            pci::push_device(line, error);
+        }
+        IdentifyError::Write(error) => {
+            line.push("a doorbell may not be written: ");
+            pci::push_device(line, error);
+        }
+        IdentifyError::Clock(error) => {
+            line.push("the clock failed: ");
+            timing::push_timer_reason(line, error);
+        }
+        IdentifyError::Timeout { csts, limit_ms } => {
+            line.push("no completion within ")
+                .push_decimal(limit_ms)
+                .push(" ms: csts=")
+                .push_hex(csts.into());
+        }
+        IdentifyError::Fatal(csts) => {
+            line.push("fatal status while waiting for its completion: csts=")
+                .push_hex(csts.into());
+        }
+        IdentifyError::Stray {
+            why,
+            queue,
+            command,
+            head,
+        } => {
+            line.push(match why {
+                Stray::Queue(_) => "a completion from another queue",
+                Stray::Command(_) => "a completion for a command not sent",
+                Stray::Head(_) => "a completion past the submission queue's tail",
+            })
+            .push(": sqid=")
+            .push_hex(queue.into())
+            .push(" cid=")
+            .push_hex(command.into())
+            .push(" sqhd=")
+            .push_hex(head.into());
+        }
+        IdentifyError::Failed {
+            code_type,
+            code,
+            do_not_retry,
+            more,
+        } => {
+            line.push("completed with an error: sct=")
+                .push_hex(code_type.into())
+                .push(" sc=")
+                .push_hex(code.into())
+                .push(" dnr=")
+                .push_decimal(do_not_retry.into())
+                .push(" m=")
+                .push_decimal(more.into());
+        }
+        IdentifyError::Truncated => {
+            line.push("the buffer is shorter than 4096 bytes");
+        }
+        IdentifyError::Outstanding(count) => {
+            line.push("still outstanding after its completion: ")
+                .push_decimal(count.into());
         }
     }
 }
@@ -2167,5 +3068,1114 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    // ---- The bring-up and the Identify command ----
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Where the fake's frames are, as physical addresses.
+    const SQ_AT: u64 = 0x0010_5000;
+    // Above 4 GiB, so that ACQ's high half is written with more than 0.
+    const CQ_AT: u64 = 0x2_0010_6000;
+    const DATA_AT: u64 = 0x1_0010_7000;
+
+    /// What the controller does with the Identify command.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Answer {
+        /// Completes it once the completion slot has been read `after`
+        /// times, with status field `status` (SC and SCT, bits 15:1), and
+        /// the command identifier, SQ identifier and SQ head pointer given,
+        /// or the command's own where `None`.
+        Complete {
+            after: usize,
+            status: u16,
+            cid: Option<u16>,
+            sqid: u16,
+            sqhd: Option<u16>,
+        },
+        /// Never completes it.
+        Never,
+        /// Sets fatal status once the completion slot has been read this
+        /// many times.
+        Fatal(usize),
+    }
+
+    const AT_ONCE: Answer = Answer::Complete {
+        after: 0,
+        status: 0,
+        cid: None,
+        sqid: 0,
+        sqhd: None,
+    };
+
+    /// Completes the command successfully once its slot has been read
+    /// polls times.
+    fn after(polls: usize) -> Answer {
+        Answer::Complete {
+            after: polls,
+            status: 0,
+            cid: None,
+            sqid: 0,
+            sqhd: None,
+        }
+    }
+
+    /// The controller's registers, which the register side and the memory
+    /// side of the fake share.
+    struct Shared {
+        cap: u64,
+        cc: u32,
+        aqa: u32,
+        asq: u64,
+        acq: u64,
+        /// CSTS as found, before anything is written.
+        found_csts: u32,
+        /// Reads of CSTS with EN 1 before RDY reads 1; `None`: never.
+        ready_after: Option<usize>,
+        ready_reads: usize,
+        /// CFS once ready.
+        fatal_when_ready: bool,
+        fatal: bool,
+        /// Registers whose writes are not taken.
+        stuck: Option<u64>,
+        tail_rung: Vec<u32>,
+        head_rung: Vec<u32>,
+        log: Vec<(char, u64, u32)>,
+    }
+
+    fn shared() -> Rc<RefCell<Shared>> {
+        Rc::new(RefCell::new(Shared {
+            cap: QEMU_CAP,
+            cc: 0,
+            aqa: 0x0001_0001,
+            asq: 0x0E4C_0000,
+            acq: 0x0E4C_1000,
+            found_csts: 0,
+            ready_after: Some(2),
+            ready_reads: 0,
+            fatal_when_ready: false,
+            fatal: false,
+            stuck: None,
+            tail_rung: Vec::new(),
+            head_rung: Vec::new(),
+            log: Vec::new(),
+        }))
+    }
+
+    /// The register side.
+    struct Registers(Rc<RefCell<Shared>>);
+
+    impl Controller for Registers {
+        fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+            let mut s = self.0.borrow_mut();
+            let value = match offset {
+                0x00 => s.cap as u32,
+                0x04 => (s.cap >> 32) as u32,
+                0x14 => s.cc,
+                0x1C => {
+                    let written = s.log.iter().any(|(kind, _, _)| *kind == 'w');
+                    if !written {
+                        s.found_csts
+                    } else if s.cc & 1 == 0 {
+                        0
+                    } else {
+                        s.ready_reads += 1;
+                        let ready = s.ready_after.is_some_and(|after| s.ready_reads > after);
+                        if ready && s.fatal_when_ready {
+                            s.fatal = true;
+                        }
+                        u32::from(ready) | u32::from(s.fatal) << 1
+                    }
+                }
+                0x24 => s.aqa,
+                0x28 => s.asq as u32,
+                0x2C => (s.asq >> 32) as u32,
+                0x30 => s.acq as u32,
+                0x34 => (s.acq >> 32) as u32,
+                _ => return Err(DeviceError::Register(offset)),
+            };
+            s.log.push(('r', offset, value));
+            Ok(value)
+        }
+
+        fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
+            let mut s = self.0.borrow_mut();
+            s.log.push(('w', offset, value));
+            if s.stuck == Some(offset) {
+                return Ok(());
+            }
+            let low = |old: u64| old & !0xFFFF_FFFF | u64::from(value);
+            let high = |old: u64| old & 0xFFFF_FFFF | u64::from(value) << 32;
+            match offset {
+                0x14 => {
+                    if value & 1 == 0 {
+                        s.ready_reads = 0;
+                        s.fatal = false;
+                    }
+                    s.cc = value;
+                }
+                0x24 => s.aqa = value,
+                0x28 => s.asq = low(s.asq),
+                0x2C => s.asq = high(s.asq),
+                0x30 => s.acq = low(s.acq),
+                0x34 => s.acq = high(s.acq),
+                0x1000 => s.tail_rung.push(value),
+                0x1004 => s.head_rung.push(value),
+                _ => return Err(DeviceError::Register(offset)),
+            }
+            Ok(())
+        }
+    }
+
+    /// QEMU's Identify Controller data as the library's tests give it:
+    /// vendor 1B36, serial `bismuth0`, model `QEMU NVMe Ctrl`, firmware
+    /// `1.0`, MDTS 7, 256 namespaces; each string padded with spaces.
+    fn identify_data() -> Box<[u8; 4096]> {
+        let mut b = Box::new([0u8; 4096]);
+        b[0..2].copy_from_slice(&0x1B36u16.to_le_bytes());
+        let field = |b: &mut [u8; 4096], at: usize, len: usize, text: &[u8]| {
+            b[at..at + len].fill(b' ');
+            b[at..at + text.len()].copy_from_slice(text);
+        };
+        field(&mut b, 4, 20, b"bismuth0");
+        field(&mut b, 24, 40, b"QEMU NVMe Ctrl");
+        field(&mut b, 64, 8, b"1.0");
+        b[77] = 7;
+        b[512] = 0x66;
+        b[513] = 0x44;
+        b[516..520].copy_from_slice(&256u32.to_le_bytes());
+        b
+    }
+
+    /// The memory side: the three frames, and the controller's processing
+    /// of its admin queues, done when the kernel reads the completion slot.
+    struct Frames {
+        shared: Rc<RefCell<Shared>>,
+        sq: Vec<[u8; 64]>,
+        cq: Vec<[u8; 16]>,
+        data: Box<[u8; 4096]>,
+        /// What the controller writes into the buffer.
+        answer_data: Box<[u8; 4096]>,
+        answer: Answer,
+        /// Reads of a completion slot.
+        polls: usize,
+        /// The controller's own head of the submission queue and tail of
+        /// the completion queue.
+        sq_head: u32,
+        cq_tail: usize,
+        /// Commands consumed: their identifier and the PRP1 they named.
+        consumed: Vec<(u16, u64)>,
+        log: Vec<(char, u16)>,
+    }
+
+    fn frames(shared: &Rc<RefCell<Shared>>, answer: Answer) -> Frames {
+        Frames {
+            shared: Rc::clone(shared),
+            sq: vec![[0; 64]; 64],
+            cq: vec![[0; 16]; 256],
+            data: Box::new([0; 4096]),
+            answer_data: identify_data(),
+            answer,
+            polls: 0,
+            sq_head: 0,
+            cq_tail: 0,
+            consumed: Vec::new(),
+            log: Vec::new(),
+        }
+    }
+
+    impl AdminMemory for Frames {
+        fn submission_queue(&self) -> u64 {
+            SQ_AT
+        }
+
+        fn completion_queue(&self) -> u64 {
+            CQ_AT
+        }
+
+        fn data_buffer(&self) -> u64 {
+            DATA_AT
+        }
+
+        fn write_submission(&mut self, slot: u16, entry: &[u8; 64]) -> Option<()> {
+            self.log.push(('s', slot));
+            *self.sq.get_mut(usize::from(slot))? = *entry;
+            Some(())
+        }
+
+        fn read_completion(&mut self, slot: u16) -> [u8; 16] {
+            self.log.push(('c', slot));
+            let polls = self.polls;
+            self.polls += 1;
+            let (enabled, tail) = {
+                let s = self.shared.borrow();
+                (s.cc & 1 != 0, s.tail_rung.last().copied().unwrap_or(0))
+            };
+            // An enabled controller reads what the tail doorbell gave.
+            while enabled && self.sq_head != tail {
+                let command = bismuth_nvme::Command::from_bytes(self.sq[self.sq_head as usize]);
+                self.consumed.push((command.command_id(), command.prp1()));
+                self.sq_head = (self.sq_head + 1) % 64;
+            }
+            match self.answer {
+                Answer::Complete {
+                    after,
+                    status,
+                    cid,
+                    sqid,
+                    sqhd,
+                } if polls >= after && self.cq_tail < self.consumed.len() => {
+                    let (id, prp1) = self.consumed[self.cq_tail];
+                    if prp1 == DATA_AT && status == 0 {
+                        self.data.copy_from_slice(&self.answer_data[..]);
+                    }
+                    let mut entry = [0u8; 16];
+                    let sqhd = sqhd.unwrap_or(self.sq_head as u16);
+                    entry[8..10].copy_from_slice(&sqhd.to_le_bytes());
+                    entry[10..12].copy_from_slice(&sqid.to_le_bytes());
+                    entry[12..14].copy_from_slice(&cid.unwrap_or(id).to_le_bytes());
+                    entry[14..16].copy_from_slice(&(status << 1 | 1).to_le_bytes());
+                    self.cq[self.cq_tail] = entry;
+                    self.cq_tail += 1;
+                }
+                Answer::Fatal(after) if polls >= after => self.shared.borrow_mut().fatal = true,
+                _ => {}
+            }
+            self.cq.get(usize::from(slot)).copied().unwrap_or([0; 16])
+        }
+
+        unsafe fn data(&self) -> &[u8; 4096] {
+            &self.data
+        }
+    }
+
+    /// The function after the reset: decoding on, bus mastering off, the
+    /// capability list as QEMU's controller has it, MSI-X's control word
+    /// `msix`; a write of the command register takes only the bits of
+    /// `writable`.
+    struct Space {
+        command: u16,
+        msix: u16,
+        writable: u16,
+        writes: Vec<u32>,
+    }
+
+    fn space() -> Space {
+        Space {
+            command: 0x0003,
+            msix: 0x0040,
+            writable: 0x0547,
+            writes: Vec::new(),
+        }
+    }
+
+    impl found::Config for Space {
+        fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+            Ok(match offset {
+                0x00 => 0x0010_1B36,
+                0x04 => 0x0010_0000 | u32::from(self.command),
+                0x08 => 0x0108_0202,
+                0x34 => 0x40,
+                0x40 => u32::from(self.msix) << 16 | 0x80 << 8 | 0x11,
+                0x44 => 0x2000,
+                0x48 => 0x3000,
+                0x80 => 0x0092_0010,
+                _ => 0,
+            })
+        }
+
+        fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
+            assert_eq!(offset, 0x04, "only the command register is written");
+            assert_eq!(value >> 16, 0, "the status half is written as zeros");
+            self.writes.push(value);
+            self.command = self.command & !self.writable | value as u16 & self.writable;
+            Ok(())
+        }
+    }
+
+    /// What was reached of a controller with CAP `cap`.
+    fn reached_with(cap: u64) -> Reached {
+        Reached {
+            at: AT,
+            bar: QEMU_BAR,
+            size: 0x4000,
+            values: Values {
+                capabilities: cap,
+                version: 0x0001_0400,
+                configuration: 0,
+                status: 0,
+            },
+            frames: 0,
+            in_use: 9,
+        }
+    }
+
+    /// Brings up a controller whose registers are `shared`, with `answer`,
+    /// its function `space`, timed by `clock`.
+    fn bring(
+        shared: &Rc<RefCell<Shared>>,
+        answer: Answer,
+        space: &mut Space,
+        clock: &Ticking,
+    ) -> (BroughtUp, Frames, Pair) {
+        let mut memory = frames(shared, answer);
+        let mut pair = Pair::new(0, SUBMISSION_ENTRIES, COMPLETION_ENTRIES).unwrap();
+        let cap = shared.borrow().cap;
+        let brought = bring_up(
+            &mut Registers(Rc::clone(shared)),
+            space,
+            &mut memory,
+            &mut pair,
+            &reached_with(cap),
+            clock,
+        );
+        (brought, memory, pair)
+    }
+
+    /// The register writes the fake saw.
+    fn register_writes(shared: &Rc<RefCell<Shared>>) -> Vec<(u64, u32)> {
+        shared
+            .borrow()
+            .log
+            .iter()
+            .filter(|(kind, _, _)| *kind == 'w')
+            .map(|&(_, at, value)| (at, value))
+            .collect()
+    }
+
+    /// The writes up to and with the enable: AQA, ASQ and ACQ in halves,
+    /// CC with its fields, then with EN.
+    fn enable_writes() -> Vec<(u64, u32)> {
+        vec![
+            (0x24, 0x00FF_003F),
+            (0x28, SQ_AT as u32),
+            (0x2C, 0),
+            (0x30, CQ_AT as u32),
+            (0x34, 2),
+            (0x14, 0x0046_0000),
+            (0x14, 0x0046_0001),
+        ]
+    }
+
+    #[test]
+    fn the_controller_is_brought_up_and_says_who_it_is() {
+        let shared = shared();
+        let mut space = space();
+        let clock = ticking(100);
+        let (mut brought, memory, pair) = bring(&shared, AT_ONCE, &mut space, &clock);
+        assert_eq!(brought.left, Left::Enabled);
+        // AQA (256 and 64 entries, zero-based), the queues, CC with its
+        // fields and then EN; the tail doorbell with 1, the head doorbell
+        // with 1.
+        let mut writes = enable_writes();
+        writes.extend([(0x1000, 1), (0x1004, 1)]);
+        assert_eq!(register_writes(&shared), writes);
+        // Bus mastering on with pin interrupts off, once.
+        assert_eq!(space.writes, [0x0000_0407]);
+        // The command in slot 0: Identify (06h), CNS 01h, identifier 0,
+        // PRP1 the buffer, PRP2 0, nothing else.
+        assert_eq!(memory.log.first(), Some(&('s', 0)));
+        let mut expected = Admin::Identify {
+            target: Identify::Controller,
+            data: DataPointer {
+                prp1: DATA_AT,
+                prp2: 0,
+            },
+        }
+        .encode();
+        expected.set_command_id(0);
+        assert_eq!(memory.sq[0], *expected.bytes());
+        assert_eq!(memory.sq[0][0], 0x06);
+        assert_eq!(memory.sq[0][40], 0x01);
+        assert_eq!(memory.consumed, [(0, DATA_AT)]);
+        // The queues' state after: one command in and out.
+        assert_eq!(
+            (pair.tail(), pair.head(), pair.completion_slot()),
+            (1, 1, 1)
+        );
+        assert_eq!(pair.outstanding(), 0);
+        brought.in_use = 12;
+        assert_eq!(
+            enable_line(&brought).as_str(),
+            "BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=none msix=0 asq=0x105000 acq=0x200106000 \
+             data=0x100107000 aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 \
+             waited=3us in-use=12"
+        );
+        assert_eq!(
+            identify_line(&brought).expect("sent").as_str(),
+            "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=\"QEMU NVMe Ctrl\" \
+             serial=\"bismuth0\" firmware=\"1.0\" namespaces=256 max-transfer=524288 \
+             waited=1us left=enabled"
+        );
+    }
+
+    #[test]
+    fn every_access_comes_in_the_specifications_order() {
+        let shared = shared();
+        let order = Order::default();
+        let mut space = space();
+        let mut memory = frames(&shared, after(2));
+        let mut pair = Pair::new(0, SUBMISSION_ENTRIES, COMPLETION_ENTRIES).unwrap();
+        let mut registers = Registers(Rc::clone(&shared));
+        bring_up(
+            &mut Logged {
+                inner: &mut registers,
+                which: 'c',
+                order: &order,
+            },
+            &mut Logged {
+                inner: &mut space,
+                which: 'f',
+                order: &order,
+            },
+            &mut memory,
+            &mut pair,
+            &reached_with(QEMU_CAP),
+            &ticking(100),
+        );
+        let order = order.into_inner();
+        let at = |access: (char, char, u64)| {
+            order
+                .iter()
+                .position(|&seen| seen == access)
+                .unwrap_or_else(|| panic!("{access:?} not in {order:?}"))
+        };
+        let master = at(('f', 'w', 0x04));
+        // The capability list is read before anything is written.
+        assert!(
+            order[..64]
+                .iter()
+                .all(|&(which, kind, _)| which == 'f' && kind == 'r')
+        );
+        // CSTS read for idle before the queue registers.
+        assert!(at(('c', 'r', 0x1C)) < at(('c', 'w', 0x24)));
+        // Bus mastering after every queue register is written and read
+        // back, and before CC is written.
+        for register in [0x24, 0x28, 0x2C, 0x30, 0x34] {
+            assert!(at(('c', 'r', register)) < master, "{register:#x}");
+        }
+        assert!(master < at(('c', 'w', 0x14)));
+        // The tail doorbell after ready.
+        let ready = order
+            .iter()
+            .rposition(|&seen| seen == ('c', 'r', 0x1C))
+            .unwrap();
+        assert!(at(('c', 'w', 0x14)) < at(('c', 'w', 0x1000)));
+        assert!(
+            ready > at(('c', 'w', 0x1000)),
+            "CSTS is read while polling too"
+        );
+        assert!(at(('c', 'w', 0x1000)) < at(('c', 'w', 0x1004)));
+        // The entry is written before the tail doorbell: the memory side's
+        // log shows it written once, before any completion slot was read.
+        assert_eq!(memory.log[0], ('s', 0));
+        assert!(
+            memory.log[1..]
+                .iter()
+                .all(|&(kind, slot)| (kind, slot) == ('c', 0))
+        );
+    }
+
+    #[test]
+    fn a_late_completion_is_waited_for_against_the_clock() {
+        let shared = shared();
+        let late = after(5_000);
+
+        // 1 us a read of the clock: 5,000 empty turns, CSTS read on each.
+        let (brought, memory, _) = bring(&shared, late, &mut space(), &ticking(100));
+        let identity = brought.identity.unwrap().unwrap();
+        assert_eq!(identity.waited_us, 5_001);
+        assert_eq!(memory.polls, 5_001);
+        let csts_reads = shared
+            .borrow()
+            .log
+            .iter()
+            .filter(|&&(kind, at, _)| kind == 'r' && at == 0x1C)
+            .count();
+        // One for idle, three for ready, one per empty turn.
+        assert_eq!(csts_reads, 1 + 3 + 5_000);
+        assert_eq!(brought.left, Left::Enabled);
+    }
+
+    #[test]
+    fn a_completion_that_never_comes_times_out_and_the_controller_is_reset() {
+        let shared = shared();
+        let mut space = space();
+        // 1 ms a read: CAP.TO's 7,500 ms in about 7,500 turns.
+        let (brought, memory, _) = bring(&shared, Answer::Never, &mut space, &ticking(100_000));
+        assert_eq!(
+            brought.identity,
+            Some(Err(IdentifyError::Timeout {
+                csts: 1,
+                limit_ms: 7_500
+            }))
+        );
+        assert!((7_499..=7_501).contains(&memory.polls), "{}", memory.polls);
+        // Reset again (CC written with EN cleared), then bus mastering off:
+        // no head doorbell, since nothing came.
+        let mut writes = enable_writes();
+        writes.extend([(0x1000, 1), (0x14, 0x0046_0000)]);
+        assert_eq!(register_writes(&shared), writes);
+        assert_eq!(space.writes, [0x0407, 0x0403]);
+        let Left::Disabled {
+            reset: Ok(reset),
+            master: Ok(master),
+        } = brought.left
+        else {
+            panic!("{:?}", brought.left);
+        };
+        assert!(reset.wrote);
+        assert_eq!(master.command, 0x0403);
+        assert_eq!(
+            identify_line(&brought).unwrap().as_str(),
+            format!(
+                "BISMUTH KERNEL NVME IDENTIFY ERROR: 0000:00:05.0 no completion within 7500 ms: \
+                 csts=0x1; reset again in {}us, bus mastering turned off: command=0x403",
+                reset.waited_us
+            )
+        );
+    }
+
+    #[test]
+    fn a_completion_with_an_error_is_an_error_and_the_buffer_is_not_read() {
+        let shared = shared();
+        let mut space = space();
+        // Invalid Field in Command (generic, 02h) with DNR (status field bit
+        // 15, bit 14 of what is shifted) and M (bit 13 of it).
+        let failed = Answer::Complete {
+            after: 3,
+            status: 0x02 | 1 << 14 | 1 << 13,
+            cid: None,
+            sqid: 0,
+            sqhd: None,
+        };
+        let (brought, _, _) = bring(&shared, failed, &mut space, &ticking(100));
+        assert_eq!(
+            brought.identity,
+            Some(Err(IdentifyError::Failed {
+                code_type: 0,
+                code: 2,
+                do_not_retry: true,
+                more: true
+            }))
+        );
+        // The head doorbell is still written, then the reset.
+        let writes = register_writes(&shared);
+        assert_eq!(writes[7..], [(0x1000, 1), (0x1004, 1), (0x14, 0x0046_0000)]);
+        assert_eq!(space.writes, [0x0407, 0x0403]);
+        let line = identify_line(&brought).unwrap();
+        assert!(
+            line.as_str().starts_with(
+                "BISMUTH KERNEL NVME IDENTIFY ERROR: 0000:00:05.0 completed with an error: \
+                 sct=0x0 sc=0x2 dnr=1 m=1; reset again in "
+            ),
+            "{}",
+            line.as_str()
+        );
+        // Command specific, type 1.
+        let shared = self::shared();
+        let failed = Answer::Complete {
+            after: 0,
+            status: 1 << 8 | 0x0B,
+            cid: None,
+            sqid: 0,
+            sqhd: None,
+        };
+        let (brought, _, _) = bring(&shared, failed, &mut self::space(), &ticking(100));
+        assert!(matches!(
+            brought.identity,
+            Some(Err(IdentifyError::Failed {
+                code_type: 1,
+                code: 0x0B,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn a_completion_for_a_command_not_sent_is_an_error() {
+        for (cid, sqid, sqhd, why, words) in [
+            (
+                Some(5),
+                0,
+                None,
+                Stray::Command(5),
+                "a completion for a command not sent: sqid=0x0 cid=0x5 sqhd=0x1",
+            ),
+            (
+                None,
+                3,
+                None,
+                Stray::Queue(3),
+                "a completion from another queue: sqid=0x3 cid=0x0 sqhd=0x1",
+            ),
+            (
+                None,
+                0,
+                Some(9),
+                Stray::Head(9),
+                "a completion past the submission queue's tail: sqid=0x0 cid=0x0 sqhd=0x9",
+            ),
+        ] {
+            let shared = shared();
+            let mut space = space();
+            let answer = Answer::Complete {
+                after: 0,
+                status: 0,
+                cid,
+                sqid,
+                sqhd,
+            };
+            let (brought, _, pair) = bring(&shared, answer, &mut space, &ticking(100));
+            let Some(Err(IdentifyError::Stray { why: seen, .. })) = brought.identity else {
+                panic!("{:?}", brought.identity);
+            };
+            assert_eq!(seen, why);
+            // Consumed: the head doorbell given the slot back.
+            assert_eq!(shared.borrow().head_rung, [1]);
+            // The Identify still counts as outstanding, so the buffer was
+            // not read; the controller was reset and its bus mastering
+            // turned off.
+            assert_eq!(pair.outstanding(), 1);
+            assert!(matches!(
+                brought.left,
+                Left::Disabled {
+                    reset: Ok(_),
+                    master: Ok(_)
+                }
+            ));
+            assert!(
+                identify_line(&brought)
+                    .unwrap()
+                    .as_str()
+                    .starts_with(&format!(
+                        "BISMUTH KERNEL NVME IDENTIFY ERROR: 0000:00:05.0 {words}; reset again in "
+                    ))
+            );
+        }
+    }
+
+    #[test]
+    fn fatal_status_while_waiting_is_an_error() {
+        let shared = shared();
+        let (brought, memory, _) = bring(&shared, Answer::Fatal(10), &mut space(), &ticking(100));
+        assert_eq!(brought.identity, Some(Err(IdentifyError::Fatal(3))));
+        assert_eq!(memory.polls, 11);
+        assert!(matches!(brought.left, Left::Disabled { .. }));
+        // Fatal status once ready, before any command.
+        let shared = self::shared();
+        shared.borrow_mut().fatal_when_ready = true;
+        let mut space = space();
+        let (brought, memory, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+        assert_eq!(brought.enabled, Err(EnableError::Fatal(3)));
+        assert_eq!(brought.identity, None);
+        assert!(memory.log.is_empty(), "nothing sent");
+        assert!(identify_line(&brought).is_none());
+        assert_eq!(space.writes, [0x0407, 0x0403]);
+        assert!(enable_line(&brought).as_str().starts_with(
+            "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 fatal status once ready: \
+                 csts=0x3; "
+        ));
+    }
+
+    #[test]
+    fn an_interrupt_message_on_stops_everything_before_a_write() {
+        for (msix, words) in [(0x8040u16, "msix=1"), (0xC040, "msix=1")] {
+            let shared = shared();
+            let mut space = Space { msix, ..space() };
+            let (brought, memory, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+            assert_eq!(
+                brought.enabled,
+                Err(EnableError::MessagesOn(Messages {
+                    msi: None,
+                    msix: Some(true)
+                }))
+            );
+            assert!(shared.borrow().log.is_empty(), "the controller untouched");
+            assert!(space.writes.is_empty());
+            assert!(memory.log.is_empty());
+            assert_eq!(brought.left, Left::AsReset);
+            assert_eq!(
+                enable_line(&brought).as_str(),
+                format!(
+                    "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 an interrupt message is on, \
+                     so nothing was written: msi=none {words}; left disabled, bus mastering off, \
+                     as the reset left it"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_controller_without_4_kib_pages_or_the_nvm_command_set_is_not_touched() {
+        // MPSMIN 1 (8 KiB), MPSMAX 4.
+        let cap = QEMU_CAP & !(0xFF << 48) | 0x41 << 48;
+        let shared = shared();
+        shared.borrow_mut().cap = cap;
+        let (brought, _, _) = bring(&shared, AT_ONCE, &mut space(), &ticking(100));
+        assert_eq!(
+            brought.enabled,
+            Err(EnableError::PageSize { min: 13, max: 16 })
+        );
+        assert!(register_writes(&shared).is_empty());
+        assert!(
+            enable_line(&brought)
+                .as_str()
+                .contains("its memory pages do not include 4096 bytes: 8192-65536; left disabled")
+        );
+        // MPSMAX below 4 KiB cannot be; CSS without bit 37.
+        let shared = self::shared();
+        shared.borrow_mut().cap = QEMU_CAP & !(1 << 37);
+        let (brought, _, _) = bring(&shared, AT_ONCE, &mut space(), &ticking(100));
+        assert_eq!(brought.enabled, Err(EnableError::CommandSet));
+        assert!(register_writes(&shared).is_empty());
+        assert_eq!(brought.left, Left::AsReset);
+    }
+
+    #[test]
+    fn a_controller_not_idle_after_the_reset_is_not_touched() {
+        for csts in [1, 2, 3] {
+            let shared = shared();
+            shared.borrow_mut().found_csts = csts;
+            let mut space = space();
+            let (brought, _, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+            assert_eq!(brought.enabled, Err(EnableError::NotIdle(csts)));
+            assert!(register_writes(&shared).is_empty());
+            assert!(space.writes.is_empty());
+            assert_eq!(brought.left, Left::AsReset);
+        }
+    }
+
+    #[test]
+    fn a_queue_register_that_does_not_take_its_value_stops_before_bus_mastering() {
+        for (stuck, wrote, read) in [
+            (0x24, 0x00FF_003F, 0x0001_0001),
+            (0x28, SQ_AT as u32, 0x0E4C_0000),
+            (0x30, CQ_AT as u32, 0x0E4C_1000),
+        ] {
+            let shared = shared();
+            shared.borrow_mut().stuck = Some(stuck);
+            let mut space = space();
+            let (brought, _, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+            assert_eq!(
+                brought.enabled,
+                Err(EnableError::NotTaken {
+                    offset: stuck,
+                    wrote,
+                    read
+                })
+            );
+            // Bus mastering never turned on, so nothing to turn off.
+            assert!(space.writes.is_empty());
+            assert_eq!(brought.left, Left::AsReset);
+        }
+        // CC's fields not taken: bus mastering was on, and is turned off.
+        let shared = shared();
+        shared.borrow_mut().stuck = Some(0x14);
+        let mut space = space();
+        let (brought, _, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+        assert_eq!(
+            brought.enabled,
+            Err(EnableError::NotTaken {
+                offset: 0x14,
+                wrote: 0x0046_0000,
+                read: 0
+            })
+        );
+        assert_eq!(space.writes, [0x0407, 0x0403]);
+        assert_eq!(
+            brought.left,
+            Left::MasteringOff(Ok(Mastering {
+                was_on: true,
+                command: 0x0403
+            }))
+        );
+        assert!(enable_line(&brought).as_str().ends_with(
+            "the register at 0x14 reads 0x0 after 0x460000 was written; left disabled, \
+                 bus mastering turned off again: command=0x403"
+        ));
+    }
+
+    #[test]
+    fn bus_mastering_that_does_not_turn_on_stops_before_the_enable() {
+        let shared = shared();
+        let mut space = Space {
+            writable: 0x0143,
+            ..space()
+        };
+        let (brought, _, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100));
+        assert_eq!(
+            brought.enabled,
+            Err(EnableError::Mastering(ConfigError::NotMastering(0x0003)))
+        );
+        // CC never written.
+        assert!(register_writes(&shared).iter().all(|&(at, _)| at != 0x14));
+        assert!(matches!(brought.left, Left::MasteringOff(Ok(_))));
+    }
+
+    #[test]
+    fn a_controller_never_ready_is_an_error_and_is_left_with_bus_mastering_off() {
+        let shared = shared();
+        shared.borrow_mut().ready_after = None;
+        let mut space = space();
+        let (brought, memory, _) = bring(&shared, AT_ONCE, &mut space, &ticking(100_000));
+        assert_eq!(
+            brought.enabled,
+            Err(EnableError::NeverReady {
+                csts: 0,
+                limit_ms: 7_500
+            })
+        );
+        assert!(memory.log.is_empty());
+        // Enabled but not ready may not be reset (clearing EN while RDY is
+        // 0 has undefined results), so the second reset waits and fails;
+        // bus mastering is turned off all the same.
+        assert!(matches!(
+            brought.left,
+            Left::Disabled {
+                reset: Err(ResetError::NeverReady { .. }),
+                master: Ok(_)
+            }
+        ));
+        assert_eq!(space.writes, [0x0407, 0x0403]);
+        assert!(enable_line(&brought).as_str().ends_with(
+            "not ready 7500 ms after CC.EN was written: csts=0x0; not reset again (see the \
+             reset line after), bus mastering turned off: command=0x403"
+        ));
+    }
+
+    #[test]
+    fn the_strings_from_the_device_are_trimmed_and_made_printable() {
+        let shared = shared();
+        let mut memory = frames(&shared, AT_ONCE);
+        let data = &mut memory.answer_data;
+        data[24..64].fill(b' ');
+        data[24..30].copy_from_slice(b"A\"B\x07\xFFC");
+        // Spaces inside are kept; a NUL ends nothing.
+        data[4..24].copy_from_slice(b"S N\0 1              ");
+        data[64..72].copy_from_slice(b"\x7F\x80~ 1.0 ");
+        data[77] = 0;
+        let mut pair = Pair::new(0, SUBMISSION_ENTRIES, COMPLETION_ENTRIES).unwrap();
+        let brought = bring_up(
+            &mut Registers(Rc::clone(&shared)),
+            &mut space(),
+            &mut memory,
+            &mut pair,
+            &reached_with(QEMU_CAP),
+            &ticking(100),
+        );
+        let line = identify_line(&brought).unwrap();
+        assert!(
+            line.as_str().contains(
+                " model=\"A?B??C\" serial=\"S N? 1\" firmware=\"??~ 1.0\" namespaces=256 \
+                 max-transfer=none "
+            ),
+            "{}",
+            line.as_str()
+        );
+    }
+
+    #[test]
+    fn the_longest_lines_fit() {
+        let widest = Location {
+            segment: 0xFFFF,
+            bus: 0xFF,
+            device: 0x1F,
+            function: 7,
+        };
+        let enabled = Enabled {
+            messages: Messages {
+                msi: Some(false),
+                msix: Some(false),
+            },
+            submission: u64::MAX,
+            completion: u64::MAX,
+            data: u64::MAX,
+            aqa: u32::MAX,
+            command: u16::MAX,
+            cc: u32::MAX,
+            csts: u32::MAX,
+            waited_us: u64::MAX,
+        };
+        let identity = Identity {
+            model: [0xFF; 40],
+            serial: [0xFF; 20],
+            firmware: [0xFF; 8],
+            namespaces: u32::MAX,
+            max_transfer: TransferLimit::Bytes(u64::MAX),
+            waited_us: u64::MAX,
+        };
+        let brought = BroughtUp {
+            at: widest,
+            enabled: Ok(enabled),
+            identity: Some(Ok(identity)),
+            left: Left::Enabled,
+            in_use: u64::from(u32::MAX),
+        };
+        for line in [enable_line(&brought), identify_line(&brought).unwrap()] {
+            assert!(line.as_str().len() < Line::CAPACITY, "{}", line.as_str());
+        }
+        assert!(
+            identify_line(&brought)
+                .unwrap()
+                .as_str()
+                .ends_with(" left=enabled")
+        );
+        let lefts = [
+            Left::AsReset,
+            Left::MasteringOff(Ok(Mastering {
+                was_on: true,
+                command: u16::MAX,
+            })),
+            Left::MasteringOff(Err(ConfigError::StillMastering(u16::MAX))),
+            Left::Disabled {
+                reset: Ok(Reset {
+                    was_cc: u32::MAX,
+                    was_csts: u32::MAX,
+                    wrote: true,
+                    cc: u32::MAX,
+                    csts: u32::MAX,
+                    waited_us: u64::MAX,
+                }),
+                master: Ok(Mastering {
+                    was_on: true,
+                    command: u16::MAX,
+                }),
+            },
+            Left::Disabled {
+                reset: Err(ResetError::NotTaken { wrote: 0, read: 0 }),
+                master: Ok(Mastering {
+                    was_on: true,
+                    command: u16::MAX,
+                }),
+            },
+            Left::Disabled {
+                reset: Err(ResetError::NotTaken { wrote: 0, read: 0 }),
+                master: Err(ConfigError::StillMastering(u16::MAX)),
+            },
+        ];
+        let clock = TimerError::Backwards {
+            from: u64::MAX,
+            to: u64::MAX,
+        };
+        let enable_errors = [
+            EnableError::Messages(ConfigError::List(bismuth_pci::Error::CapabilityLoop {
+                offset: 0xFC,
+            })),
+            EnableError::MessagesOn(Messages {
+                msi: Some(true),
+                msix: Some(true),
+            }),
+            EnableError::PageSize { min: 27, max: 27 },
+            EnableError::NotIdle(u32::MAX),
+            EnableError::Read(DeviceError::Unaligned(u64::MAX)),
+            EnableError::Write(DeviceError::Unaligned(u64::MAX)),
+            EnableError::NotTaken {
+                offset: u64::MAX,
+                wrote: u32::MAX,
+                read: u32::MAX,
+            },
+            EnableError::Mastering(ConfigError::NotMastering(u16::MAX)),
+            EnableError::Clock(clock),
+            EnableError::NeverReady {
+                csts: u32::MAX,
+                limit_ms: 127_500,
+            },
+            EnableError::Fatal(u32::MAX),
+        ];
+        let identify_errors = [
+            IdentifyError::Read(DeviceError::Unaligned(u64::MAX)),
+            IdentifyError::Write(DeviceError::Unaligned(u64::MAX)),
+            IdentifyError::Clock(clock),
+            IdentifyError::Timeout {
+                csts: u32::MAX,
+                limit_ms: 127_500,
+            },
+            IdentifyError::Fatal(u32::MAX),
+            IdentifyError::Stray {
+                why: Stray::Head(u16::MAX),
+                queue: u16::MAX,
+                command: u16::MAX,
+                head: u16::MAX,
+            },
+            IdentifyError::Failed {
+                code_type: 7,
+                code: 0xFF,
+                do_not_retry: true,
+                more: true,
+            },
+        ];
+        for left in lefts {
+            for error in enable_errors {
+                let line = enable_line(&BroughtUp {
+                    enabled: Err(error),
+                    identity: None,
+                    left,
+                    ..brought
+                });
+                assert!(line.as_str().len() < Line::CAPACITY, "{}", line.as_str());
+            }
+            for error in identify_errors {
+                let line = identify_line(&BroughtUp {
+                    identity: Some(Err(error)),
+                    left,
+                    ..brought
+                })
+                .unwrap();
+                assert!(line.as_str().len() < Line::CAPACITY, "{}", line.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn the_lines_for_no_frames_and_for_a_bring_up_not_tried() {
+        let start = "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 ";
+        assert_eq!(
+            frames_error_line(AT, NoFrames::Free).as_str(),
+            format!(
+                "{start}no free frame for its admin queues and buffer; left disabled, bus \
+                 mastering off, as the reset left it"
+            )
+        );
+        assert_eq!(
+            frames_error_line(AT, NoFrames::Refused(0x10_5000)).as_str(),
+            format!(
+                "{start}a frame for its admin queues may not be lent at 0x105000; left \
+                 disabled, bus mastering off, as the reset left it"
+            )
+        );
+        assert_eq!(
+            not_tried_line(AT).as_str(),
+            format!("{start}not tried: the reset did not leave it disabled with bus mastering off")
+        );
+    }
+
+    #[test]
+    fn the_wait_for_the_completion_ends_at_cap_to_to_the_tick() {
+        // CAP.TO 1, 500 ms, is 50,000,000 ticks of the 100 MHz clock, read
+        // every 50: the wait reads the completion slot exactly 1,000,000
+        // times.
+        let shared = shared();
+        shared.borrow_mut().cap = QEMU_CAP & !(0xFF << 24) | 1 << 24;
+        let (brought, memory, _) = bring(&shared, Answer::Never, &mut space(), &ticking(50));
+        assert_eq!(
+            brought.identity,
+            Some(Err(IdentifyError::Timeout {
+                csts: 1,
+                limit_ms: 500
+            }))
+        );
+        assert_eq!(memory.polls, 1_000_000);
+    }
+
+    #[test]
+    fn a_completion_is_read_its_phase_tags_dword_first() {
+        // DW3 first, then each of the other three once.
+        assert_eq!(COMPLETION_READ_ORDER[0], 3);
+        let mut sorted = COMPLETION_READ_ORDER;
+        sorted.sort();
+        assert_eq!(sorted, [0, 1, 2, 3]);
     }
 }
