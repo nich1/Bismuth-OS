@@ -3005,11 +3005,11 @@ fn test(update: bool) -> Result<()> {
     }
     let path = root().join(figures::STORED);
     let stored = match fs::read_to_string(&path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("could not read {}: {error}", figures::STORED)),
+        Ok(text) => figures::Stored::Text(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => figures::Stored::Missing,
+        Err(error) => figures::Stored::Unreadable(error.to_string()),
     };
-    match figures::after_run(&failed, &measured, update, stored.as_deref()) {
+    match figures::after_run(&failed, &measured, update, &stored) {
         figures::Outcome::Write(text) => {
             fs::write(&path, text)
                 .map_err(|error| format!("could not write {}: {error}", figures::STORED))?;

@@ -216,11 +216,17 @@ fn moved(before: u64, now: u64) -> String {
 
 /// Says which figure moved in which scenario, and by how much, between the
 /// stored snapshot `stored` and `measured`, or `None` if `stored` is the
-/// snapshot of `measured`. A value most scenarios share that moved is one
-/// line, and a scenario at that value is named only if its figure did not
-/// move with it; a scenario the snapshot names as differing always gets
-/// its own line. When no figure moved but the text differs anyway (a line edited by
-/// hand other than a figure's), the lines that differ are shown.
+/// snapshot of `measured`. When the value most scenarios share moved, that
+/// is one line, and after it a scenario is named whenever its own figure
+/// moved by another amount than the shared value did, in signed bytes,
+/// with its old and new figure, or, if its figure stayed where it was,
+/// saying it did not move; a scenario whose figure moved by exactly the
+/// shared value's amount is not named. When the shared value did not
+/// move, a scenario is named if its figure moved. A scenario added or
+/// gone, and a figure a scenario started or stopped printing, are each a
+/// line of their own. When no figure moved but the text differs anyway (a
+/// line edited by hand other than a figure's), the lines that differ are
+/// shown.
 pub fn compare(stored: &str, measured: &Measured) -> Option<String> {
     let now = format(measured);
     if stored.lines().eq(now.lines()) {
@@ -237,10 +243,12 @@ pub fn compare(stored: &str, measured: &Measured) -> Option<String> {
     for figure in &FIGURES {
         let name = figure.name;
         let values: Vec<u64> = by_figure(measured, name).iter().map(|&(_, v)| v).collect();
-        let (was, is) = (shared_before.get(name).copied(), common(&values));
-        if let (Some(was), Some(is)) = (was, is)
+        // How far the value most scenarios share moved, if it did.
+        let mut shared_move = 0;
+        if let (Some(was), Some(is)) = (shared_before.get(name).copied(), common(&values))
             && was != is
         {
+            shared_move = i128::from(is) - i128::from(was);
             out.push_str(&format!(
                 "{name} stack, the value most scenarios share: {was} in {STORED}, {is} now ({})\n",
                 moved(was, is)
@@ -251,7 +259,11 @@ pub fn compare(stored: &str, measured: &Measured) -> Option<String> {
                 continue;
             };
             match (old.get(name).copied(), figures.get(name).copied()) {
-                (Some(a), Some(b)) if a != b && (Some(a) != was || Some(b) != is) => {
+                (Some(a), Some(b)) if i128::from(b) - i128::from(a) == shared_move => {}
+                (Some(a), Some(b)) if a == b => out.push_str(&format!(
+                    "{name} stack in {scenario}: {a} in {STORED} and now: it did not move\n"
+                )),
+                (Some(a), Some(b)) => {
                     out.push_str(&format!(
                         "{name} stack in {scenario}: {a} in {STORED}, {b} now ({})\n",
                         moved(a, b)
@@ -285,20 +297,27 @@ pub enum Outcome {
     Fail(String),
 }
 
+/// What reading [`STORED`] gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stored {
+    /// There is no such file.
+    Missing,
+    /// Its text.
+    Text(String),
+    /// It could not be read, for this reason.
+    Unreadable(String),
+}
+
 /// Decides what follows a run whose scenarios `failed` (by name) and whose
 /// passing scenarios gave `measured`, with `update` if `--update` was
-/// asked for and `stored` the text of [`STORED`] if it exists. Any failed
-/// scenario means nothing is compared or written, with or without
-/// `update`. With `update` the snapshot of `measured` is written, even
-/// when it is the stored one. Without it nothing is ever written: no
-/// stored file fails, saying how to make one, and stored figures that
-/// differ fail, naming each that moved.
-pub fn after_run(
-    failed: &[&str],
-    measured: &Measured,
-    update: bool,
-    stored: Option<&str>,
-) -> Outcome {
+/// asked for and `stored` what reading [`STORED`] gave. In this order: any
+/// failed scenario means nothing is compared or written, with or without
+/// `update`, whatever was read; with `update` the snapshot of `measured` is
+/// written, whatever was read, even the same text; without it nothing is
+/// ever written: a missing file fails, saying how to make one, an
+/// unreadable one fails with why, and stored figures that differ fail,
+/// naming each that moved.
+pub fn after_run(failed: &[&str], measured: &Measured, update: bool, stored: &Stored) -> Outcome {
     if !failed.is_empty() {
         return Outcome::Fail(format!(
             "boot scenarios failed: {}; the stack figures were neither compared nor stored",
@@ -308,10 +327,18 @@ pub fn after_run(
     if update {
         return Outcome::Write(format(measured));
     }
-    let Some(stored) = stored else {
-        return Outcome::Fail(format!(
-            "there is no {STORED}: run `cargo xtask test --update` to create it"
-        ));
+    let stored = match stored {
+        Stored::Missing => {
+            return Outcome::Fail(format!(
+                "there is no {STORED}: run `cargo xtask test --update` to create it"
+            ));
+        }
+        Stored::Unreadable(reason) => {
+            return Outcome::Fail(format!(
+                "could not read {STORED}: {reason}; `cargo xtask test --update` writes it anew"
+            ));
+        }
+        Stored::Text(text) => text,
     };
     match compare(stored, measured) {
         None => Outcome::Matches,
@@ -384,16 +411,13 @@ const FOUND_WORDS: usize = 7;
 /// How a document states the count of fault scenarios.
 const FAULTS_FORM: &str = "\"the <n> fault scenarios\"";
 
-/// What is wrong with the count of scenarios the document `name`, whose
-/// text is `text`, states, for a boot test that runs `total` scenarios of
-/// which `faults` are fault scenarios: the counts must be there in words,
-/// the total and the table's rows once as `There are <total> scenarios: the
-/// <rows> rows of the table`, and the fault scenarios as `the <faults>
-/// fault scenarios` wherever it is stated. Line breaks and indentation
-/// count as one space.
-pub fn count_problems(name: &str, text: &str, total: usize, faults: usize) -> Vec<String> {
-    // Words joined by one space, except that a word ending in a letter and
-    // a hyphen was split at a line break and joins the next.
+/// The words of `text` joined by one space, whatever whitespace was
+/// between them (a line break, indentation, several spaces), except that a
+/// word ending in a lowercase letter and a hyphen joins the next word with
+/// no space, so that a number word split at its hyphen, at a line break or
+/// not (`thirty-` then `eight`), reads whole. A hyphen after anything else
+/// (`2-`, a lone `-`) keeps its space.
+fn joined_words(text: &str) -> String {
     let mut joined = String::new();
     for word in text.split_whitespace() {
         let split = joined
@@ -404,7 +428,18 @@ pub fn count_problems(name: &str, text: &str, total: usize, faults: usize) -> Ve
         }
         joined.push_str(word);
     }
-    let text = joined;
+    joined
+}
+
+/// What is wrong with the count of scenarios the document `name`, whose
+/// text is `text`, states, for a boot test that runs `total` scenarios of
+/// which `faults` are fault scenarios: the counts must be there in words,
+/// the total and the table's rows once as `There are <total> scenarios: the
+/// <rows> rows of the table`, and the fault scenarios as `the <faults>
+/// fault scenarios` wherever it is stated. The text is read as
+/// [`joined_words`] gives it.
+pub fn count_problems(name: &str, text: &str, total: usize, faults: usize) -> Vec<String> {
+    let text = joined_words(text);
     let mut problems = Vec::new();
     let say = |n: usize| words(n).unwrap_or_else(|| n.to_string());
     let rows = total.saturating_sub(faults);
@@ -630,13 +665,16 @@ scenario screen-scroll: all
         assert_eq!(
             compare(&edited, &sample()).expect("a difference"),
             "TIMER stack, the value most scenarios share: 11650 in snapshots/stack.txt, \
-             11648 now (-2)\n"
+             11648 now (-2)\n\
+             TIMER stack in screen-scroll: 11744 in snapshots/stack.txt and now: it did not \
+             move\n"
         );
     }
 
     #[test]
-    fn a_common_value_that_moved_is_one_line_and_the_exceptions_their_own() {
-        // `kernel_main`'s frame grew by 16 bytes: every figure moves.
+    fn a_shared_value_that_moved_is_one_line_and_what_moved_with_it_is_not_named() {
+        // `kernel_main`'s frame grew by 16 bytes: every figure moves by 16,
+        // the ones that differ from the shared value too.
         let mut measured = sample();
         for figures in measured.values_mut() {
             for value in figures.values_mut() {
@@ -649,12 +687,108 @@ scenario screen-scroll: all
              13152 now (+16)\n\
              ACPI stack, the value most scenarios share: 13304 in snapshots/stack.txt, \
              13320 now (+16)\n\
-             ACPI stack in screen-scroll: 13400 in snapshots/stack.txt, 13416 now (+16)\n\
              TIMER stack, the value most scenarios share: 11648 in snapshots/stack.txt, \
              11664 now (+16)\n\
-             TIMER stack in screen-scroll: 11744 in snapshots/stack.txt, 11760 now (+16)\n\
              PCI WALK stack, the value most scenarios share: 17464 in snapshots/stack.txt, \
              17480 now (+16)\n"
+        );
+    }
+
+    #[test]
+    fn a_differing_figure_that_stayed_while_the_shared_value_moved_is_named() {
+        let mut measured = sample();
+        for scenario in ["good", "large-memory"] {
+            measured
+                .get_mut(scenario)
+                .unwrap()
+                .insert("TIMER".into(), 11664);
+        }
+        assert_eq!(
+            compare(SAMPLE, &measured).expect("a difference"),
+            "TIMER stack, the value most scenarios share: 11648 in snapshots/stack.txt, \
+             11664 now (+16)\n\
+             TIMER stack in screen-scroll: 11744 in snapshots/stack.txt and now: it did not \
+             move\n"
+        );
+    }
+
+    #[test]
+    fn a_figure_left_at_the_shared_value_that_moved_is_named() {
+        // The ACPI figure moves by 16 in every scenario but large-memory.
+        let mut measured = sample();
+        for (scenario, value) in [
+            ("good", 13320),
+            ("no-clock", 13320),
+            ("screen-scroll", 13416),
+        ] {
+            measured
+                .get_mut(scenario)
+                .unwrap()
+                .insert("ACPI".into(), value);
+        }
+        assert_eq!(
+            compare(SAMPLE, &measured).expect("a difference"),
+            "ACPI stack, the value most scenarios share: 13304 in snapshots/stack.txt, \
+             13320 now (+16)\n\
+             ACPI stack in large-memory: 13304 in snapshots/stack.txt and now: it did not \
+             move\n"
+        );
+    }
+
+    #[test]
+    fn a_figure_that_moved_otherwise_than_the_shared_value_is_named_with_its_own_move() {
+        // The shared value moves by 16; screen-scroll's figure by 32 and
+        // no-clock's by 16 down, joining nothing.
+        let mut measured = sample();
+        for (scenario, value) in [
+            ("good", 13320),
+            ("large-memory", 13320),
+            ("no-clock", 13288),
+            ("screen-scroll", 13432),
+        ] {
+            measured
+                .get_mut(scenario)
+                .unwrap()
+                .insert("ACPI".into(), value);
+        }
+        assert_eq!(
+            compare(SAMPLE, &measured).expect("a difference"),
+            "ACPI stack, the value most scenarios share: 13304 in snapshots/stack.txt, \
+             13320 now (+16)\n\
+             ACPI stack in no-clock: 13304 in snapshots/stack.txt, 13288 now (-16)\n\
+             ACPI stack in screen-scroll: 13400 in snapshots/stack.txt, 13432 now (+32)\n"
+        );
+    }
+
+    #[test]
+    fn the_most_shared_value_changing_names_what_did_not_move_with_it() {
+        // Two of three TIMER figures go to screen-scroll's value, which
+        // stays: the shared value is now that one.
+        let mut measured = sample();
+        measured
+            .get_mut("good")
+            .unwrap()
+            .insert("TIMER".into(), 11744);
+        measured
+            .get_mut("large-memory")
+            .unwrap()
+            .insert("TIMER".into(), 11744);
+        assert_eq!(
+            compare(SAMPLE, &measured).expect("a difference"),
+            "TIMER stack, the value most scenarios share: 11648 in snapshots/stack.txt, \
+             11744 now (+96)\n\
+             TIMER stack in screen-scroll: 11744 in snapshots/stack.txt and now: it did not \
+             move\n"
+        );
+        // One joining the shared value while it stays is named with its move.
+        let mut measured = sample();
+        measured
+            .get_mut("screen-scroll")
+            .unwrap()
+            .insert("TIMER".into(), 11648);
+        assert_eq!(
+            compare(SAMPLE, &measured).expect("a difference"),
+            "TIMER stack in screen-scroll: 11744 in snapshots/stack.txt, 11648 now (-96)\n"
         );
     }
 
@@ -710,6 +844,17 @@ scenario screen-scroll: all
         measured
     }
 
+    /// Every state reading the file can give: missing, unreadable, the
+    /// snapshot of `sample`, and other text.
+    fn every_stored() -> [Stored; 4] {
+        [
+            Stored::Missing,
+            Stored::Unreadable("stream did not contain valid UTF-8".into()),
+            Stored::Text(SAMPLE.into()),
+            Stored::Text("anything".into()),
+        ]
+    }
+
     #[test]
     fn a_failed_scenario_means_nothing_is_compared_or_written() {
         let failed = Outcome::Fail(
@@ -718,19 +863,18 @@ scenario screen-scroll: all
                 .into(),
         );
         for update in [false, true] {
-            for stored in [None, Some(SAMPLE)] {
+            for stored in every_stored() {
                 for measured in [sample(), moved_sample()] {
                     assert_eq!(
-                        after_run(&["no-clock"], &measured, update, stored),
+                        after_run(&["no-clock"], &measured, update, &stored),
                         failed,
-                        "update {update}, stored {}",
-                        stored.is_some()
+                        "update {update}, stored {stored:?}"
                     );
                 }
             }
         }
         assert_eq!(
-            after_run(&["a", "b"], &sample(), true, Some(SAMPLE)),
+            after_run(&["a", "b"], &sample(), true, &Stored::Text(SAMPLE.into())),
             Outcome::Fail(
                 "boot scenarios failed: a, b; the stack figures were neither compared nor \
                  stored"
@@ -740,22 +884,25 @@ scenario screen-scroll: all
     }
 
     #[test]
-    fn update_with_every_scenario_passed_writes_the_snapshot() {
-        let written = Outcome::Write(SAMPLE.into());
-        assert_eq!(after_run(&[], &sample(), true, None), written);
-        // The stored one unchanged is written all the same.
-        assert_eq!(after_run(&[], &sample(), true, Some(SAMPLE)), written);
-        assert_eq!(after_run(&[], &sample(), true, Some("anything")), written);
+    fn update_with_every_scenario_passed_writes_whatever_was_read() {
+        // The stored one unchanged, and an unreadable one, are written too.
+        for stored in every_stored() {
+            assert_eq!(
+                after_run(&[], &sample(), true, &stored),
+                Outcome::Write(SAMPLE.into()),
+                "{stored:?}"
+            );
+        }
     }
 
     #[test]
     fn a_plain_run_never_writes() {
         assert_eq!(
-            after_run(&[], &sample(), false, Some(SAMPLE)),
+            after_run(&[], &sample(), false, &Stored::Text(SAMPLE.into())),
             Outcome::Matches
         );
         assert_eq!(
-            after_run(&[], &moved_sample(), false, Some(SAMPLE)),
+            after_run(&[], &moved_sample(), false, &Stored::Text(SAMPLE.into())),
             Outcome::Fail(
                 "the stack figures differ from snapshots/stack.txt:\n\
                  ACPI stack in good: 13304 in snapshots/stack.txt, 13320 now (+16)\n\
@@ -764,14 +911,32 @@ scenario screen-scroll: all
                     .into()
             )
         );
+        for stored in every_stored() {
+            assert!(
+                !matches!(after_run(&[], &sample(), false, &stored), Outcome::Write(_)),
+                "{stored:?}"
+            );
+        }
     }
 
     #[test]
     fn a_plain_run_without_a_snapshot_says_to_make_one() {
         assert_eq!(
-            after_run(&[], &sample(), false, None),
+            after_run(&[], &sample(), false, &Stored::Missing),
             Outcome::Fail(
                 "there is no snapshots/stack.txt: run `cargo xtask test --update` to create it"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_plain_run_with_an_unreadable_snapshot_says_why() {
+        assert_eq!(
+            after_run(&[], &sample(), false, &every_stored()[1]),
+            Outcome::Fail(
+                "could not read snapshots/stack.txt: stream did not contain valid UTF-8; \
+                 `cargo xtask test --update` writes it anew"
                     .into()
             )
         );
@@ -802,6 +967,23 @@ scenario screen-scroll: all
     #[test]
     fn a_count_that_matches_is_no_problem() {
         assert!(count_problems("doc", STATED, 50, 12).is_empty());
+    }
+
+    #[test]
+    fn only_a_hyphen_after_a_lowercase_letter_joins_the_next_word() {
+        assert_eq!(
+            joined_words("the thirty-\n   eight rows"),
+            "the thirty-eight rows"
+        );
+        assert_eq!(
+            joined_words("the thirty- eight rows"),
+            "the thirty-eight rows"
+        );
+        assert_eq!(joined_words("a\n\n b\tc"), "a b c");
+        assert_eq!(joined_words("page 2-\n3"), "page 2- 3");
+        assert_eq!(joined_words("A-\nb"), "A- b");
+        assert_eq!(joined_words("x -\ny"), "x - y");
+        assert_eq!(joined_words("-\ny"), "- y");
     }
 
     #[test]

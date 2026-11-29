@@ -644,13 +644,16 @@ check: boot test: FAILED: the stack figures differ from snapshots/stack.txt:
 check: boot test: TIMER stack in screen-scroll: <bytes> in snapshots/stack.txt, <bytes> now (+32)
 ```
 
-A value most scenarios share that moved is one line (`ACPI stack, the
-value most scenarios share: ...`), and a scenario at that value is then
-named only if its figure did not move with it; a scenario the file names
-as differing is always given its own line, moved by the same amount or
-not, so a uniform change prints one line for each of them as well; a
-scenario added or gone, or a
-figure a scenario started or stopped printing, is a line of its own. A
+When the value most scenarios share moved, that is one line (`ACPI
+stack, the value most scenarios share: ...`), and after it a scenario is
+named whenever its own figure moved by another amount than the shared
+value did, with its old and new figure, or, if its figure stayed where
+it was, saying it did not move; a scenario whose figure moved by exactly
+the shared value's amount is not named, so a change that moves every
+figure alike prints one line a figure. When the shared value did not
+move, a scenario is named if its figure moved. A scenario added or gone,
+or a figure a scenario started or stopped printing, is a line of its
+own. A
 failure says the stack use changed, not that it is too deep, which is
 what the bounds catch. If the change is intended, run `cargo xtask test
 --update`, commit `snapshots/stack.txt` and say in the pull request why
