@@ -61,8 +61,51 @@ struct Options {
     seed: Option<u64>,
     timeout: Option<Duration>,
     only: Vec<Kind>,
-    lines: Option<(usize, usize)>,
+    /// The `--lines` ranges, first to last line, sorted, with overlapping
+    /// and adjacent ones merged; empty for the whole file.
+    lines: Vec<(usize, usize)>,
     mode: Mode,
+}
+
+/// Reads one `--lines` value, `<a>-<b>` or several separated by commas,
+/// into `ranges`.
+fn line_ranges(value: &str, ranges: &mut Vec<(usize, usize)>) -> std::result::Result<(), String> {
+    for range in value.split(',') {
+        let malformed =
+            || format!("--lines takes <a>-<b>, or several separated by commas, not {range:?}");
+        let (from, to) = range.split_once('-').ok_or_else(malformed)?;
+        let line = |text: &str| text.parse::<usize>().map_err(|_| malformed());
+        let (from, to) = (line(from)?, line(to)?);
+        if from == 0 || from > to {
+            return Err(format!(
+                "--lines {range}: give a first line from 1 up to the last"
+            ));
+        }
+        ranges.push((from, to));
+    }
+    Ok(())
+}
+
+/// `ranges` sorted, with those that overlap or meet merged into one.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    for (from, to) in ranges {
+        match joined.last_mut() {
+            Some(last) if from <= last.1.saturating_add(1) => last.1 = last.1.max(to),
+            _ => joined.push((from, to)),
+        }
+    }
+    joined
+}
+
+/// Ranges as `--lines` takes them: `300-345,500-560`.
+fn ranges_text(ranges: &[(usize, usize)]) -> String {
+    let parts: Vec<String> = ranges
+        .iter()
+        .map(|(from, to)| format!("{from}-{to}"))
+        .collect();
+    parts.join(",")
 }
 
 /// Reads the arguments after `mutate`.
@@ -124,18 +167,10 @@ fn parse(args: &[&str]) -> std::result::Result<Options, String> {
                 }
                 was
             }
+            // May be given more than once.
             "--lines" => {
-                let (from, to) = value
-                    .split_once('-')
-                    .ok_or_else(|| format!("--lines takes <a>-<b>, not {value:?}"))?;
-                let from = usize::try_from(number(from)?).unwrap_or(usize::MAX);
-                let to = usize::try_from(number(to)?).unwrap_or(usize::MAX);
-                if from == 0 || from > to {
-                    return Err(format!(
-                        "--lines {value}: give a first line from 1 up to the last"
-                    ));
-                }
-                options.lines.replace((from, to)).is_some()
+                line_ranges(&value, &mut options.lines)?;
+                false
             }
             other => return Err(format!("unknown argument {other:?}")),
         };
@@ -146,9 +181,10 @@ fn parse(args: &[&str]) -> std::result::Result<Options, String> {
     if options.package.is_none() && options.file.is_none() {
         return Err("give --package <name> or --file <path>".into());
     }
-    if options.lines.is_some() && options.file.is_none() {
+    if !options.lines.is_empty() && options.file.is_none() {
         return Err("--lines needs --file".into());
     }
+    options.lines = merged(std::mem::take(&mut options.lines));
     if options.seed.is_some() && options.limit.is_none() {
         return Err("--seed picks a sample, so it needs --limit".into());
     }
@@ -257,7 +293,7 @@ fn module_declarations(text: &str) -> Result<Vec<ModuleDeclaration>> {
             } else if source.is(before, "]") && opener.is_some_and(|o| source.is(o, "#")) {
                 let open = source.partner[before];
                 if source.is(open + 1, "path") && source.is(open + 2, "=") {
-                    path = Some(source.text_of(open + 3).trim_matches('"').to_string());
+                    path = path_value(source.text_of(open + 3));
                 }
                 at = opener.unwrap_or(0);
             } else {
@@ -271,6 +307,27 @@ fn module_declarations(text: &str) -> Result<Vec<ModuleDeclaration>> {
         });
     }
     Ok(found)
+}
+
+/// The path a `#[path = ...]` string literal names, with `/` between
+/// names: a plain string with its `\\` read as `\`, or a raw string
+/// (`r"..."`, `r#"..."#`) as written, and then each `\` taken as `/`.
+fn path_value(literal: &str) -> Option<String> {
+    let text = match literal.strip_prefix('r') {
+        Some(raw) => {
+            let hashes = &raw[..raw.len() - raw.trim_start_matches('#').len()];
+            raw.strip_prefix(hashes)?
+                .strip_suffix(hashes)?
+                .strip_prefix('"')?
+                .strip_suffix('"')?
+                .to_string()
+        }
+        None => literal
+            .strip_prefix('"')?
+            .strip_suffix('"')?
+            .replace("\\\\", "\\"),
+    };
+    Some(text.replace('\\', "/"))
 }
 
 /// The file a module declaration in `file` names, relative to the
@@ -310,15 +367,31 @@ fn normalize(path: &str) -> String {
     parts.join("/")
 }
 
-/// The files of a package a mutation may change, and the test-only modules
-/// it declares with a `#[path]`, as `(file, module name)`.
-type PackageFiles = (Vec<String>, Vec<(String, String)>);
+/// A file a package compiles in as a module of its own with a `#[path]`
+/// declaration, as `xtask` does with code of the boot stage and the kernel.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CompiledIn {
+    /// The file, relative to the repository.
+    file: String,
+    /// The module's name, which its tests' names start with.
+    module: String,
+    /// The file the declaration is in.
+    declared_in: String,
+}
+
+/// The files of a package a mutation may change, and the files it compiles
+/// in with a `#[path]`.
+type PackageFiles = (Vec<String>, Vec<CompiledIn>);
 
 /// A package of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Package {
     folder: String,
     name: String,
+    /// Whether it builds on the development machine: it is one of the
+    /// workspace's `default-members`, or there is no such list. `boot` and
+    /// `kernel` build only for their own targets.
+    host: bool,
 }
 
 /// The packages of the workspace whose manifest is in `root`.
@@ -328,14 +401,16 @@ fn workspace_packages(root: &Path) -> Result<Vec<Package>> {
             .map_err(|error| format!("could not read {path}: {error}"))
     };
     let manifest = read("Cargo.toml")?;
-    let members = manifest
-        .lines()
-        .find(|line| line.starts_with("members = ["))
-        .ok_or("Cargo.toml has no one-line `members` list")?;
+    let list = |key: &str| {
+        manifest
+            .lines()
+            .find(|line| line.starts_with(&format!("{key} = [")))
+            .map(|line| line.split('"').skip(1).step_by(2).collect::<Vec<_>>())
+    };
+    let members = list("members").ok_or("Cargo.toml has no one-line `members` list")?;
+    let host = list("default-members");
     members
-        .split('"')
-        .skip(1)
-        .step_by(2)
+        .into_iter()
         .map(|folder| {
             let own = read(&format!("{folder}/Cargo.toml"))?;
             let name = own
@@ -345,6 +420,7 @@ fn workspace_packages(root: &Path) -> Result<Vec<Package>> {
             Ok(Package {
                 folder: folder.to_string(),
                 name: name.to_string(),
+                host: host.as_ref().is_none_or(|host| host.contains(&folder)),
             })
         })
         .collect()
@@ -352,9 +428,9 @@ fn workspace_packages(root: &Path) -> Result<Vec<Package>> {
 
 /// The source files of `package` that a mutation may change: those its
 /// crate roots reach through `mod` declarations not under `#[cfg(test)]`,
-/// without test-only files. Also returns the test-only modules it declares
-/// with a `#[path]`, as `(file, module name)`: how `xtask` tests code of the
-/// boot stage and the kernel.
+/// without test-only files. Also returns the files it compiles in with a
+/// `#[path]`, under `#[cfg(test)]` or not, in any of its files, test code
+/// included: how `xtask` tests code of the boot stage and the kernel.
 fn package_files(root: &Path, package: &Package) -> Result<PackageFiles> {
     let mut pending: Vec<String> = ["src/lib.rs", "src/main.rs"]
         .iter()
@@ -371,9 +447,13 @@ fn package_files(root: &Path, package: &Package) -> Result<PackageFiles> {
         bins.sort();
         pending.extend(bins);
     }
-    let (mut files, mut path_modules) = (Vec::new(), Vec::new());
-    while let Some(file) = pending.pop() {
-        if files.contains(&file) {
+    // Each file to read, and whether it is one of the package's own (reached
+    // outside `#[cfg(test)]`) or reached only through test code, read for
+    // its `#[path]` declarations alone.
+    let mut pending: Vec<(String, bool)> = pending.into_iter().map(|file| (file, true)).collect();
+    let (mut files, mut under_test, mut path_modules) = (Vec::new(), Vec::new(), Vec::new());
+    while let Some((file, own)) = pending.pop() {
+        if files.contains(&file) || (!own && under_test.contains(&file)) {
             continue;
         }
         let text = fs::read_to_string(root.join(&file))
@@ -382,18 +462,25 @@ fn package_files(root: &Path, package: &Package) -> Result<PackageFiles> {
             let Some(found) = declared_file(root, &file, &declaration) else {
                 continue;
             };
-            if declaration.test_only {
-                if declaration.path.is_some() {
-                    path_modules.push((found, declaration.name));
-                }
-            } else if !is_test_file(&found) {
-                pending.push(found);
+            if declaration.path.is_some() {
+                path_modules.push(CompiledIn {
+                    file: found.clone(),
+                    module: declaration.name.clone(),
+                    declared_in: file.clone(),
+                });
             }
+            let theirs = own && !declaration.test_only && !is_test_file(&found);
+            pending.push((found, theirs));
         }
-        files.push(file);
+        if own {
+            files.push(file);
+        } else {
+            under_test.push(file);
+        }
     }
     files.sort();
     path_modules.sort();
+    path_modules.dedup();
     Ok((files, path_modules))
 }
 
@@ -402,6 +489,8 @@ fn package_files(root: &Path, package: &Package) -> Result<PackageFiles> {
 struct Target {
     files: Vec<String>,
     tests: Vec<String>,
+    /// Why these tests, for the first line of the output.
+    why: String,
 }
 
 /// The repository path of `file` as given: relative to the current folder
@@ -464,27 +553,75 @@ fn target(
         ),
         None => None,
     };
-    let filtered = |package: &Package, module: Option<&str>| {
-        let mut tests = vec!["--package".to_string(), package.name.clone()];
-        tests.extend(module.map(str::to_string));
-        tests
-    };
-    let (files, tests) = match (package, file) {
+    let filtered = |package: &Package| vec!["--package".to_string(), package.name.clone()];
+    let (files, tests, why) = match (package, file) {
         (Some(package), None) => {
             let (files, _) = package_files(root, &package)?;
-            let tests = filtered(&package, None);
-            (files, tests)
+            let tests = filtered(&package);
+            (files, tests, format!("the tests of {}", package.name))
         }
         (package, Some(file)) => {
-            // A file of the boot stage or the kernel that `xtask` tests
-            // under a module name of its own.
+            if let Some((from, to)) = options.lines.last() {
+                let text = fs::read_to_string(root.join(&file))
+                    .map_err(|error| format!("could not read {file}: {error}"))?;
+                let count = text.lines().count();
+                if *to > count {
+                    return Err(format!(
+                        "--lines {from}-{to} goes past the end of {file}, which has {count} lines"
+                    ));
+                }
+            }
+            // A file of the boot stage or the kernel that `xtask` compiles
+            // in under a module name of its own, or several, from the
+            // `#[path]` declarations its sources hold.
             let xtask = packages.iter().find(|package| package.name == "xtask");
-            let tested_in_xtask = match xtask {
+            let compiled: Vec<CompiledIn> = match xtask {
                 Some(xtask) => package_files(root, xtask)?
                     .1
                     .into_iter()
-                    .find(|(path, _)| *path == file),
-                None => None,
+                    .filter(|compiled| compiled.file == file)
+                    .collect(),
+                None => Vec::new(),
+            };
+            let mut modules: Vec<&str> = compiled.iter().map(|c| c.module.as_str()).collect();
+            modules.dedup();
+            let mut declared_in: Vec<&str> =
+                compiled.iter().map(|c| c.declared_in.as_str()).collect();
+            declared_in.sort_unstable();
+            declared_in.dedup();
+            let named = |names: &[&str]| match names {
+                [one] => one.to_string(),
+                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                [] => String::new(),
+            };
+            let as_modules = format!(
+                "as its module{} {}",
+                if modules.len() == 1 { "" } else { "s" },
+                named(&modules)
+            );
+            let in_xtask = |xtask: &Package| {
+                // One filter goes where `cargo test` takes it; several go
+                // after `--`, where the test program runs any test whose
+                // name holds one of them.
+                let mut tests = filtered(xtask);
+                if modules.len() > 1 {
+                    tests.push("--".into());
+                }
+                tests.extend(modules.iter().map(|module| module.to_string()));
+                let why = if modules.len() == 1 {
+                    format!(
+                        "xtask compiles {file} in {as_modules} (a #[path] module in {}), so its \
+                         tests are that module's",
+                        named(&declared_in)
+                    )
+                } else {
+                    format!(
+                        "xtask compiles {file} in {as_modules} (#[path] modules in {}), so its \
+                         tests are those modules'",
+                        named(&declared_in)
+                    )
+                };
+                (tests, why)
             };
             let owner = packages
                 .iter()
@@ -492,44 +629,67 @@ fn target(
                 .max_by_key(|package| package.folder.len())
                 .cloned();
             // A file of a package must be reached from its crate root
-            // outside `#[cfg(test)]`, or it is test code.
-            let reached = |package: &Package| -> std::result::Result<(), String> {
-                if package_files(root, package)?.0.contains(&file) {
-                    Ok(())
-                } else {
-                    Err(format!(
+            // outside `#[cfg(test)]`, or it is test code. One of a package
+            // that builds only for its own target, and that no host package
+            // compiles in, no host test builds, unless `--test` says which.
+            let own = |package: &Package| -> std::result::Result<(Vec<String>, String), String> {
+                if !package_files(root, package)?.0.contains(&file) {
+                    return Err(format!(
                         "{file} is not reached from the crate root of {} outside #[cfg(test)]: \
                          it is test code, or not built",
                         package.name
-                    ))
+                    ));
                 }
+                if !package.host && options.test.is_none() {
+                    if !modules.is_empty() {
+                        return Err(format!(
+                            "{file} is built only for {0}'s own target, so no test of {0} \
+                             builds it on the host; xtask compiles it in {as_modules}: leave \
+                             out --package, or give --package xtask",
+                            package.name
+                        ));
+                    }
+                    return Err(format!(
+                        "{file} is built only for {}'s own target, and xtask compiles it in \
+                         nowhere that mutate can see (no `#[path]` module it reads names it; it \
+                         does not read one inside an inline `mod {{ }}`, under `cfg_attr` or made \
+                         by a macro): if none does, no host test builds this file and only the \
+                         boot test (`cargo xtask test`) exercises it. Give --test to choose \
+                         tests anyway",
+                        package.name
+                    ));
+                }
+                Ok((
+                    filtered(package),
+                    format!(
+                        "{file} is in {}, so its tests are the package's own",
+                        package.name
+                    ),
+                ))
             };
-            let tests = match (&package, &tested_in_xtask, &owner) {
-                (Some(package), Some((_, module)), _) if package.name == "xtask" => {
-                    filtered(package, Some(module.as_str()))
-                }
-                (Some(package), _, Some(owner)) if *package == *owner => {
-                    reached(package)?;
-                    filtered(package, None)
-                }
+            let in_xtask_too = !modules.is_empty();
+            let (tests, why) = match (&package, in_xtask_too, &owner) {
+                (Some(package), true, _) if package.name == "xtask" => in_xtask(package),
+                (Some(package), _, Some(owner)) if *package == *owner => own(package)?,
                 (Some(package), _, _) => {
                     return Err(format!("{file} is not in the package {}", package.name));
                 }
-                (None, Some((_, module)), _) => {
-                    filtered(xtask.expect("found above"), Some(module.as_str()))
-                }
-                (None, None, Some(owner)) => {
-                    reached(owner)?;
-                    filtered(owner, None)
-                }
-                (None, None, None) => return Err(format!("{file} is in no package")),
+                (None, true, _) => in_xtask(xtask.expect("found above")),
+                (None, false, Some(owner)) => own(owner)?,
+                (None, false, None) => return Err(format!("{file} is in no package")),
             };
-            (vec![file], tests)
+            (vec![file], tests, why)
         }
         (None, None) => unreachable!("parse needs one of them"),
     };
-    let tests = options.test.clone().unwrap_or(tests);
-    Ok(Target { files, tests })
+    Ok(match &options.test {
+        Some(tests) => Target {
+            files,
+            tests: tests.clone(),
+            why: "given with --test".into(),
+        },
+        None => Target { files, tests, why },
+    })
 }
 
 /// The indices of a sample of `limit` of `count` mutations, picked with
@@ -1000,27 +1160,35 @@ pub fn main(args: &[&str]) -> ExitCode {
     }
 }
 
-/// The mutations of `target`'s files the options choose, in order.
-fn chosen(root: &Path, options: &Options, target: &Target) -> Result<Vec<Mutation>> {
+/// The mutations of `target`'s files the options choose, in order, and how
+/// many of the kinds chosen lie outside the `--lines` ranges.
+fn chosen(root: &Path, options: &Options, target: &Target) -> Result<(Vec<Mutation>, usize)> {
     let mut all = Vec::new();
     for file in &target.files {
         let text = fs::read_to_string(root.join(file))
             .map_err(|error| format!("could not read {file}: {error}"))?;
         all.extend(mutations_in(file, &text)?);
     }
+    all.retain(|mutation| options.only.is_empty() || options.only.contains(&mutation.change.kind));
+    let of_the_kinds = all.len();
     all.retain(|mutation| {
-        (options.only.is_empty() || options.only.contains(&mutation.change.kind))
-            && options
+        options.lines.is_empty()
+            || options
                 .lines
-                .is_none_or(|(from, to)| (from..=to).contains(&mutation.line))
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(&mutation.line))
     });
-    Ok(match options.limit {
-        Some(limit) => {
-            let picked = sample(all.len(), limit, options.seed.unwrap_or(1));
-            picked.into_iter().map(|index| all[index].clone()).collect()
-        }
-        None => all,
-    })
+    let outside = of_the_kinds - all.len();
+    Ok((
+        match options.limit {
+            Some(limit) => {
+                let picked = sample(all.len(), limit, options.seed.unwrap_or(1));
+                picked.into_iter().map(|index| all[index].clone()).collect()
+            }
+            None => all,
+        },
+        outside,
+    ))
 }
 
 /// Where a run keeps its copy.
@@ -1044,7 +1212,12 @@ fn plan_and_run(
     place: &Place,
     say: &mut dyn FnMut(&str),
 ) -> std::result::Result<Vec<(Mutation, Verdict)>, Stopped> {
-    let mutations = chosen(root, options, target)?;
+    let (mutations, outside) = chosen(root, options, target)?;
+    say(&format!(
+        "mutate: tests: `cargo test {}`: {}",
+        target.tests.join(" "),
+        target.why
+    ));
     say(&format!(
         "mutate: {} mutations in {} ({} file{}){}",
         mutations.len(),
@@ -1063,6 +1236,29 @@ fn plan_and_run(
             None => String::new(),
         }
     ));
+    if !options.lines.is_empty() {
+        // What is counted: with `--only`, the kinds it names.
+        let of = if options.only.is_empty() {
+            "of the file"
+        } else {
+            "of the file of the kinds --only names"
+        };
+        say(&format!(
+            "mutate: --lines {}: {}",
+            ranges_text(&options.lines),
+            match outside {
+                0 => format!("no other mutation {of} lies outside these lines"),
+                1 => format!(
+                    "1 more mutation {of} lies outside these lines and is left out, so the run \
+                     is partial"
+                ),
+                _ => format!(
+                    "{outside} more mutations {of} lie outside these lines and are left out, so \
+                     the run is partial"
+                ),
+            }
+        ));
+    }
     if options.list {
         for (index, mutation) in mutations.iter().enumerate() {
             say(&format!("[{}] {}", index + 1, describe(mutation)));
