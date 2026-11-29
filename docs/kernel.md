@@ -320,8 +320,11 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-13,040 bytes, with 256 MiB and with 5 GiB alike, and 13,056 in the
-`fault-read-hole` kernel, a build of its own, since the ACPI reading
+13,136 bytes, with 256 MiB and with 5 GiB alike, and 13,152 in the
+`fault-read-hole` kernel, a build of its own, since `kernel_main` holds
+the reference clock for the NVMe controller's reset, 96 bytes more
+("Reaching a device"); before that 13,040, and 13,056 in the
+`fault-read-hole` kernel, since the ACPI reading
 keeps its tables already read; before that 12,944, and 12,960 in the
 `fault-read-hole` kernel, since the device area, the
 record of the kernel's table frames and what the PCI walk keeps moved
@@ -500,7 +503,7 @@ lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
 pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n> stack=<bytes>`,
 under QEMU with one processor:
 
-`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=13208`
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=13304`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
   entries (type 9) that are enabled and whose ID no local APIC entry
@@ -543,8 +546,8 @@ under QEMU with one processor:
 - `stack`: how deep below its top the reading took the kernel's stack,
   measured as for the proof of the map and the walk of the PCI buses (the
   stack marked just before, scanned just after), so `kernel_main`'s own
-  frame is in it: 13,208 bytes in the debug kernel the boot test runs,
-  13,224 in the `fault-read-hole` kernel and 13,320 in the
+  frame is in it: 13,304 bytes in the debug kernel the boot test runs,
+  13,320 in the `fault-read-hole` kernel and 13,400 in the
   `screen-scroll` one, 4 KiB of it the bitmap of x2APIC IDs the processor
   count checks.
   The bitmap stays on the stack; what was cut is the reading's own frame,
@@ -672,8 +675,9 @@ Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
 figure (11,280 to 11,424 bytes when it was added; 16,848 with the record
 of table frames inside it, which added 264; 12,944 once the record
-and the kernel's other two long-lived records were statics; 13,040 now
-that the ACPI reading keeps its tables already read, "The map of
+and the kernel's other two long-lived records were statics; 13,040 once
+the ACPI reading kept its tables already read; 13,136 now that it holds
+the reference clock for the NVMe controller's reset too, "The map of
 physical memory"). When an
 interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
@@ -1070,8 +1074,11 @@ as the kernel's, which never go to the tracker, so it stays unreclaimed,
 4 KiB, until the kernel reclaims its own boot-time memory, a later task.
 The firmware's lower tables, in boot-services memory, are no longer
 reachable from CR3 either; boot-services memory is free to reclaim from
-here, but the kernel does not reclaim it yet (and the tracker does not
-cover all of it: issue 77).
+here as far as the tables go, but a device the firmware left able to
+reach memory may still be using it, and the rule in "Reaching a device"
+("What the firmware leaves, and what the reset leaves") says when it may
+be given out. The kernel does not reclaim it yet (and the tracker does
+not cover all of it: issue 77).
 
 **Where it sits in the order.** The proof of the map, the ACPI reading
 and the tracker come first: the switch needs the map proved (it reads
@@ -1639,7 +1646,7 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11536`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11648`
 
 the clock, the measured rate after the divisor, how many measurements
 were taken, how many of them were set aside for a wide bracket and
@@ -1668,8 +1675,14 @@ statics ("Records that live for the whole run"), and it came down to
 11,456, 11,568 at its deepest in the `screen-scroll` kernel (11,488
 with `fault-interrupts-on`): 4,816 bytes under the bound. Once the ACPI
 reading kept its tables already read (80 bytes more of `kernel_main`'s
-frame), it is 11,536, 11,648 at its deepest in the `screen-scroll`
+frame), it was 11,536, 11,648 at its deepest in the `screen-scroll`
 kernel (11,568 with `fault-interrupts-on`): 4,736 bytes under the bound.
+Once `kernel_main` kept the reference clock for the NVMe controller's
+reset (96 bytes of `kernel_main`'s frame, 16 more elsewhere; taking the
+clock out of the reference by value had first cost 272 in all, the
+debug build copying the whole reference onto `start_timer`'s frame), it
+is 11,648, 11,744 at its deepest in the `screen-scroll` kernel (11,680
+with `fault-interrupts-on`): 4,640 bytes under the bound.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1684,6 +1697,29 @@ the timer also end at their reference time. The bounds as they stand:
 | Each of the calibration's measurements, at most 5 | 10 ms | 200,000 | the same | the same, in under a second |
 | The first tick | 2 s: `no tick within 2000000 us` | 40,000,000 | the same | `... 40000000 turns`, minutes |
 | The ten ticks | 5 s: `only <n> ticks arrived in the time allowed` | 100,000,000 | the same | `... 100000000 turns`, minutes |
+| The NVMe controller becoming ready, when found enabled and not ready | CAP.TO × 500 ms: `enabled but not ready within <n> ms` | CAP.TO × 10,000,000: 150,000,000 for QEMU's 15, 2,550,000,000 for the largest, 255 | `the clock failed: the reference clock stopped: ...` | `the clock failed: a wait reached its bound of <n> turns`, about 11.5 minutes, or 3.3 hours, at the 4.6 µs a turn measured |
+| The NVMe controller's ready clearing, after CC is written or in a reset found under way | CAP.TO × 500 ms: `still ready <n> ms after CC was written`, `a reset found under way not done within <n> ms` | the same | the same, after `CC written; the clock failed: ` if CC was written | the same |
+
+The two NVMe waits (`nvme::reset`, "Resetting it" in "Reaching a
+device") take their time from the controller: CAP.TO × 500 ms, 7.5 s
+for QEMU's TO of 15 and 127.5 s at most, TO being 8 bits. Their counted
+bound is worked out as every other: the time over 50 ns, so CAP.TO ×
+500,000,000 ns over 50 is CAP.TO × 10,000,000 turns. For a clock that
+creeps that is long. At the 3.6 µs a turn measured below for a turn that
+reads the HPET alone, 150,000,000 turns come to 540 s, about 9 minutes,
+and 2,550,000,000 to 9,180 s, about 2.55 hours; but a turn of these waits
+also reads CSTS, and the verifier measured one at about 4.6 µs under
+QEMU on a loaded host (CSTS held at RDY 1 for 10,000 reads by a
+temporary change, `waited=46438us`), which makes them about 690 s,
+11.5 minutes, and 11,730 s, about 3.3 hours. A
+controller found enabled and not ready meets both waits, one after the
+other, so twice that. The kernel carries on after either, with its line,
+but a boot held for hours is in effect a boot that hangs. A tighter
+counted bound would be right for these two waits, since each turn reads
+a device register as well as the clock; but how long such a read takes
+at the least has not been measured on any real machine, and a bound
+that a clock keeping time can meet turns a good reset into an error, so
+it is left at 50 ns a turn until it has been.
 
 A clock that stops is one that reads the same 100,000 times in a row
 (`timing::STALL_READS`): with the HPET frozen once the calibration
@@ -1817,9 +1853,11 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 11,536 to 11,568 bytes from the stack's top
-over the boot test's scenarios, and 11,648 in the `screen-scroll` kernel
-(11,456 to 11,488, and 11,568 in the `screen-scroll` kernel, before the
+on the `TIMER` line, from 11,648 to 11,680 bytes from the stack's top
+over the boot test's scenarios, and 11,744 in the `screen-scroll` kernel
+(11,536 to 11,568, and 11,648 in the `screen-scroll` kernel, before
+`kernel_main` kept the reference clock for the NVMe controller's reset;
+11,456 to 11,488, and 11,568 in the `screen-scroll` kernel, before the
 ACPI reading kept its tables already read; 15,360 to 15,392, and 15,472
 in the `screen-scroll` kernel, before the
 device area, the record of table frames and the walk's record, 3,904
@@ -2066,7 +2104,7 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17368`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17464`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
@@ -2115,7 +2153,9 @@ the walk keeps in `kernel_main`'s frame too, 20,520, and 20,536 in the
 frames in that frame as well, 21,272, and 21,288 in the
 `fault-read-hole` kernel; with all three records moved out of it into
 statics ("Records that live for the whole run"), 17,368, and 17,384 in
-the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+the `fault-read-hole` kernel; with the reference clock kept there as
+well, 17,464, and 17,480 in the `fault-read-hole` kernel. It includes
+the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
@@ -2168,19 +2208,22 @@ completion rules, not checked section by section.
 
 ## Reaching a device
 
-Once the walk is done, the kernel takes the first step of its first
-driver: it finds the NVMe controller, reaches its registers and reads
-what it says about itself. Nothing is written to a disk, no command is
-sent, and the controller is left as it was found apart from memory
-decoding: the kernel does not reset it, enable it, give it queues or
-change its bus mastering, which under QEMU the firmware leaves on, with
-the controller enabled (see "What it leaves as found", below). The one
-exception is a sizing that fails because the address register does not
-read as found afterwards: then both memory and I/O decoding are left
-off, and the register may still hold what the sizing wrote. What the
-walk keeps, the writes to configuration space and the sizing of an
-address register are decided in `kernel/src/found.rs`; which controller,
-what is read and the lines in `kernel/src/nvme.rs`; both have no
+Once the walk is done, the kernel takes the first two steps of its
+first driver: it finds the NVMe controller, reaches its registers and
+reads what it says about itself; then it takes the controller from the
+firmware, which under QEMU leaves it enabled and bus mastering ("What
+the firmware leaves, and what the reset leaves", below): it resets it,
+waiting against the reference clock for as long as the controller says
+it may take, and turns its bus mastering off. The controller is then
+disabled, has no queues, and may reach no memory. Nothing is written to
+a disk, no command is sent, and the controller is not enabled and given
+no queues: that is the next step. A sizing that fails because the
+address register does not read as found afterwards leaves both memory
+and I/O decoding off, and the register may still hold what the sizing
+wrote; the reset is then not reached. What the walk keeps, the writes to
+configuration space, the sizing of an address register and bus
+mastering are decided in `kernel/src/found.rs`; which controller, what
+is read, the reset and the lines in `kernel/src/nvme.rs`; both have no
 hardware code and are tested through `xtask`. `kernel/src/ecam.rs` gives
 them configuration space and `kernel/src/storage.rs` takes the steps,
 called once from `kernel_main` after the walk and before the screen.
@@ -2349,28 +2392,176 @@ same two frames. With no such function the kernel prints
 
 and carries on; that is the line on QEMU's default machine, on
 `pci-bridge`, and on `pci-host-bridge`, whose controller is behind a
-host bridge the walk does not follow ("Other host bridges").
+host bridge the walk does not follow ("Other host bridges"). Those
+machines have no reset line either.
 
-**What it leaves as found.** Under QEMU the firmware leaves the
-controller's command register at `0x0007`, I/O and memory decoding and
-bus mastering all on (QEMU's monitor, `xp /1wx 0xe0028004` read
-`0x00100007`, the same with and without the kernel's step), and leaves
-the controller enabled and ready (CC.EN 1, CSTS.RDY 1) with the admin
-queues its own NVMe driver set up, in memory the firmware owned (read
-under QEMU: both queues lay in a region of boot-services memory). So
-memory decoding was already on (`enable_memory` writes nothing; the
-sizing turns decoding off and back on), and the controller could still
-start accesses of its own, at
-whatever its left-over queues point to; the kernel gives it no command,
-no doorbell write and no queue memory, so nothing of the kernel's asks it
-to. That the controller starts no access unasked, and that the memory
-those queues lie in is not memory the kernel has since given out, is not
-established. Both are dealt with when the driver first resets the
-controller, its next step, which is when bus mastering is decided too.
-Until then one rule follows: the kernel must not start giving out
-boot-services memory ("Free memory" says it may one day) before the
-controller is reset or its bus mastering is turned off, or a controller
-still running would point at memory in use.
+**Resetting it.** Clearing CC.EN when it is 1 is a Controller Reset (NVM
+Express 1.4, 3.1.5, CC, "Enable (EN)", and 7.3.2, "Controller Level
+Reset"): the controller stops processing commands, deletes its I/O
+queues, resets its admin queues and comes to an idle state, then clears
+CSTS.RDY; while EN is 0 it processes no command and posts no completion.
+`nvme::reset` reads CC and CSTS again and then, by what they say:
+
+- EN 1, RDY 1, the firmware's state under QEMU: CC is written once,
+  with what `Configuration::disabling` in the `bismuth-nvme` library
+  gives of the value read: EN cleared, SHN (shutdown notification)
+  cleared to `00b`, "no notification; no effect", and every other bit as
+  read. AMS, MPS and CSS may only be changed while EN is 0, and changing
+  IOSQES or IOCQES while I/O queues exist has undefined results (3.1.5),
+  so the write that clears EN changes none of them; the reset then sets
+  every field to its default itself. CC is read back, and must read EN
+  0.
+- EN 1, RDY 0: the controller is still being enabled, and clearing EN
+  while RDY is 0 has undefined results (3.1.5, EN). The kernel first
+  waits for RDY to read 1, within the same bound as below, then resets it
+  as above; if RDY never reads 1, CC is not written.
+- EN 0: nothing is written. With RDY 0 the controller is disabled
+  already; with RDY 1 a reset begun before is still under way, and is
+  waited for, as the specification's initialisation does first (7.6.1,
+  step 2).
+
+Then CSTS is read until RDY reads 0. CAP.TO is the worst case the
+controller states for RDY to change either way after EN does, in 500 ms
+(3.1.1, CAP, "Timeout (TO)"); QEMU's is 15, 7.5 s. Each wait is timed by
+the reference clock the timer was calibrated against (the HPET, or the
+interval timer without one: `controllers::Timekeeper`, which
+`start_timer` returns and `kernel_main` keeps: the clock's place, rate
+and counter, 96 bytes more of `kernel_main`'s frame as the stack
+figures measure it) and is a counted loop as well, at most CAP.TO over
+50 ns turns (`timing::wait` and `timing::turn_limit`, as in "Every wait
+is bounded"). A wait reads CSTS at least once, even with CAP.TO 0. Fatal
+status (CSTS.CFS) does not end a wait: a controller with it set should
+be reset (10.5, "Controller Fatal Status Condition"), and the reset is
+what clears it, so one the firmware left fatal is reset like any other.
+Still set once RDY reads 0, it is an error: the specification's next
+remedy, an NVM Subsystem Reset, is not the kernel's to try. A kernel
+with no clock that works never gets this far: a timer it cannot measure
+or that does not tick stops it, with its line, before the PCI walk
+(`no-clock` and `timer-masked`), so the step takes the clock as an
+argument and has no path without one.
+
+**Not shut down.** A shutdown notification (CC.SHN) is for power being
+removed: the specification's procedure deletes the I/O queues by command
+first and then waits for CSTS.SHST to read complete (7.6.2, "Shutdown"),
+and recommends against disabling a controller to shut it down. Taking a
+controller over needs it idle and its queues gone, which the reset gives
+without a command, and a controller that was shut down needs a
+Controller Reset before it takes commands again (3.1.6, CSTS, "Shutdown
+Status (SHST)"). So the kernel resets and does not notify.
+
+**The admin queue registers.** AQA, ASQ and ACQ are not reset by a
+Controller Reset (3.1.5, EN; 7.3.2) and may only be written while EN is
+0. After the reset they still name the firmware's admin queues. The
+kernel leaves them: with EN 0 the controller processes no command and
+posts no completion, so it reads and writes nothing through them, and
+bus mastering off forbids it any memory access besides; the next step
+writes all three, as initialisation does before EN is set (7.6.1, step
+3). Writing them now would be three writes with no effect on what the
+controller can do. The one thing that must follow: the controller must
+not be enabled, nor its bus mastering turned back on, before those
+registers have been written with queues of the kernel's own.
+
+**Bus mastering.** The command register's bit 2: cleared, the
+controller "is not allowed to issue any Memory or I/O Requests" (NVM
+Express 1.4, 2.1.2, "Offset 04h: CMD - Command"). A disabled controller
+processes no command, but the reset's rules cover commands and queues;
+bus mastering off covers every access of the controller's own, those
+included that the reset's words do not name, and interrupt messages,
+which are memory writes too. So after the reset, and whatever the reset
+gave, `found::stop_bus_mastering` writes the command register with bit
+2 cleared, every other bit as read and the status half as zeros, and
+reads it back; one already off is not written. It comes after the
+reset, not before, so that the reset is not met by a controller whose
+outstanding work can no longer reach memory; and it comes even after a
+failed reset, so that a controller that would not be disabled can still
+reach nothing. The next step turns it back on once the queues are set
+up. Decoding is left on, so the registers still answer.
+
+**The reset's line.** Under QEMU, in the `pci-devices` scenario, right
+after the controller's line:
+
+`BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=60us was-master=1 master=0 command=0x3`
+
+CC.EN and CSTS.RDY as found; whether CC was written; CC.EN as read back
+and CSTS.RDY and CSTS.CFS as the wait last read them; the time from the
+wait's first reading of the clock, just after CC is read back (with
+nothing written, just after CSTS is first read), to the reading of the
+clock that begins the turn whose read of CSTS saw RDY 0, rounded up to
+whole microseconds (`timing::wait` reads the clock first on each turn,
+then asks the controller); bus mastering as found and as left; and the
+command register as read back. Under QEMU the figure was 60 and 63 us on
+the two boots read (the boot test's and the monitor's below). If the
+first read of CSTS saw RDY 0, the figure spans two readings of the HPET
+one after the other and no read of CSTS, which under emulation is of
+that order, so the controller was very likely disabled by the first
+read; how many reads it took is not on the line and was not checked. The boot test holds the figure from above only
+to the controller's own bound, 7,500,000 us, which the kernel enforces
+itself: a slower or busier host makes the figure larger, never the
+outcome different. From below it is held to 1 us: rounded up, any tick
+between the wait's first reading of the clock and its first turn gives
+at least that, and the HPET ticks every 10 ns. Broken on purpose so that
+the clock read 0 every time, the reset still went through under QEMU,
+well before the wait could find the clock stopped, with `waited=0us`,
+which a floor of 0 had let pass.
+
+Not tested: which way the kept clock's counter moves. `Reference::keep`
+(`kernel/src/controllers.rs`, which no host test builds) gives the reset
+the clock's rate and counter, and nothing but this range guards the
+counter. Broken on purpose to give the HPET the interval timer's 16-bit
+down counter, the reset still went through under QEMU, with
+`waited=594us`: each step of an up counter read as a step down, (65,536
+− d) ticks of 10 ns for a true d, so every deadline timed by that clock
+comes early, by a factor that depends on how far apart its reads are
+(about ten on that boot). The range's top is not brought down to catch
+it. Under emulation the figure is the host's time: a host that holds
+QEMU's processor thread back during the wait's one turn adds
+milliseconds (as the calibration's forced stalls did, in "Calibrating
+the timer"), and the broken figure falls as the true one grows, the two
+meeting at about 328 us, so no top below the controller's own bound
+both catches the break and lets every loaded host through.
+
+**What the firmware leaves, and what the reset leaves.** Under QEMU
+the firmware leaves the controller's command register at `0x0007`, I/O
+and memory decoding and bus mastering all on (QEMU's monitor, `xp /1wx
+0xe0028004` read `0x00100007` without the reset), and leaves the
+controller enabled and ready (CC.EN 1, CSTS.RDY 1) with the admin queues
+its own NVMe driver set up, in memory the firmware owned (read under
+QEMU: both queues lay in a region of boot-services memory). So memory
+decoding was already on (`enable_memory` writes nothing; the sizing
+turns decoding off and back on), and until the reset the controller
+could start accesses of its own at whatever its left-over queues point
+to; the kernel gives it no command, no doorbell write and no queue
+memory, so nothing of the kernel's asks it to, and from the walk to the
+reset it gives out no boot-services memory. After the kernel's step,
+asked of QEMU's monitor with the kernel halted at its last line (the
+`screen` disk booted by hand with the `pci-devices` controller added):
+`xp /8wx 0xc000000000` read `0x0f0107ff 0x00400820 0x00010400
+0x00000000 0x00000000 0x00000000 0x00000000 0x00000000`: CAP and VS as
+before, CC (the sixth word) `0x00000000` and CSTS (the eighth)
+`0x00000000`, EN and RDY 0, every field of CC at its default, as a
+Controller Reset leaves it; `xp /4wx 0xc000000024` read `0x00010001
+0x0e4c0000 0x00000000 0x0e4c1000`: AQA, ASQ and the low half of ACQ
+still naming the firmware's two-entry admin queues, which the reset
+leaves; `xp /1wx 0xe0028004` read `0x00100003`, the command register
+with bus mastering off and I/O and memory decoding on, the status half
+as before; `xp /2wx 0xe0028010` read `0x00000004 0x000000c0`, the
+address register as the firmware left it; and `info pci` still gave
+`BAR0: 64 bit memory at 0xc000000000 [0xc000003fff]`.
+
+The rule that followed becomes this. Once the reset's line shows the
+controller disabled (`enabled=0 ready=0`) and bus mastering off
+(`master=0`), the controller can reach no memory, so the kernel may give
+out boot-services memory as far as this controller goes; it must not
+enable the controller or turn its bus mastering back on before AQA, ASQ
+and ACQ name queues of its own, since they still name the firmware's. If
+the reset line is an error line, whatever it says of bus mastering
+decides: bus mastering turned off (or found off) still leaves the
+controller unable to reach memory; bus mastering that could not be
+turned off leaves the old rule standing, and boot-services memory must
+not be given out. The other devices the firmware drove (the USB
+controller on `pci-devices`, among them) are not looked at: whether
+they too reach into boot-services memory is not established, and
+giving that memory out waits on them as well.
 
 **When it goes wrong.** Every failure is a line, `BISMUTH KERNEL NVME
 ERROR: <ssss:bb:dd.f> ` and the reason, and the kernel carries on to the
@@ -2400,7 +2591,45 @@ decoding did not turn on: the command register reads <value>`; `its
 registers may not be read: ` and the refusal. Each is tested on the
 development machine; QEMU's machines give none. A mapping that fails part
 way may have taken table frames, which the screen's line, after, counts
-in use as they are.
+in use as they are. A failure here also means no reset is tried: the
+controller and its bus mastering stay as the firmware left them, so
+boot-services memory must still not be given out. The reset's error line
+is `BISMUTH KERNEL NVME RESET ERROR: <ssss:bb:dd.f> `, what came of the
+reset, `; ` and what came of bus mastering. Of the reset, if it went
+well, `disabled in <n>us` after the kernel's own reset, `found disabled`
+when EN and RDY were found 0 (nothing written, nothing waited for), or
+`a reset found under way done in <n>us` when EN was found 0 and RDY 1;
+otherwise one of: `still ready <n> ms after CC was
+written: csts=<value>` (the wait after the kernel's own reset reached
+CAP.TO), `a reset found under way not done within <n> ms, CC not
+written: csts=<value>` (EN found 0 and RDY 1, and the wait for that
+reset reached CAP.TO), `fatal status still set after CC was written:
+csts=<value>` (fatal status set when found) or `fatal status set after
+CC was written: csts=<value>` (not set when found); with EN found 0,
+`found disabled with fatal status set, CC not written: csts=<value>`,
+`found disabled, then fatal status set, CC not written: csts=<value>`
+(RDY found 0, fatal status not set when found but set at the wait's
+read) or `a reset found under way ended with fatal status set, CC not
+written: csts=<value>` (RDY found 1); `CC reads <value> after <value> was written:
+the reset did not take`, `enabled but not ready within <n> ms, so not
+reset: csts=<value>`, `a register may not be read: ` and the refusal,
+`CC may not be written: ` and `the register may not be written at
+<offset>` or `the register is not 4-byte aligned at <address>` (nothing
+was written), or `the clock failed: ` and the timer's words for it (`the
+reference clock stopped: ...`, `a wait reached its bound of <n> turns`,
+...), after `CC written; ` when the clock failed in the wait that follows
+the write, so that the controller is being reset with the outcome
+unseen. Of bus mastering, `bus mastering turned off: command=<value>`,
+`bus mastering was off: command=<value>`, or `turning bus mastering off:
+` and `bus mastering did not turn off: the command register reads
+<value>` or a refused access. Each is tested on the development machine
+over a fake controller, a fake clock and a fake function; QEMU's
+machines give none. So is the order `nvme::take` keeps, which
+`kernel/src/storage.rs` only wires to the hardware: every access of the
+reset before the first to the command register, bus mastering turned
+off after each way the reset can fail (every `ResetError` and each value
+of its `wrote`), and the wait's timeout the one in the CAP read from the
+controller.
 
 **Where the rules come from.** PCI Local Bus Specification 3.0, chapter
 6, "Configuration Space": "Configuration Space Organization" for the
@@ -2413,6 +2642,26 @@ Codes", for base class 01; PCI Express Base Specification, ECAM, for the
 4 KiB of each function; NVM Express Base Specification 1.4, "PCI
 Header" (MLBAR, MUBAR) and "Register Definition" (CAP, VS, CC and CSTS at
 0x00, 0x08, 0x14 and 0x1C, their fields as `bismuth-nvme` reads them).
+For the reset, checked against the NVM Express 1.4 text: that clearing
+EN from 1 is a Controller Reset, which deletes the I/O queues, resets the
+admin queues, brings the controller to idle and leaves AQA, ASQ and ACQ
+as they are, and that they may only be written while EN is 0 (3.1.5,
+EN; 7.3.2); that clearing EN while RDY is 0 has undefined results
+(3.1.5, EN); that AMS, MPS and CSS may only be changed while EN is 0,
+and IOSQES and IOCQES not while I/O queues exist (3.1.5); SHN `00b`
+meaning no notification and no effect (3.1.5, SHN); CAP.TO as the worst
+case for RDY to change either way, in 500 ms (3.1.1); RDY cleared once
+the controller is ready to be enabled again (3.1.6); CFS and the reset
+that should clear it (3.1.6, 10.5); the shutdown procedure and its
+advice against disabling the controller to shut it down (7.6.2); the
+initialisation's wait for a previous reset and its writing of the admin
+queue registers before enabling (7.6.1, steps 2 and 3); and that with
+bus mastering off the controller may issue no memory or I/O request
+(2.1.2, CMD, BME). Not found in the text and taken as read: that a
+controller with EN 0 makes no access of its own beyond those the
+reset's words name, which bus mastering off makes not matter; that an
+interrupt message is a memory write, which bus mastering off therefore
+stops (from the PCI specifications, from memory).
 Checked against the NVM Express 1.4 text: that its registers may be read
 with aligned 32-bit accesses, CAP as two halves (section 3, "Controller
 Registers"), and that none of CAP, VS, CC and CSTS is cleared by reading;
@@ -2805,8 +3054,9 @@ acceleration, with the debug kernel the boot test runs:
   came to keep the MCFG and skip the tables it cannot read, 16,064 with
   the walk's record, 16,848 with the records of device mappings and
   table frames, 12,944 once those records and the walk's moved into
-  statics, and it is 13,040 once the ACPI reading kept its tables already
-  read ("The map of physical memory").
+  statics, 13,040 once the ACPI reading kept its tables already read,
+  and it is 13,136 with the reference clock kept for the NVMe reset
+  ("The map of physical memory").
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
   full so that it scrolled, went to 3,343 bytes below the top of the
   double fault's stack (`fault-stack-overflow`) and 3,344 below the top

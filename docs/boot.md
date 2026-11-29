@@ -130,10 +130,10 @@ The boot stage then does eight things:
    prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093 stack=13040` (QEMU with 256 MiB), reads the ACPI tables
+   frame=65093 stack=13136` (QEMU with 256 MiB), reads the ACPI tables
    through the map and prints `BISMUTH KERNEL ACPI processors=1 more=0
    lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1
-   x2nmis=0 listed=6 read=6 skipped=0 stack=13208` (`docs/kernel.md`, "The ACPI
+   x2nmis=0 listed=6 read=6 skipped=0 stack=13304` (`docs/kernel.md`, "The ACPI
    tables"), after a `BISMUTH KERNEL ACPI SKIPPED ...` line for each table
    it could not read and does without, sets up its frame tracker in
    usable memory and prints `BISMUTH KERNEL FRAMES covered=64838 held=160
@@ -157,20 +157,22 @@ The boot stage then does eight things:
    pit=10015238ns`, calibrates its timer, lets it tick and prints
    `BISMUTH KERNEL TIMER clock=hpet lapic=62500431 measured=3 wide=1
    agreed=1 divide=16 asked=100 count=625004 ticks=10 elapsed=100080us
-   stack=11536` (`docs/kernel.md`, "The interrupt controllers" and
+   stack=11648` (`docs/kernel.md`, "The interrupt controllers" and
    "Calibrating the timer"), finds the MCFG
    among the ACPI tables, prints `BISMUTH KERNEL PCI ECAM segment=0000
    base=0xe0000000 buses=00-ff`, walks the PCI buses, printing one line
    per function such as `BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086
    device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040
    bar5=m32:0x81010000`, and prints `BISMUTH KERNEL PCI WALK entries=1
-   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17368`
+   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17464`
    (`docs/kernel.md`, "The PCI buses"), looks among the functions it kept
    for an NVMe controller and, finding none on QEMU's default machine,
    prints `BISMUTH KERNEL NVME none: no function of class 01 08 02 among
    those the PCI walk kept` (with one, it sizes its first address
    register, maps it, turns memory decoding on and prints what its
-   registers say: `docs/kernel.md`, "Reaching a device"), maps the frame
+   registers say, then resets it, waiting against its reference clock,
+   turns its bus mastering off and prints `BISMUTH KERNEL NVME RESET
+   ...`: `docs/kernel.md`, "Reaching a device"), maps the frame
    buffer, clears the screen, draws the lines it printed so far and from
    then on draws every line there too, and prints `BISMUTH KERNEL SCREEN
    width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000
@@ -400,7 +402,10 @@ relies on all of it, and must not rely on anything not listed.
   Its segment descriptor table was found in runtime-services data under
   QEMU's firmware; another firmware may keep it elsewhere. Boot services
   have ended, so boot-services code and data are the system's to take
-  back, but the processor still reads all of it.
+  back, but the processor still reads all of it, and a device the
+  firmware left able to reach memory may still be using it
+  (`docs/kernel.md`, "What the firmware leaves, and what the reset
+  leaves").
   The kernel must not reuse it until it runs on tables of its own and has
   loaded descriptor and interrupt tables of its own. The kernel's
   segments, its stack, the frames of the new tables (the map of physical
@@ -903,17 +908,18 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (13040 measured; 16848 before the kernel's
+stack used by the proof (13136 measured; 16848 before the kernel's
 long-lived records moved out of `kernel_main`'s frame: `docs/kernel.md`,
 "Records that live for the whole run"; 12944 until the ACPI reading kept
-its tables already read). So the usable memory the kernel
+its tables already read; 13040 until `kernel_main` kept the reference
+clock for the NVMe controller's reset). So the usable memory the kernel
 reports is tied to what QEMU was given. A boot that gets as far as the
 kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
 processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
 overrides=5 pic=1 x2nmis=0 listed=... read=... skipped=0 stack=...`:
 what QEMU's q35 machine has, with one processor unless the scenario says
 otherwise, from 1 to 64 tables listed, every one read (six, five without
-the HPET), and from 1 to 24576 bytes of stack used by the reading (13208
+the HPET), and from 1 to 24576 bytes of stack used by the reading (13304
 measured) (`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
 in-use=... bitmap=...` with from the fewest usable pages to every page
@@ -974,6 +980,8 @@ table frames joined that frame too, and 15,472 in the `screen-scroll`
 kernel, 11,456 to 11,488 since all three moved out of it into statics,
 and 11,568 in the `screen-scroll` kernel, 11,536 to 11,568 since the ACPI
 reading keeps its tables already read, and 11,648 in the `screen-scroll`
+kernel, 11,648 to 11,680 since it keeps the reference clock for the
+NVMe controller's reset too, and 11,744 in the `screen-scroll`
 kernel); then the walk of the PCI
 buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
@@ -998,8 +1006,9 @@ functions=5 skipped=0 hosts=0 frames=0 in-use=... stack=...`, no
 function skipped and no other host bridge, with in use exactly the
 `LEAK TEST` line's (the I/O controller's and the HPET's pages, then bus
 0, fit in the table the `DEVICE` line's mapping made) and from 1 to
-32768 bytes of stack (17368 measured; 21272 before those records
-moved); then `BISMUTH KERNEL NVME none: no
+32768 bytes of stack (17464 measured; 21272 before those records
+moved; 17368 until `kernel_main` kept the reference clock for the NVMe
+controller's reset); then `BISMUTH KERNEL NVME none: no
 function of class 01 08 02 among those the PCI walk kept`, the machine
 having no NVMe controller (`docs/kernel.md`, "Reaching a device"); then `BISMUTH KERNEL SCREEN
 width=... height=... format=bgr scale=1 cells=160x50 fb=0x80000000
@@ -1039,7 +1048,7 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to point the table of tables' first entry at 640 KiB, `listed-table-skipped` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`, the ACPI line with one table fewer read and `skipped=1`, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MCFG, `mcfg-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 3: the MCFG at [hex] fails its checksum` (QEMU's XSDT lists it fourth), the ACPI line with one table fewer read and `skipped=1`; then, in place of the walk's lines, `BISMUTH KERNEL PCI NO MCFG: the MCFG at [hex] fails its checksum` and `BISMUTH KERNEL PCI WALK entries=0 buses=0 functions=0 skipped=0 hosts=0 frames=0 in-use=...` with in use the `LEAK TEST` line's; the NVMe none line; the screen line with the frame buffer where bus 0's MiB would have been, at `0xffff808000003000`; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to write a copy of the firmware's MADT with one bit flipped over the FACP, the table the XSDT lists first, `madt-copy-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at [hex] fails its checksum`, the ACPI line with one table fewer read and `skipped=1` and what QEMU's good MADT, listed after it, gives, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
-| The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then, in place of the none line, `BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size=0x4000 version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 ready=1 fatal=0 frames=0 in-use=...`: the first address register sized at 16 KiB, as the monitor gives it, the registers as the capture stored with the NVMe library has them, no table frame and in use the walk's; then the screen line with the frame buffer 16 KiB further on, at `0xffff808000107000`, the same two frames; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then, in place of the none line, `BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size=0x4000 version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 ready=1 fatal=0 frames=0 in-use=...`: the first address register sized at 16 KiB, as the monitor gives it, the registers as the capture stored with the NVMe library has them, no table frame and in use the walk's; then `BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=...us was-master=1 master=0 command=0x3`: found enabled and ready, CC written, disabled and not ready after, no fatal status, the wait from 1 to 7,500,000 us (up to the controller's CAP.TO, which the kernel enforces itself, so a loaded host cannot fail it, and at least the one microsecond a moving clock gives, so a clock that does not move fails it; 60 to 120 us measured across runs), bus mastering found on and left off, the command register then reading I/O and memory decoding only; then the screen line with the frame buffer 16 KiB further on, at `0xffff808000107000`, the same two frames; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a second host bridge in slot 9 rooting bus 0x80 (`-device pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9`), a PCI Express root port on that bus and an NVMe controller over an empty 1 MiB image behind it, `pci-host-bridge` | Started, then the walk's lines: the machine's five and `0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00`, followed by `BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`, and `buses=1 functions=6 skipped=0 hosts=1 frames=0`: QEMU's monitor lists the root port on bus 128 and the controller on bus 129, which the kernel cannot find without the ACPI namespace (`docs/kernel.md`, "Other host bridges"), so the NVMe line is the none line; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to give no ACPI root pointer | Started, then `BISMUTH KERNEL ACPI ERROR: the hand-off gives no root pointer`, and never `BISMUTH KERNEL OK` | 67 |

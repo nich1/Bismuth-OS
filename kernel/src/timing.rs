@@ -1453,7 +1453,7 @@ pub fn timer_error_line(error: TimerError) -> Line {
 }
 
 /// What went wrong with the clock or the timer, in words.
-fn push_timer_reason(line: &mut Line, error: TimerError) {
+pub fn push_timer_reason(line: &mut Line, error: TimerError) {
     match error {
         TimerError::HpetBase(base) => {
             line.push("the HPET's base is zero or unaligned: ")
