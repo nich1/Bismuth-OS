@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-nine scenarios, below, two of which compare a picture of the screen |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-six scenarios, below, two of which compare a picture of the screen |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -34,44 +34,89 @@ the same kernel file on the development machine: its entry point, its
 segments, its size and the checksum of its pages; and from the memory
 QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
-interrupt hardware its ACPI tables describe.
+interrupt hardware its ACPI tables describe, what its interrupt
+controllers read back, and its timer's rate within a tolerance chosen
+from measured runs.
 
-There are thirty-nine scenarios: a good boot, kernel files that are
+There are forty-six scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, a good boot on a machine with no display
+processors and room for four, three with devices added to the machine (an
+NVMe and a USB controller; a USB controller behind a bridge behind a
+root port; a second host bridge with a root port and an NVMe controller
+on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
 two whose screen the test captures and compares (a good boot and a
 fault, below), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
-large enough for its frame tracker's bitmap, and eleven deliberate
-faults, all made on the kernel's own address table, two of them through
-the map of physical memory, one at a lower-half address the firmware had
-mapped and one into the kernel's first device mapping. Three run with 5 GiB,
+large enough for its frame tracker's bitmap, a machine without an HPET
+(the timer is measured against the interval timer), one without an HPET
+or an interval timer, a kernel whose timer never fires, and twelve
+deliberate faults, all made on the kernel's own address table, two of
+them through the map of physical memory, one at a lower-half address the
+firmware had mapped, one into the kernel's first device mapping and one
+with interrupts on. Three run with 5 GiB,
 `large-memory`, `acpi-root-in-hole` and the fault `fault-read-hole`; the
 rest, among them `fault-run-map`, run with 256 MiB. Every scenario whose
 kernel ends normally, and every fault scenario, expects its ACPI line, its
 frame tracker's line, the line for its switch to its own address table,
-the line for its first device mapping, its leak test's line and its
-screen's line, with the frames the tables took held to the tracker's
-counts, and every scenario that reaches the kernel the boot stage's
-display line, whose resolution the screen's line repeats. `docs/boot.md`, "How it is
+the line for its first device mapping and its leak test's line, with the
+frames the tables took held to the tracker's counts, then its interrupt
+controllers' lines and its timer's line: the HPET and the interval timer
+agreeing, the tick count exact, the timer's rate within 5% of QEMU's
+with from 2 to 5 measurements behind it, agreeing or not, and the ticks'
+time held from below to the kernel's own floor of 70% and from above
+only to 2 s, since under QEMU without acceleration how late the ticks
+arrive depends on the host, not the kernel (over twelve boot test runs,
+seven of them with three more QEMU boots and a release build running
+alongside: rate 0.6% below to 5.7% above nominal with the calibration's
+single measurement of then, the highest once past the 5% and failing
+that run under load; 0.12% below to 0.13% above over 210 loaded boots
+with its measurements now; ten ticks from 97 to 159 ms, every
+comparison of the clocks agreeing on its first attempt;
+`docs/kernel.md`, "Calibrating the timer"), then the lines of its walk
+of the PCI buses, one per function QEMU's monitor lists for the machine,
+with the frames the buses' mappings took held to the tracker's counts
+too, then its screen's line, with the frame buffer's place in the device
+area and its table frames worked out from what was mapped there before
+it and held to the tracker's counts as well; and every scenario that
+reaches the kernel expects the boot stage's display line, whose
+resolution the screen's line repeats. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
-fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
-on the development machine and a 5 GiB one about 4 s; the code host's
+fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)
+on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
+
+**What the expected lines depend on.** Most expected lines hold what
+the boot test controls: the kernel file, the memory, the processors and
+the devices it adds. Two things it does not control shape the PCI lines.
+Which functions the machine has, where they are, their IDs, classes,
+header types and which address registers each has, of what kind, come
+from QEMU's machine type, `q35`, and its version (the boot test was
+written against QEMU 11.1.0); those are expected exactly, and a QEMU
+that changes its machine's devices fails them. The addresses in the
+address registers are placed by the firmware, so another firmware build,
+or another processor address width that makes it place 64-bit windows
+elsewhere, moves them; those are expected as any address (`[hex]`), in
+every function line of every scenario. None of the registers listed is
+at an address the machine fixes. The MCFG entry's base and buses on the
+`ECAM` line are what the firmware wrote into the table and are still
+expected exactly (`0xe0000000`, buses 00 to ff, which QEMU's firmware
+has used for this machine); a firmware that moves its window fails that
+line, and only that line, in each scenario that walks.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
-the local interrupt controller, failed its leak test, or reported a
-fault; 35 means the boot stage reported a failure. All come from the
+the local interrupt controller, failed its leak test, could not set up
+its interrupt controllers, measure its timer or get its ticks, could not
+walk the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
@@ -101,7 +146,10 @@ for a person to look at.
 
 The test then renders, on the development machine, everything the kernel
 printed on the serial port from `BISMUTH KERNEL TABLES OK` on, carriage
-returns taken out, with the `display` library, in QEMU's mode (1280 by
+returns taken out and what came before the `SCREEN` line cut as the
+kernel cuts its early text (`as_drawn`, through the kernel's own
+`screen::Early`: none is cut today, the `SCREEN` line's `lost=0` holds
+that), with the `display` library, in QEMU's mode (1280 by
 800, blue-green-red), at the scale and in the colours
 `kernel/src/screen.rs` picks (it is compiled into `xtask` for that), on a
 cleared console, and compares the two pictures over every pixel of the
@@ -131,6 +179,13 @@ The screen comparison did not change with the line buffer (the mirror
 now draws a line only once it is whole on the serial port): the kernel's
 lines all end in a newline before the capture, so the same text reaches
 the console, and both `screen` and `screen-fault` compared equal.
+
+Nor did it change when the timer's and the PCI walk's lines came before
+the screen: a normal boot then draws 23 lines from the tables' line on,
+1,970 bytes replayed from before the screen was ready and none lost, the
+longest 152 characters, so on the 160 by 50 cells nothing wraps or
+scrolls (`screen-fault` adds its `FAULT` line, still well inside the 50
+rows). Both compared equal, `screen` in 3.3 s and `screen-fault` in 3.2 s.
 
 ## The kernel file
 

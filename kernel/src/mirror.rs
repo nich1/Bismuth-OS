@@ -30,7 +30,7 @@ use crate::space::{self, DeviceArea, DeviceError};
 use crate::{Memory, cpu, device, serial};
 
 /// Where whole lines go besides the serial port. There is one, in a
-/// static, so its size is its largest variant's whatever it holds: 2 KiB
+/// static, so its size is its largest variant's whatever it holds: 4 KiB
 /// of the kernel's writable data.
 #[allow(clippy::large_enum_variant)]
 enum State {
@@ -43,7 +43,7 @@ enum State {
 }
 
 /// The line being collected and where whole lines go: 512 bytes and the
-/// state's 2 KiB.
+/// state's 4 KiB.
 struct Mirror {
     line: Line,
     state: State,

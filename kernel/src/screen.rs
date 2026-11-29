@@ -158,9 +158,13 @@ pub fn table_frames(area_start: u64, start: u64, length: u64) -> u64 {
 }
 
 /// How many bytes printed before the screen was ready are kept, to be
-/// drawn once it is: the kernel's lines up to the screen's take about
-/// 900.
-pub const EARLY_BYTES: usize = 2048;
+/// drawn once it is: the kernel's lines up to the screen's, from the
+/// tables' line through the timer's and the PCI walk's, took 1,970 under
+/// QEMU's default machine, 1,998 with 5 GiB and up to 2,348 with the boot
+/// test's added devices (a line per function found), past the 2 KiB this
+/// buffer had before the walk came first; 4 KiB holds about twice a normal
+/// boot's.
+pub const EARLY_BYTES: usize = 4096;
 
 /// What was printed before the screen was ready: the first
 /// [`EARLY_BYTES`] bytes, and how many more there were, which are not
@@ -227,9 +231,10 @@ impl Early {
 }
 
 /// How many bytes of a line the screen collects before it draws them: the
-/// kernel's longest line on this branch is the `SCREEN` line, 151 bytes
-/// with QEMU's 5 GiB figures, and lines of about 250 bytes exist on other
-/// branches; 512 leaves room for those with their numbers at their widest.
+/// kernel's longest line under QEMU is the `SCREEN` line, 152 bytes with
+/// the 5 GiB figures, and its line type holds up to 256 bytes
+/// (`acpi::Line`); 512 leaves room for those with their numbers at their
+/// widest.
 pub const LINE_BYTES: usize = 512;
 
 /// The line being printed, collected until it is whole so that it is drawn
@@ -771,8 +776,8 @@ mod tests {
         early.push("aé");
         assert!(early.text().ends_with("xa"));
         assert_eq!(early.counts(), (EARLY_BYTES as u64 - 1, 2));
-        // The documented 2 KiB.
-        assert_eq!(EARLY_BYTES, 2048);
+        // The documented 4 KiB.
+        assert_eq!(EARLY_BYTES, 4096);
     }
 
     fn replayed(early: &Early) -> String {

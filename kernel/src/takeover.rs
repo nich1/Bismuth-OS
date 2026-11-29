@@ -225,8 +225,10 @@ fn take_over() -> Result<(), Failure> {
     // stays in place. `ltr` needs the new GDT loaded; `lidt` comes last, so
     // that every gate's code selector and stack are in force when an
     // exception can first use them. Each gate leads to a stub in
-    // `vectors`, which is safe to enter from any instruction because it
-    // never returns.
+    // `vectors`, which is safe to enter from any instruction: the fault
+    // stubs never return, and the two returning ones (the timer's and the
+    // spurious interrupt's) save and restore everything they change and
+    // touch only atomics and the end-of-interrupt register.
     unsafe {
         load::load_gdt(&gdt);
         load::load_code_segment(code.value());

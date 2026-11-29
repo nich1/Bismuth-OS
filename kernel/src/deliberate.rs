@@ -2,9 +2,13 @@
 //! features on, the kernel makes that fault once its tables are loaded, it
 //! has read the hand-off structure, checked the map of physical memory,
 //! read the ACPI tables, set up its free memory, switched to its own
-//! address table and mapped the local interrupt controller, so every fault
-//! is taken on the kernel's own table, and the test checks the kernel's own
-//! report of it. Each one that
+//! address table, mapped the local interrupt controller, run its leak
+//! test, set up the interrupt controllers and let its timer tick (printing
+//! the `TIMER` line) and walked the PCI buses, so every fault is taken on the kernel's own table
+//! with the controllers set up, and the test checks the kernel's own
+//! report of it. Interrupts are off again for every fault but
+//! `fault-interrupts-on`'s, which the kernel takes with the timer left
+//! running and interrupts on, once a tick has arrived. Each one that
 //! is about a page's permissions shows the processor enforcing what the
 //! boot stage mapped. With no such feature on, [`make_if_asked`] does
 //! nothing.
@@ -125,12 +129,35 @@ pub fn make_if_asked(targets: &Targets) {
     if cfg!(feature = "fault-stack-overflow") {
         black_box(overflow(0));
     }
-    if cfg!(feature = "fault-last-vector") {
-        // SAFETY: `int 255` enters the last gate, a kernel stub that reports
-        // and never returns.
-        unsafe { asm!("int 255", options(nomem)) }
+    if cfg!(feature = "fault-unowned-vector") {
+        // SAFETY: `int 254` enters the gate of the last vector nobody owns
+        // (255 is the spurious interrupt's, which returns), a kernel stub
+        // that reports and never returns.
+        unsafe { asm!("int 254", options(nomem)) }
+    }
+    if cfg!(feature = "fault-interrupts-on") {
+        // The kernel left the periodic timer running and interrupts on
+        // (`controllers::leave_running`). Wait, a counted loop, for one more
+        // tick, so the fault below is surely taken with interrupts on and
+        // ticks arriving; without one, no fault is made and the kernel's
+        // normal end fails the test.
+        let before = crate::vectors::ticks();
+        for _ in 0..TICK_SPINS {
+            if crate::vectors::ticks() != before {
+                // SAFETY: `ud2` raises #UD, whose stub reports and never
+                // returns; a timer interrupt may arrive just before it and
+                // returns to it.
+                unsafe { asm!("ud2", options(nomem, nostack)) }
+            }
+            core::hint::spin_loop();
+        }
     }
 }
+
+/// How many turns the `fault-interrupts-on` kernel waits for a tick: each
+/// is an atomic load and a `pause`, so this is far longer than the 10 ms
+/// between ticks, and still ends.
+const TICK_SPINS: u64 = 200_000_000;
 
 /// Calls itself until the stack runs into its guard page, with a buffer in
 /// each call so that takes a few hundred calls, not thousands.

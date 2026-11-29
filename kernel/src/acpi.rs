@@ -47,16 +47,21 @@ pub enum Name {
     Listed,
     /// The interrupt controller table.
     Madt,
+    /// The table of PCI Express configuration space (PCI Firmware
+    /// Specification, "MCFG Table Description").
+    Mcfg,
 }
 
 impl Name {
-    fn text(self) -> &'static str {
+    /// How a line names it.
+    pub fn text(self) -> &'static str {
         match self {
             Name::RootPointer => "root pointer",
             Name::Rsdt => "RSDT",
             Name::Xsdt => "XSDT",
             Name::Listed => "table",
             Name::Madt => "MADT",
+            Name::Mcfg => "MCFG",
         }
     }
 }
@@ -250,8 +255,65 @@ pub fn summarize(madt: &Madt) -> Summary {
 /// how many bytes the whole table takes, then exactly that many, which go
 /// to the reader; the root pointer in up to three, as
 /// [`Rsdp::length`] asks. The first table the table of tables lists with
-/// the MADT's signature is the MADT.
+/// the MADT's signature is the MADT. The kernel calls [`read_tables`],
+/// which this is the summary of; the tests call this.
+#[cfg(test)]
 pub fn read<M: Memory>(handoff: &Handoff, memory: &M) -> Result<Summary, AcpiError> {
+    read_tables(handoff, memory).map(|tables| tables.summary)
+}
+
+/// The HPET table's signature (IA-PC HPET Specification 1.0a, section
+/// 3.2.4).
+const HPET_SIGNATURE: [u8; 4] = *b"HPET";
+
+/// What the kernel keeps of the ACPI tables: the MADT's summary, the MADT
+/// itself, and the HPET table's address and bytes if one is listed.
+#[derive(Debug, Clone, Copy)]
+pub struct Tables<'a> {
+    /// What [`summarize`] counts.
+    pub summary: Summary,
+    /// The MADT, checked.
+    pub madt: Madt<'a>,
+    /// The first HPET table listed, its physical address and its bytes,
+    /// exactly its stated length; the `bismuth-timers` library reads it.
+    pub hpet: Option<(u64, &'a [u8])>,
+}
+
+/// As [`read`], but every listed table's header is read, past the MADT
+/// too, so that the first HPET table is found wherever it is listed; the
+/// MADT and the HPET table are read whole. A listed table that may not be
+/// read stops the reading, wherever it is listed.
+pub fn read_tables<'m, M: Memory>(
+    handoff: &Handoff,
+    memory: &'m M,
+) -> Result<Tables<'m>, AcpiError> {
+    let (name, list_at, list) = table_list(handoff, memory)?;
+    let mut madt = None;
+    let mut hpet = None;
+    for address in list.addresses() {
+        let signature = header(memory, Name::Listed, address)?.signature;
+        if signature == MADT_SIGNATURE && madt.is_none() {
+            let read = Madt::read(table(memory, Name::Madt, address)?)
+                .map_err(|error| table_error(Name::Madt, address, error))?;
+            madt = Some(read);
+        } else if signature == HPET_SIGNATURE && hpet.is_none() {
+            hpet = Some((address, table(memory, Name::Listed, address)?));
+        }
+    }
+    let madt = madt.ok_or(AcpiError::NoMadt { name, at: list_at })?;
+    Ok(Tables {
+        summary: summarize(&madt),
+        madt,
+        hpet,
+    })
+}
+
+/// The table of tables the root pointer `handoff` names leads to: which
+/// one, its physical address, and the table read and checked.
+fn table_list<'m, M: Memory>(
+    handoff: &Handoff,
+    memory: &'m M,
+) -> Result<(Name, u64, TableList<'m>), AcpiError> {
     let at = handoff.acpi_root().ok_or(AcpiError::NoRoot)?;
     let rsdp = root_pointer(memory, at)?;
     let (name, list_at) = match rsdp.root() {
@@ -264,14 +326,30 @@ pub fn read<M: Memory>(handoff: &Handoff, memory: &M) -> Result<Summary, AcpiErr
     if list.is_extended() != (name == Name::Xsdt) {
         return Err(table_error(name, list_at, TableError::BadSignature));
     }
+    Ok((name, list_at, list))
+}
+
+/// The first table with `signature` that the table of tables lists, read
+/// whole (exactly its stated length) and named `name` if that fails, with
+/// its physical address; `None` if none is listed. The same reads as
+/// [`read_tables`] begins with, in the same order: the root pointer, the
+/// table of tables, then each listed table's header, but only until one
+/// has the signature, so a listed table that may not be read before it
+/// stops the search. The bytes are not checked beyond the header: the
+/// caller's reader checks the table.
+pub fn find<'m, M: Memory>(
+    handoff: &Handoff,
+    memory: &'m M,
+    signature: [u8; 4],
+    name: Name,
+) -> Result<Option<(u64, &'m [u8])>, AcpiError> {
+    let (_, _, list) = table_list(handoff, memory)?;
     for address in list.addresses() {
-        if header(memory, Name::Listed, address)?.signature == MADT_SIGNATURE {
-            let madt = Madt::read(table(memory, Name::Madt, address)?)
-                .map_err(|error| table_error(Name::Madt, address, error))?;
-            return Ok(summarize(&madt));
+        if header(memory, Name::Listed, address)?.signature == signature {
+            return Ok(Some((address, table(memory, name, address)?)));
         }
     }
-    Err(AcpiError::NoMadt { name, at: list_at })
+    Ok(None)
 }
 
 /// The root pointer at `at`: 20 bytes, then as many as [`Rsdp::length`]
@@ -322,8 +400,11 @@ pub struct Line {
 }
 
 impl Line {
-    /// The most bytes a line holds, more than the longest the kernel makes.
-    pub const CAPACITY: usize = 160;
+    /// The most bytes a line holds, more than the longest the kernel makes:
+    /// a PCI function's line with six prefetchable memory registers of a
+    /// reserved width takes 224, the most any line of the walk can
+    /// (`kernel/src/pci.rs`, `the_longest_line_the_walk_makes_fits`).
+    pub const CAPACITY: usize = 256;
 
     /// A line that starts with `start`.
     pub fn new(start: &str) -> Line {
@@ -413,10 +494,17 @@ pub fn summary_line(summary: &Summary) -> Line {
 /// `BISMUTH KERNEL ACPI ERROR: ` and what went wrong.
 pub fn error_line(error: &AcpiError) -> Line {
     let mut line = Line::new("BISMUTH KERNEL ACPI ERROR: ");
+    push_reason(&mut line, error);
+    line
+}
+
+/// Adds what went wrong to `line`, as [`error_line`] words it after its
+/// start.
+pub fn push_reason(line: &mut Line, error: &AcpiError) {
     let (name, at) = match *error {
         AcpiError::NoRoot => {
             line.push("the hand-off gives no root pointer");
-            return line;
+            return;
         }
         AcpiError::Refused { name, at, .. }
         | AcpiError::Table { name, at, .. }
@@ -459,7 +547,6 @@ pub fn error_line(error: &AcpiError) -> Line {
         }
         AcpiError::NoRoot => {}
     }
-    line
 }
 
 #[cfg(test)]
@@ -667,6 +754,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_hpet_table_is_kept_with_the_madt() {
+        let bytes = handoff_bytes(Some(ROOT));
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured {
+            handoff,
+            image: tables(),
+        };
+        let tables = read_tables(&memory.handoff, &memory).expect("read");
+        assert_eq!(tables.summary, QEMU);
+        assert_eq!(tables.madt.table().signature(), *b"APIC");
+        // Listed after the MADT, so the reading goes on past it.
+        let (at, hpet) = tables.hpet.expect("QEMU lists an HPET");
+        assert_eq!(at, 0x0F77_7000);
+        let read = bismuth_timers::hpet::Description::read(hpet).expect("an HPET table");
+        assert_eq!(read.base(), 0xFED0_0000);
+        // Without it, none is kept and the MADT still is.
+        let mut image = super::tests::tables();
+        let start = (0x0F77_7000 - IMAGE) as usize;
+        image[start..start + 4].copy_from_slice(b"XXXX");
+        let memory = Captured {
+            handoff: Handoff::read(&bytes).expect("readable"),
+            image,
+        };
+        let tables = read_tables(&memory.handoff, &memory).expect("read");
+        assert!(tables.hpet.is_none());
+        assert_eq!(tables.summary, QEMU);
+    }
+
     /// Sets the byte at `at` of the table at `table` in `image` so that the
     /// table's `length` bytes sum to zero.
     fn fix(image: &mut [u8], table: u64, length: usize, at: usize) {
@@ -848,6 +964,78 @@ mod tests {
             Err(AcpiError::NoMadt {
                 name: Name::Xsdt,
                 at: XSDT
+            })
+        );
+    }
+
+    /// Where QEMU's MCFG lies (`acpi/tests/data/qemu-q35.md`), the fourth
+    /// table the XSDT lists, after the FACP, the MADT and the HPET.
+    const MCFG: u64 = 0x0F77_6000;
+
+    fn find_with(root: Option<u64>, image: Vec<u8>, signature: [u8; 4]) -> FoundTable {
+        let bytes = handoff_bytes(root);
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured { handoff, image };
+        find(&memory.handoff, &memory, signature, Name::Mcfg)
+            .map(|found| found.map(|(at, bytes)| (at, bytes.to_vec())))
+    }
+
+    type FoundTable = Result<Option<(u64, Vec<u8>)>, AcpiError>;
+
+    #[test]
+    fn the_mcfg_is_found_whole_after_the_tables_listed_before_it() {
+        let (at, bytes) = find_with(Some(ROOT), tables(), *b"MCFG")
+            .expect("read")
+            .expect("listed");
+        assert_eq!(at, MCFG);
+        // Its stated length, exactly, from its own header.
+        assert_eq!(bytes.len(), 60);
+        assert_eq!(&bytes[..4], b"MCFG");
+        // Through the RSDT the same: the revision 0 root pointer.
+        let mut image = tables();
+        let mut rsdp = [0u8; 20];
+        rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[16..20].copy_from_slice(&(RSDT as u32).to_le_bytes());
+        put(&mut image, 0x0F77_E000, &rsdp);
+        fix(&mut image, 0x0F77_E000, 20, 8);
+        let found = find_with(Some(0x0F77_E000), image, *b"MCFG").expect("read");
+        assert_eq!(found.map(|(at, _)| at), Some(MCFG));
+    }
+
+    #[test]
+    fn a_table_not_listed_is_none_not_an_error() {
+        assert_eq!(find_with(Some(ROOT), tables(), *b"XXXX"), Ok(None));
+        // The MCFG's signature changed: the XSDT lists none.
+        let mut image = tables();
+        put(&mut image, MCFG + 3, b"X");
+        assert_eq!(find_with(Some(ROOT), image, *b"MCFG"), Ok(None));
+    }
+
+    #[test]
+    fn the_search_for_a_table_stops_at_what_may_not_be_read() {
+        assert_eq!(find_with(None, tables(), *b"MCFG"), Err(AcpiError::NoRoot));
+        // The HPET, listed before the MCFG, moved to usable memory.
+        let mut image = tables();
+        put(&mut image, XSDT + 52, &0x1000u64.to_le_bytes());
+        fix(&mut image, XSDT, 84, 9);
+        assert_eq!(
+            find_with(Some(ROOT), image, *b"MCFG"),
+            Err(AcpiError::Refused {
+                name: Name::Listed,
+                at: 0x1000,
+                refusal: Refusal::NotAcpi
+            })
+        );
+        // The MCFG's own length running out of ACPI memory: named as the
+        // MCFG, refused before the whole is read.
+        let mut image = tables();
+        put(&mut image, MCFG + 4, &0x10_0000u32.to_le_bytes());
+        assert_eq!(
+            find_with(Some(ROOT), image, *b"MCFG"),
+            Err(AcpiError::Refused {
+                name: Name::Mcfg,
+                at: MCFG,
+                refusal: Refusal::NotAcpi
             })
         );
     }
