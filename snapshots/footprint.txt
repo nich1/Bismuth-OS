@@ -1,6 +1,6 @@
 boot image bytes: 217600
-kernel file bytes: 512541
-kernel loaded pages: 150
+kernel file bytes: 517405
+kernel loaded pages: 152
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -90,7 +90,7 @@ unsafe blocks in boot/src/display.rs: 0
 unsafe blocks in boot/src/handoff.rs: 0
 unsafe blocks in boot/src/leave.rs: 0
 unsafe blocks in boot/src/load.rs: 0
-unsafe blocks in boot/src/main.rs: 15
+unsafe blocks in boot/src/main.rs: 20
 unsafe blocks in boot/src/map.rs: 5
 unsafe blocks in boot/src/memory.rs: 6
 unsafe blocks in boot/src/physical.rs: 0
@@ -248,7 +248,7 @@ unsafe fn declarations in boot/src/display.rs: 0
 unsafe fn declarations in boot/src/handoff.rs: 0
 unsafe fn declarations in boot/src/leave.rs: 0
 unsafe fn declarations in boot/src/load.rs: 0
-unsafe fn declarations in boot/src/main.rs: 5
+unsafe fn declarations in boot/src/main.rs: 6
 unsafe fn declarations in boot/src/map.rs: 0
 unsafe fn declarations in boot/src/memory.rs: 3
 unsafe fn declarations in boot/src/physical.rs: 0

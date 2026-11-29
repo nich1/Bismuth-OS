@@ -9,6 +9,7 @@
 //! configuration space again ([`config`]; `docs/kernel.md`, "Reaching a
 //! device").
 
+use crate::acpi::Optional;
 use crate::found::{self, Kept};
 use crate::lend::LendOnce;
 use crate::pci::{self, Event, Location, Mapped, PciError};
@@ -27,21 +28,21 @@ pub fn kept() -> Option<&'static mut Kept<device::Registers>> {
     KEPT.take()
 }
 
-/// Reads the MCFG the ACPI reading kept (`found`: its address and bytes),
-/// prints a line per entry, walks the buses, printing a line per function
-/// found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames the
-/// tracker has in use after it, keeping in `kept` the functions found and
-/// followed and every bus's mapping, up to its bounds (past them,
-/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG prints
-/// [`pci::NO_MCFG`], and one the reader refuses [`pci::no_mcfg_line`]: the
-/// kernel does without the buses, keeps nothing in `kept`, and prints the
-/// walk's line with nothing walked. On a failure of the walk prints its
-/// error line and stops.
+/// Takes the MCFG the ACPI reading kept (`found`, already accepted by its
+/// reader), prints a line per entry, walks the buses, printing a line per
+/// function found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames
+/// the tracker has in use after it, keeping in `kept` the functions found
+/// and followed and every bus's mapping, up to its bounds (past them,
+/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG listed prints
+/// [`pci::NO_MCFG`], and every one listed refused [`pci::no_mcfg_line`]
+/// with the last one's reason: the kernel does without the buses, keeps
+/// nothing in `kept`, and prints the walk's line with nothing walked. On a
+/// failure of the walk prints its error line and stops.
 pub fn walk_buses(
     memory: &mut Memory,
     root: u64,
     area: &mut DeviceArea,
-    found: Option<(u64, &[u8])>,
+    found: &Optional<bismuth_pci::Mcfg>,
     physical: &Physical,
     kept: &mut Kept<device::Registers>,
     serial: &serial::Com1,
@@ -52,18 +53,17 @@ pub fn walk_buses(
         crate::print_line(serial, &pci::error_line(&error));
         crate::stop_failed()
     };
-    let mcfg = found.map(|(at, bytes)| (at, bismuth_pci::Mcfg::read(bytes)));
-    let walked = match mcfg {
-        None => {
+    let walked = match found {
+        Optional::Unlisted => {
             serial.write_str(pci::NO_MCFG);
             serial.write_str("\n");
             pci::Walked::default()
         }
-        Some((at, Err(error))) => {
-            crate::print_line(serial, &pci::no_mcfg_line(at, error));
+        Optional::Refused(error) => {
+            crate::print_line(serial, &pci::no_mcfg_line(error));
             pci::Walked::default()
         }
-        Some((_, Ok(mcfg))) => {
+        Optional::Accepted(mcfg) => {
             for entry in mcfg.allocations() {
                 crate::print_line(serial, &pci::entry_line(&entry));
             }
@@ -75,7 +75,7 @@ pub fn walk_buses(
                 physical,
                 buses,
             };
-            pci::walk(&mcfg, &mut space, |event| {
+            pci::walk(mcfg, &mut space, |event| {
                 crate::print_line(serial, &pci::event_line(&event));
                 if let Event::Function(function) = event {
                     functions.add(function);
