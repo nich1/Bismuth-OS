@@ -130,10 +130,10 @@ The boot stage then does eight things:
    prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093 stack=13136` (QEMU with 256 MiB), reads the ACPI tables
+   frame=65093 stack=...` (QEMU with 256 MiB), reads the ACPI tables
    through the map and prints `BISMUTH KERNEL ACPI processors=1 more=0
    lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1
-   x2nmis=0 listed=6 read=6 skipped=0 stack=13304` (`docs/kernel.md`, "The ACPI
+   x2nmis=0 listed=6 read=6 skipped=0 stack=...` (`docs/kernel.md`, "The ACPI
    tables"), after a `BISMUTH KERNEL ACPI SKIPPED ...` line for each table
    it could not read and does without, sets up its frame tracker in
    usable memory and prints `BISMUTH KERNEL FRAMES covered=64838 held=160
@@ -157,14 +157,14 @@ The boot stage then does eight things:
    pit=10015238ns`, calibrates its timer, lets it tick and prints
    `BISMUTH KERNEL TIMER clock=hpet lapic=62500431 measured=3 wide=1
    agreed=1 divide=16 asked=100 count=625004 ticks=10 elapsed=100080us
-   stack=11648` (`docs/kernel.md`, "The interrupt controllers" and
+   stack=...` (`docs/kernel.md`, "The interrupt controllers" and
    "Calibrating the timer"), finds the MCFG
    among the ACPI tables, prints `BISMUTH KERNEL PCI ECAM segment=0000
    base=0xe0000000 buses=00-ff`, walks the PCI buses, printing one line
    per function such as `BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086
    device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040
    bar5=m32:0x81010000`, and prints `BISMUTH KERNEL PCI WALK entries=1
-   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17464`
+   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=...`
    (`docs/kernel.md`, "The PCI buses"), looks among the functions it kept
    for an NVMe controller and, finding none on QEMU's default machine,
    prints `BISMUTH KERNEL NVME none: no function of class 01 08 02 among
@@ -176,7 +176,7 @@ The boot stage then does eight things:
    buffer, clears the screen, draws the lines it printed so far and from
    then on draws every line there too, and prints `BISMUTH KERNEL SCREEN
    width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000
-   at=0xffff808000103000 frames=2 in-use=11 replayed=2103 lost=0`
+   at=0xffff808000103000 frames=2 in-use=11 replayed=... lost=0`
    (`docs/kernel.md`, "The screen"), then `BISMUTH KERNEL OK` on the
    serial port and the screen, and stops.
 
@@ -874,8 +874,8 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The fifty scenarios: the thirty-eight in the table below (one row
-each), then the twelve fault scenarios described after it. "Started" stands for the lines
+There are fifty scenarios: the thirty-eight rows of the table below,
+then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
 `BISMUTH KERNEL COPIED segments=... pages=... sum=...`, matching the pages
@@ -908,19 +908,17 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (13136 measured; 16848 before the kernel's
-long-lived records moved out of `kernel_main`'s frame: `docs/kernel.md`,
-"Records that live for the whole run"; 12944 until the ACPI reading kept
-its tables already read; 13040 until `kernel_main` kept the reference
-clock for the NVMe controller's reset). So the usable memory the kernel
+stack used by the proof (each scenario's figure is in
+`snapshots/stack.txt`, as are the other three below: `docs/testing.md`,
+"Stack figures"). So the usable memory the kernel
 reports is tied to what QEMU was given. A boot that gets as far as the
 kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
 processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
 overrides=5 pic=1 x2nmis=0 listed=... read=... skipped=0 stack=...`:
 what QEMU's q35 machine has, with one processor unless the scenario says
 otherwise, from 1 to 64 tables listed, every one read (six, five without
-the HPET), and from 1 to 24576 bytes of stack used by the reading (13304
-measured) (`docs/kernel.md`, "The ACPI tables"),
+the HPET), and from 1 to 24576 bytes of stack used by the reading
+(`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
 in-use=... bitmap=...` with from the fewest usable pages to every page
 below the reach covered, from 0 to 256 pages held back below 1 MiB, as
@@ -969,20 +967,7 @@ periodic count the same range over 100, exactly 10 ticks, from 70,000 to
 above only loosely, since under QEMU without acceleration their time
 depends on the host: 91,502 to 184,034 µs seen over the same boots, not
 a bound), and from 1 to 16,384 bytes
-of stack (8,928 to 9,056 seen with one measurement, 9,632 to 9,664
-with several, 10,400 to 10,432 since the PCI walk joined the kernel,
-10,656 to 10,688 since the screen did, 11,408 to 11,440 since the ACPI
-reading came to keep the MCFG and skip the tables it cannot read, which
-grew `kernel_main`'s frame, 14,576 to 14,608 since the walk keeps what
-it found in `kernel_main`'s frame (14,688 in the `screen-scroll`
-kernel), 15,360 to 15,392 since the records of device mappings and
-table frames joined that frame too, and 15,472 in the `screen-scroll`
-kernel, 11,456 to 11,488 since all three moved out of it into statics,
-and 11,568 in the `screen-scroll` kernel, 11,536 to 11,568 since the ACPI
-reading keeps its tables already read, and 11,648 in the `screen-scroll`
-kernel, 11,648 to 11,680 since it keeps the reference clock for the
-NVMe controller's reset too, and 11,744 in the `screen-scroll`
-kernel); then the walk of the PCI
+of stack; then the walk of the PCI
 buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
 QEMU's one MCFG entry; one line for each of the five functions QEMU's
@@ -1006,9 +991,7 @@ functions=5 skipped=0 hosts=0 frames=0 in-use=... stack=...`, no
 function skipped and no other host bridge, with in use exactly the
 `LEAK TEST` line's (the I/O controller's and the HPET's pages, then bus
 0, fit in the table the `DEVICE` line's mapping made) and from 1 to
-32768 bytes of stack (17464 measured; 21272 before those records
-moved; 17368 until `kernel_main` kept the reference clock for the NVMe
-controller's reset); then `BISMUTH KERNEL NVME none: no
+32768 bytes of stack; then `BISMUTH KERNEL NVME none: no
 function of class 01 08 02 among those the PCI walk kept`, the machine
 having no NVMe controller (`docs/kernel.md`, "Reaching a device"); then `BISMUTH KERNEL SCREEN
 width=... height=... format=bgr scale=1 cells=160x50 fb=0x80000000
@@ -1019,7 +1002,7 @@ bus 0's MiB, the two table frames that place calls for
 (`screen::table_frames`: the 1000 pages reach from the first last-level
 table, which the earlier mappings share, through a second into a third),
 in use the walk's pages plus those two, and from 1 to 4096 bytes drawn
-from before the screen was ready (2103 measured), none lost
+from before the screen was ready, none lost
 (`docs/kernel.md`, "The screen"). Without an HPET the screen goes a page
 sooner, at `0xffff808000102000`, with the same two frames; behind the
 `pci-bridge` scenario's three buses at `0xffff808000303000`, again two
@@ -1068,7 +1051,7 @@ frames, in use one more for the walk's.
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
 OK`, which the kernel prints once it has loaded its own tables, right after
-the `JUMP` line and before it reads the hand-off structure. Twelve more
+the `JUMP` line and before it reads the hand-off structure. The fault
 scenarios, one per deliberate fault, follow these: each is started up to
 the kernel's timer line and its walk of the PCI buses, after its switch
 to its own address table,

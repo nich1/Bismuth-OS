@@ -1,0 +1,68 @@
+PHYSICAL MAP stack: 13136
+PHYSICAL MAP stack in fault-read-hole: 13152
+PHYSICAL MAP stack in screen-scroll: 13232
+PHYSICAL MAP stack deepest: 13232 in screen-scroll; 11344 under the bound of 24576
+ACPI stack: 13304
+ACPI stack in fault-read-hole: 13320
+ACPI stack in screen-scroll: 13400
+ACPI stack deepest: 13400 in screen-scroll; 11176 under the bound of 24576
+TIMER stack: 11648
+TIMER stack in fault-interrupts-on: 11680
+TIMER stack in fault-read-hole: 11664
+TIMER stack in screen-scroll: 11744
+TIMER stack deepest: 11744 in screen-scroll; 4640 under the bound of 16384
+PCI WALK stack: 17464
+PCI WALK stack in fault-read-hole: 17480
+PCI WALK stack in mcfg-refused: 6680
+PCI WALK stack in screen-scroll: 17560
+PCI WALK stack deepest: 17560 in screen-scroll; 15208 under the bound of 32768
+scenario acpi-root-in-hole: PHYSICAL MAP
+scenario acpi-root-past-reach: PHYSICAL MAP
+scenario acpi-root-unlisted: PHYSICAL MAP
+scenario bad-signature: none
+scenario damaged-handoff: none
+scenario damaged-madt: PHYSICAL MAP
+scenario damaged-physical-map: none
+scenario empty: none
+scenario entry-not-code: none
+scenario fault-divide: all
+scenario fault-guard-page: all
+scenario fault-interrupts-on: all
+scenario fault-invalid-opcode: all
+scenario fault-read-hole: all
+scenario fault-read-lower: all
+scenario fault-run-data: all
+scenario fault-run-device: all
+scenario fault-run-map: all
+scenario fault-stack-overflow: all
+scenario fault-unowned-vector: all
+scenario fault-write-read-only: all
+scenario frames-no-room: PHYSICAL MAP, ACPI
+scenario kernel-panic: none
+scenario large-memory: all
+scenario linked-low: none
+scenario listed-table-skipped: all
+scenario long-segment: all
+scenario madt-copy-refused: all
+scenario mcfg-refused: all
+scenario missing: none
+scenario moved-physical-map: none
+scenario no-acpi-root: PHYSICAL MAP
+scenario no-clock: PHYSICAL MAP, ACPI
+scenario no-display: all
+scenario no-execute: none
+scenario no-hpet: all
+scenario normal: all
+scenario pci-bridge: all
+scenario pci-devices: all
+scenario pci-host-bridge: all
+scenario processors: all
+scenario ramfb: all
+scenario screen: all
+scenario screen-fault: all
+scenario screen-scroll: all
+scenario shared-page: none
+scenario timer-masked: PHYSICAL MAP, ACPI
+scenario too-large: none
+scenario top-page: none
+scenario truncated: none
