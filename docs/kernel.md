@@ -9,8 +9,8 @@ processor takes a fault, how the kernel reaches physical memory and proves
 the map it does that through, how it reads the ACPI tables through it,
 how it tracks its free memory and tests that for leaks, how it moves onto
 an address table of its own, what lies where in its half of the address
-range, how it maps device memory, and what the fault scenarios in the
-boot test show.
+range, how it maps device memory, how it prints on the screen, and what
+the fault scenarios in the boot test show.
 
 ## The three tables
 
@@ -762,8 +762,9 @@ block and the copy of the regions are reached through the map with
 switch keeps entry 256, and with it every address of the map, exactly
 where it was: one of the 35 addresses compared is the block's. The
 device mapping comes next, under the new table, then the leak test, so
-its counts include the table frames, then the deliberate faults, so they
-run on the kernel's own table.
+its counts include the table frames, then the screen (below), then the
+deliberate faults, so they run on the kernel's own table and their
+reports reach the screen.
 
 **The kernel's tables in memory.** The `paging` library asks for a table
 as `&mut [u64; 512]`. `physical::OwnTables` gives it frames from the
@@ -901,6 +902,166 @@ same memory with two types; vol. 2B for `SGDT`, `SIDT` and `RDMSR`; vol.
 4 for `IA32_PAT`'s number, 277h; and vol. 3A, "Local APIC Version
 Register" and "Local APIC Register Address Map" for the controller.
 
+## The screen
+
+Once its leak test is done, the kernel prints on the screen too, through
+the frame buffer the firmware set up: the memory whose bytes are the
+pixels. The boot stage found it and the mode it is in (`docs/boot.md`,
+"The display"), and the hand-off structure carries both
+(`docs/handoff.md`, version 1.3). The decisions are in
+`kernel/src/screen.rs`, which has no hardware code and is tested through
+`xtask`; the console and the mapping are in `kernel/src/mirror.rs`; the
+drawing is the `bismuth-display` library's.
+
+**The mode.** The kernel reads the mode's 36 bytes with the library and
+checks it against the frame buffer's size (`ModeInformation::layout`): it
+draws only into a mode with a frame buffer, a known pixel format, a
+non-zero size, lines at least as long as the width, masks (in the
+bit-mask format) that are non-empty, apart, each one run of bits and
+covering all 32 bits between them, and a frame buffer at least as large
+as the mode needs. QEMU's mode is 1280 by 800, blue-green-red, 1280
+pixels a line, a frame buffer of exactly 4,096,000 bytes at `0x80000000`:
+what the library expected, its verifier's blue-green-red included, and
+what QEMU says of its device (`docs/boot.md`, "The display").
+
+**The mapping.** The frame buffer is device memory, not in the map of
+physical memory, so it gets a mapping of its own with `device::map`,
+exactly the bytes the mode needs (QEMU's device has 16 MiB; the mode uses
+4,096,000 of them, 1000 pages), uncached like every device mapping.
+Write-combining, which suits a frame buffer far better, needs the page
+attribute table reprogrammed and is a later task. Before mapping, the
+kernel checks the page attribute table's entry 3 again; after, it looks
+up the first page of every 2 MiB the mapping reaches and its last page,
+which covers each of its last-level tables, and each must lead to its own
+physical page, readable, writable, not executable, uncached. The table
+frames the mapping takes must be what its place in the device area calls
+for (`screen::table_frames`): one last-level table, directory and
+directory-pointer table for each 2 MiB, 1 GiB and 512 GiB the range
+touches that no earlier mapping touched, since the area is handed out
+upward and every address below the mapping's start was mapped before.
+Under QEMU the screen goes at `0xffff808000001000`, just after the local
+interrupt controller's page, and takes one frame: the 1000 pages reach
+into the area's second 2 MiB, whose last-level table is new.
+
+**Lending it.** The library draws into a `&mut [u8]`. `device::lend_bytes`
+makes one from a mapping, once: it takes the mapping's `Registers`, its
+only handle, and gives back a `'static` slice of exactly the bytes asked
+for. Its contract is that the device memory behaves as memory (every
+byte may be read and written in any size and order, a read has no side
+effect and gives back what was last written, as a frame buffer does) and
+that nothing else uses that physical memory: the firmware's boot services
+have ended, the map of physical memory leaves it out (`device::map`
+refuses a range the map reaches) and the kernel maps it nowhere else.
+Device mappings are never unmapped, so `'static` holds. The writes are
+ordinary, not volatile: the compiler may drop a write a later one
+replaces, which changes only how the screen gets to the same picture.
+
+**The console.** One console, `display::Console`, on a surface over those
+bytes, at the largest whole scale that still leaves 100 columns and 30
+rows of the font's 8 by 16 cells, and at least 1: scale 1 at 1280 by 800
+(160 by 50 cells), 2 at 1920 by 1080 (120 by 33), 4 at 3840 by 2160. The
+text is a light grey, `#E0E0E0`, on a very dark blue-grey, `#101820`: grey
+rather than white so the one-pixel strokes do not glare, and a ground
+near black so the screen is calm when it holds little. How it looks is
+the owner's call; the boot test keeps a picture (`docs/testing.md`, "The
+screen").
+
+**How a line reaches the screen.** Every line the kernel prints goes
+through the serial writer, `serial::Com1::write_str`, the fault report and
+the panic handler's included. That writer sends the text to the serial
+port first, then hands the same text to `mirror::text`, the one place
+text reaches the screen. So nothing on the screen's path can keep a line
+from the serial port: a fault in it comes after the line is on the port,
+and the fault's own report goes to the port the same way. The console
+lives in one static behind a flag that is *taken*, never waited for: a
+writer takes it with an atomic swap, and if it was already taken, by a
+writer the current one interrupted, the text is not drawn. So the console
+is never entered twice and nothing can wait on it for ever. A fault inside
+the console code leaves the flag taken for good: the screen stays as it
+was, and every later line, the fault's report among them, goes to the
+serial port only. No interrupt handler prints, and nothing may print from
+one: a handler that did would find the flag taken whenever it interrupted
+a writer, and its line would be missing from the screen.
+
+**What was printed before.** The kernel's lines up to the screen's, about
+750 bytes under QEMU, are kept as they are printed in a buffer of 2 KiB in
+the same static (`screen::Early`) and drawn first when the console is
+ready, after it clears the screen. That is cheap (2 KiB of writable data,
+one copy of each byte) and worth it: someone looking at a machine without
+a serial cable sees the whole of the kernel's start. What does not fit is
+not kept, whole characters only, and counted. The boot stage's lines,
+which go to the serial port before the kernel runs, and the firmware's
+console text, which the clearing wipes, are not on the screen. Without a
+screen the buffer stops filling.
+
+**The line.** `BISMUTH KERNEL SCREEN width=<n> height=<n> format=<rgb,
+bgr or mask> scale=<n> cells=<columns>x<rows> fb=<address> at=<address>
+frames=<n> in-use=<n> replayed=<bytes> lost=<bytes>`, the first line drawn
+as it is printed, under QEMU:
+
+`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000001000 frames=1 in-use=10 replayed=745 lost=0`
+
+the resolution and format as the library read them, the scale and cells,
+the frame buffer's physical address and where it is mapped, the table
+frames the mapping took and the frames in use after it (the leak test's
+in-use plus those), and the bytes drawn from the buffer and lost. It is
+kept under 160 characters, one line of cells at scale 1 (the pixels a
+line takes are on the boot stage's line). Without a display it prints
+`BISMUTH KERNEL SCREEN none: the hand-off gives no display`. Every way of
+not using the screen is a line, `BISMUTH KERNEL SCREEN ERROR: ` and the
+reason, and the kernel carries on with the serial port only: a mode the
+library refuses (`the mode has no frame buffer`, `the pixel format is
+unknown: <n>`, `the mode has no pixels`, `a line is shorter than the
+width`, `a colour's mask is empty`, `the masks overlap`, `a mask is not
+one run of bits`, `the masks do not cover 32 bits`, `the frame buffer's
+size overflows`, `the frame buffer is smaller than the mode needs`, `the
+screen is smaller than one cell`); a mapping `device::map` refuses or that
+fails, in the words of its `DEVICE ERROR` line (`the range overlaps memory
+the map covers at <address>`, `the range shares a 2 MiB block the map maps
+at <address>`, `the range does not fit what is left of the device area,
+pages: <n>`, `no free frame for a table`, `a table may not be written at
+<address>`, `the page is not mapped as it should be at <address>`, `the
+page attribute table does not make entry 3 uncached: <value>`, and the
+rest); and `the mapping took another number of table frames than
+expected: <n>`. The mode refusals and the range refusals for a frame
+buffer are tested on the development machine (`kernel/src/screen.rs`),
+not booted; QEMU gives no mode or range that would meet them, and no
+frame is missing there.
+
+**What a fault does.** A fault after the screen is in use prints its
+`FAULT` line on the serial port and then on the screen, from the fault's
+handler, on whatever stack it runs on (the double fault's own 16 KiB
+stack for an overflow; drawing a line, scroll included, takes about 4 KiB
+in the debug kernel). The `screen-fault` scenario captures one
+(`docs/testing.md`, "The screen").
+
+**What it costs.** Measured on the development machine under QEMU without
+acceleration, with the debug kernel the boot test runs:
+
+- Starting the screen (the mapping, its checks, clearing 1280 by 800
+  pixels and drawing the 745 bytes kept) took about 0.4 s, about 1.7
+  billion time-stamp ticks; a 256 MiB boot that reaches the kernel's end
+  took 3.2 s with a display against 2.6 s with `-vga none` in the same
+  run of the boot test, the firmware's own display work included.
+- A scroll moves every cell row but the top one up, one line of pixels at
+  a time, and clears one row: at 1280 by 800 with scale 1, 784 lines of
+  5120 bytes, 4,014,080 bytes read from the frame buffer and as many
+  written, and 81,920 bytes cleared. Each took about 0.35 s (1.3 to 1.5
+  billion ticks), most of it the debug build's byte-by-byte copy under
+  QEMU's emulation; the boot test's lines never fill the 50 rows, so no
+  scenario scrolls. On real hardware the reads are the slow part: the
+  mapping is uncached, and every read waits for the device. Keeping a
+  copy of the screen in ordinary memory and only writing the frame buffer
+  is a later task.
+- The stack: starting the screen went to 19,096 bytes below the stack's
+  top (the lookups copy whole tables onto the stack, as for the local
+  interrupt controller), against 5,352 for the path without a display;
+  the proof's figure on the `PHYSICAL MAP` line, 11,776, is the same as
+  before this change. The console and its surface live in the static, not
+  on the stack.
+- Memory: 2 KiB for the buffer and about 100 bytes for the console, in
+  the kernel's writable data; one table frame from the tracker.
+
 ## The fault scenarios
 
 The boot test builds one more kernel file per deliberate fault, each with
@@ -909,8 +1070,9 @@ boots like the normal kernel up to `BISMUTH KERNEL TABLES OK` and then,
 on its own descriptor tables, reads the hand-off structure and prints its
 `MEMORY` line (`docs/boot.md`), proves the map of physical memory, reads
 the ACPI tables, sets up its free memory, switches to its own address
-table, maps the local interrupt controller and runs its leak test,
-printing each line, then makes its fault, on its own address table, and
+table, maps the local interrupt controller, runs its leak test and puts
+the screen in use, printing each line, then makes its fault, on its own
+address table, and
 must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
 exit with 67. The line's vector, name and error code must be
 exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the

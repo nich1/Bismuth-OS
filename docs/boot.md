@@ -78,6 +78,11 @@ The boot stage then does eight things:
    tables=2 sum=0x2c79818b343d0424` (QEMU with 256 MiB; the sum is the
    `COPIED` line's). Then it prints a line on the firmware's
    console, to show the firmware still works under the new tables.
+   Then it reads the display mode the firmware's Graphics Output Protocol
+   reports and prints `BISMUTH DISPLAY mode=0 of 30 width=1280 height=800
+   format=1 per-line=1280 masks=0x0,0x0,0x0,0x0 base=0x80000000
+   size=4096000` (QEMU's), or `BISMUTH DISPLAY none: ` and why (see "The
+   display" below); neither stops the boot.
    Anything that goes wrong gets a line starting `BISMUTH KERNEL MAP
    ERROR:` instead: 5-level paging is on, the processor cannot mark pages
    no-execute or did not turn that on, the top-level entry the kernel
@@ -139,16 +144,21 @@ The boot stage then does eight things:
    in-use=9` (`docs/kernel.md`, "The kernel's own address tables" and
    "Device memory"), runs its leak test and prints `BISMUTH KERNEL LEAK
    TEST frames=2048 before=52417 during=50369 after=52417 in-use=9
-   recount=52417` (`docs/kernel.md`, "Free memory"), then `BISMUTH
-   KERNEL OK` on the serial port, and stops.
+   recount=52417` (`docs/kernel.md`, "Free memory"), maps the frame
+   buffer, clears the screen, draws the lines it printed so far and from
+   then on draws every line there too, and prints `BISMUTH KERNEL SCREEN
+   width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000
+   at=0xffff808000001000 frames=1 in-use=10 replayed=745 lost=0`
+   (`docs/kernel.md`, "The screen"), then `BISMUTH KERNEL OK` on the
+   serial port and the screen, and stops.
 
 Each failure gets its own line, and then the boot stage stops, putting the
 processor to sleep in a loop, because it is the only thing running. There
 is no screen to rely on and nobody to report to, so a clear message on the
 serial port is the only way to learn what went wrong.
 
-The memory map and the ACPI root pointer's address reach the kernel only
-through the hand-off structure; nothing else is passed to it.
+The memory map, the ACPI root pointer's address and the display reach the
+kernel only through the hand-off structure; nothing else is passed to it.
 
 ### The ACPI root pointer
 
@@ -168,6 +178,47 @@ memory, where its first three fields are little-endian (appendix A).
 With neither entry, or an unusable system table, the address is zero;
 the boot stage does not stop for that, and the kernel reports it. Nothing
 at the address is read or checked here: the kernel does that.
+
+### The display
+
+The firmware draws on the screen through its *Graphics Output Protocol*
+(UEFI 2.10, section 12.9). Its current *mode* says how many pixels there
+are, how a pixel holds a colour (the pixel format: red-green-blue or
+blue-green-red bytes, bit masks, or no frame buffer at all), how many
+pixels a line takes in memory, and where the *frame buffer* is: the
+memory whose bytes are the pixels on the screen. Just before it leaves
+the firmware, while boot services still run, the boot stage asks for the
+protocol with `LocateProtocol` (section 7.3), which gives the first
+instance the firmware has on any handle, reads the protocol's mode
+structure and copies out the mode's 36 bytes of information and the frame
+buffer's address and size (`boot/src/uefi/graphics.rs`). It does not
+change the mode, and it checks nothing about its layout: what is recorded
+is decided in `boot/src/display.rs`, which has no firmware code, and the
+kernel checks the mode (`docs/kernel.md`, "The screen"). It records
+nothing, which is not a failure, when there is no protocol, no mode
+structure, mode information missing or shorter than 36 bytes, or a mode
+without a frame buffer (`PixelBltOnly`, or an address of zero). The
+hand-off structure carries what it recorded (`docs/handoff.md`,
+version 1.3).
+
+It prints one line, `BISMUTH DISPLAY mode=<n> of <n> width=<n>
+height=<n> format=<n> per-line=<n> masks=<red>,<green>,<blue>,<reserved>
+base=<address> size=<bytes>`, or `BISMUTH DISPLAY none: ` and one of `no
+graphics output protocol, status <status>`, `the protocol gives no
+mode`, `the mode information is missing or short, size <n>`, `the mode
+has no frame buffer, format=<n> base=<address>`. QEMU's firmware on its
+standard VGA device reports mode 0 of 30: 1280 by 800, format 1 (blue,
+green, red, reserved bytes), 1280 pixels a line, masks zero (they mean
+something only in the bit-mask format), the frame buffer at `0x80000000`
+with 4,096,000 bytes, exactly what the mode uses: QEMU's own description
+of the device (`info pci` in its monitor) gives its memory at
+`0x80000000` to `0x80ffffff`, 16 MiB, and `info qtree` its resolution,
+`xres = 1280`, `yres = 800`. With `-vga none` the firmware has no such
+protocol and the line is `BISMUTH DISPLAY none: no graphics output
+protocol, status 0x800000000000000e` (`EFI_NOT_FOUND`, appendix D).
+
+The firmware's text console, which until now wrote on the same screen,
+leaves it as it is; the kernel clears it when it takes it over.
 
 ### Leaving the firmware
 
@@ -252,7 +303,7 @@ frames set aside: 54 for the kernel's addresses and as many as the first
 reading of the memory map called for the map of physical memory (two
 under QEMU with 256 MiB), more than the map took if the second reading
 needs fewer. It also records the map's
-base and reach and the ACPI root pointer's address. It writes the
+base and reach, the ACPI root pointer's address and the display. It writes the
 structure into the hand-off window's pages,
 allocated before the map was read, and never writes them again. Any
 refusal stops the boot with a `BISMUTH HANDOFF ERROR:` line. The test
@@ -718,12 +769,16 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    kernel file for each of the kernel's eleven `fault-*` features, which
    make one fault each once the kernel's leak test line is printed, on
    the kernel's own address table,
-   and one with `frames-no-room`, which cuts every usable region to 4
-   pages before the kernel plans its frame tracker.
+   one with `frames-no-room`, which cuts every usable region to 4
+   pages before the kernel plans its frame tracker, and two with
+   `wait-at-end`, which halts at its last line instead of ending QEMU,
+   one of them with `fault-invalid-opcode` too, for the scenarios that
+   capture the screen (`docs/testing.md`, "The screen").
 2. For each scenario below it lays out a separate disk folder, starts QEMU
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
    of memory, or 5 GiB for the three scenarios that say so, and one
    processor, or two with room for four (`-smp 2,maxcpus=4`) for the one
+   that says so, and with no display device (`-vga none`) for the one
    that says so. No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
@@ -758,7 +813,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The thirty-five scenarios: the twenty-four in the table below, then the
+The thirty-eight scenarios: the twenty-seven in the table below, then the
 eleven fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -770,7 +825,10 @@ reach=256MiB blocks=128 tables=2 sum=...` with exactly those figures (QEMU
 lists memory from 0 to 256 MiB with nothing left out at 2 MiB, so 128
 blocks in one directory) and the `COPIED` sum, then the firmware
 console's `Bismuth kernel addresses
-checked.`, then `BISMUTH FIRMWARE LEFT descriptors=... usable=... bs=0`
+checked.`, then `BISMUTH DISPLAY mode=... of ... width=1280 height=800
+format=1 per-line=1280 masks=0x0,0x0,0x0,0x0 base=0x80000000
+size=4096000`, QEMU's mode (see "The display" above) with its
+resolution named, then `BISMUTH FIRMWARE LEFT descriptors=... usable=... bs=0`
 with from 1 to 512 descriptors and from 40000 to 60000 usable pages (QEMU
 is given 256 MiB, 65536 pages, of which the firmware and the boot stage
 keep some; QEMU's firmware leaves about 52500 free; counting every type
@@ -815,7 +873,15 @@ table frames, then `BISMUTH KERNEL LEAK TEST frames=2048 before=...
 during=... after=... in-use=... recount=...` with exactly the free pages
 of the `FRAMES` line less those four before, after and recounted, 2048
 fewer during, and in use the same as the `DEVICE` line (`docs/kernel.md`,
-"Free memory", "The kernel's own address tables" and "Device memory").
+"Free memory", "The kernel's own address tables" and "Device memory"),
+then `BISMUTH KERNEL SCREEN width=... height=... format=bgr scale=1
+cells=160x50 fb=0x80000000 at=0xffff808000001000 frames=1 in-use=...
+replayed=... lost=0` with the display line's resolution, the scale and
+cells `kernel/src/screen.rs` picks, the frame buffer mapped just after
+the controller's page, the one table frame that place calls for
+(`screen::table_frames`), in use the leak test's pages plus that frame,
+and from 1 to 2048 bytes drawn from before the screen was ready, none
+lost (`docs/kernel.md`, "The screen").
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -842,6 +908,9 @@ fewer during, and in use the same as the `DEVICE` line (`docs/kernel.md`,
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
+| The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
+| The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |
 
 Every scenario that reaches the kernel also expects `BISMUTH KERNEL TABLES
@@ -858,12 +927,15 @@ acceleration on the development machine, a 5 GiB boot that reaches the
 kernel's end takes about 4 s, against 2 s for 256 MiB, most of the
 difference the kernel's frame tracker setting up over more memory
 (`docs/kernel.md`, "Free memory"); one that stops before it takes about
-2.3 s. They were not timed on the code host's machines.
+2.3 s. With the screen in use, in one run of the boot test on a busier
+machine, a 256 MiB boot to the kernel's end took 3.2 s, the same boot
+without a display device 2.6 s, and the 5 GiB one 5.4 s. They were not
+timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
-`unlisted-acpi-root`, `damage-madt`, `panic-at-entry`, `fault-*` and
-`frames-no-room` features are off in normal builds. On a real PC nothing
+`unlisted-acpi-root`, `damage-madt`, `panic-at-entry`, `fault-*`,
+`frames-no-room` and `wait-at-end` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage
@@ -895,8 +967,12 @@ table, 4.6 for the configuration table's entries and 4.6.1.1 for the two
 ACPI GUIDs, whose byte order in memory is appendix A's, 7.2 for memory and page allocation and
 for `GetMemoryMap`, the memory descriptor and its attribute bits
 (`EFI_MEMORY_SP`), 7.3 for looking up a
-protocol, 7.4 for `ExitBootServices`, 9.1 for the Loaded Image
-Protocol, 12.4 for text output, 13.4 for the Simple File System Protocol and
+protocol (`OpenProtocol`, and `LocateProtocol`, entry 37 of the boot
+services table), 7.4 for `ExitBootServices`, 9.1 for the Loaded Image
+Protocol, 12.4 for text output, 12.9 for the Graphics Output Protocol
+(its GUID, the protocol structure, its mode structure
+`EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE` and the mode information
+`EFI_GRAPHICS_OUTPUT_MODE_INFORMATION` with its pixel formats), 13.4 for the Simple File System Protocol and
 13.5 for the File Protocol; the status values are in appendix D. Only the
 fields the boot stage uses are declared. The order of the calls that end
 boot services, and the reading and count of the map's descriptors, are in

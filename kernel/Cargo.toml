@@ -24,6 +24,9 @@ bismuth-frames = { path = "../frames" }
 # The local interrupt controller's version register, read through the
 # kernel's first device mapping.
 bismuth-apic = { path = "../apic" }
+# The text console on the firmware's frame buffer, and its check of the
+# display mode.
+bismuth-display = { path = "../display" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only
@@ -54,3 +57,8 @@ fault-run-device = []
 # tracker, so no range holds its bitmap and the kernel prints its error
 # line. Only the boot test turns this on, for a kernel file of its own.
 frames-no-room = []
+# With `qemu-exit`: halt instead of making QEMU exit, once the kernel has
+# printed its last line (its normal end, an error or a fault), so the boot
+# test can capture the screen and then end QEMU itself. Only the boot test
+# turns this on, for kernel files of their own.
+wait-at-end = ["qemu-exit"]

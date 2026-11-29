@@ -10,7 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Part of this repository, not a third-party package.
+# Part of this repository, not a third-party package. The display library
+# renders the kernel's lines on the host, for the boot test's comparison
+# with QEMU's screen.
+bismuth-display = { path = "../display" }
 bismuth-elf = { path = "../elf" }
 bismuth-handoff = { path = "../handoff" }
 bismuth-paging = { path = "../paging" }

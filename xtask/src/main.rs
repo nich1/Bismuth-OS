@@ -24,6 +24,7 @@ mod footprint;
 mod host;
 mod map_rows;
 mod mutate;
+mod screen;
 #[cfg(test)]
 mod skills;
 
@@ -41,6 +42,10 @@ mod leave;
 #[cfg(test)]
 #[path = "../../boot/src/handoff.rs"]
 mod handoff;
+// The same for what it records of the firmware's display.
+#[cfg(test)]
+#[path = "../../boot/src/display.rs"]
+mod display;
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
@@ -76,6 +81,11 @@ mod kernel_frames;
 mod kernel_space;
 #[cfg(test)]
 use kernel_acpi as acpi;
+// And for what it decides about the screen: its tests, and the scale and
+// colours the boot test renders the kernel's lines with. Not only for
+// tests, since the boot test is not one.
+#[path = "../../kernel/src/screen.rs"]
+mod kernel_screen;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -830,6 +840,60 @@ fn leak_line() -> String {
     )
 }
 
+/// The display mode QEMU's firmware sets on its standard VGA device and
+/// reports through the Graphics Output Protocol: 1280 by 800 (QEMU's
+/// `xres` and `yres` for the device), blue-green-red (format 1), no padding
+/// at the end of a line, and a frame buffer at the device's memory
+/// (`0x80000000`, its first address register) of exactly the mode's size
+/// (the device has 16 MiB; the firmware reports what the mode uses).
+const QEMU_WIDTH: u32 = 1280;
+const QEMU_HEIGHT: u32 = 800;
+const QEMU_FRAME_BUFFER: u64 = 0x8000_0000;
+const QEMU_FRAME_BUFFER_SIZE: u64 = QEMU_WIDTH as u64 * QEMU_HEIGHT as u64 * 4;
+
+/// The line the boot stage prints once it has read the display mode, with
+/// the resolution named for the kernel's line. The mode's number and how
+/// many there are depend on the firmware build (QEMU's reports mode 0 of
+/// 30).
+fn display_line() -> String {
+    format!(
+        "BISMUTH DISPLAY mode=[0..=1000] of [1..=1000] width=[width:{QEMU_WIDTH}..={QEMU_WIDTH}] \
+         height=[height:{QEMU_HEIGHT}..={QEMU_HEIGHT}] format=1 per-line={QEMU_WIDTH} \
+         masks=0x0,0x0,0x0,0x0 base={QEMU_FRAME_BUFFER:#x} size={QEMU_FRAME_BUFFER_SIZE}"
+    )
+}
+
+/// The start of the device area, where the kernel's device mappings go
+/// (`kernel/src/space.rs`).
+const DEVICE_BASE: u64 = 0xFFFF_8080_0000_0000;
+/// How much of the device area is handed out when the kernel maps the
+/// frame buffer: the local interrupt controller's page.
+const DEVICE_AREA_BEFORE_SCREEN: u64 = 0x1000;
+
+/// The kernel's line once the screen is in use: the same resolution as the
+/// boot stage's line, the format, the scale and cells
+/// `kernel/src/screen.rs` picks for it, the frame buffer mapped where the
+/// device area stands after the earlier mappings, the table frames that
+/// place calls for, and the frames in use: the frames line's block, the
+/// tables taken before (the leak test's in-use) and these. Every byte the
+/// kernel printed before fits the buffer it keeps for the screen.
+fn screen_line() -> String {
+    let scale = kernel_screen::scale_for(QEMU_WIDTH, QEMU_HEIGHT);
+    let (columns, rows) = (QEMU_WIDTH / (8 * scale), QEMU_HEIGHT / (16 * scale));
+    let at = DEVICE_BASE + DEVICE_AREA_BEFORE_SCREEN;
+    let frames = kernel_screen::table_frames(DEVICE_BASE, at, QEMU_FRAME_BUFFER_SIZE);
+    format!(
+        "BISMUTH KERNEL SCREEN width=[=width] height=[=height] format=bgr scale={scale} \
+         cells={columns}x{rows} fb={QEMU_FRAME_BUFFER:#x} at={at:#x} frames={frames} \
+         in-use=[=inuse+{}] replayed=[1..={}] lost=0",
+        TABLE_FRAMES_TAKEN + frames,
+        kernel_screen::EARLY_BYTES
+    )
+}
+
+/// The kernel's line when the boot stage found no display.
+const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
+
 /// `scenario` with the kernel's frames, address space, device and leak
 /// test lines on `machine` just before its last line.
 fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
@@ -841,6 +905,7 @@ fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
             space_line(),
             device_line(),
             leak_line(),
+            screen_line(),
         ],
     );
     scenario
@@ -1036,6 +1101,7 @@ fn started_on(
         placed_line(kernel, &elf),
         physical_line(kernel, &elf, machine),
         CONSOLE_AFTER_SWITCH.to_string(),
+        display_line(),
         firmware_left_line(machine),
         jump_line(&elf),
         TABLES_MARKER.to_string(),
@@ -1258,6 +1324,12 @@ struct Scenario {
     /// The processors QEMU gives the machine (its `-smp` argument), or
     /// `None` for its default of one.
     processors: Option<&'static str>,
+    /// Whether QEMU's machine has no display device (`-vga none`).
+    no_display: bool,
+    /// For a kernel built with `wait-at-end`: the start of the line after
+    /// which the test captures QEMU's screen, compares it with the kernel's
+    /// lines rendered here, and ends QEMU itself.
+    capture: Option<&'static str>,
 }
 
 impl Scenario {
@@ -1273,6 +1345,8 @@ impl Scenario {
             boot: None,
             memory: SMALL.memory,
             processors: None,
+            no_display: false,
+            capture: None,
         }
     }
 
@@ -1918,6 +1992,58 @@ fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// The real kernel file `kernel` on a machine with no display device
+/// (`-vga none`): QEMU's firmware then has no Graphics Output Protocol, so
+/// the boot stage says so and records none, and the kernel says it has no
+/// display and ends normally, printing on the serial port only.
+fn no_display_scenario(kernel: &[u8]) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started("no-display", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
+    );
+    let display = display_line();
+    let screen = screen_line();
+    for line in &mut scenario.lines {
+        if *line == display {
+            // `EFI_NOT_FOUND`, UEFI 2.10 appendix D.
+            *line = "BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e"
+                .to_string();
+        } else if *line == screen {
+            *line = NO_SCREEN.to_string();
+        }
+    }
+    scenario.no_display = true;
+    Ok(scenario)
+}
+
+/// The kernel file built with `wait-at-end`, `waiting`, which halts after
+/// its last line instead of ending QEMU: a normal boot, after whose last
+/// line the test captures the screen, compares it with the kernel's lines
+/// rendered here, and ends QEMU, which then exits with 0.
+fn screen_scenario(waiting: &[u8]) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(started("screen", waiting, KERNEL_MARKER, 0)?, 1),
+        &SMALL,
+    );
+    scenario.capture = Some(KERNEL_MARKER);
+    Ok(scenario)
+}
+
+/// The deliberate fault `fault` with its kernel file built with
+/// `wait-at-end` too, `waiting`: its fault scenario, after whose `FAULT`
+/// line the test captures the screen, which must show that line as well
+/// as the serial port, and ends QEMU.
+fn screen_fault_scenario(fault: &DeliberateFault, waiting: &[u8]) -> Result<Scenario> {
+    let mut scenario = fault_scenario(fault, waiting)?;
+    scenario.name = "screen-fault";
+    scenario.exit_code = 0;
+    scenario.capture = Some(FAULT_MARKER);
+    Ok(scenario)
+}
+
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
 /// cuts every usable region to 4 pages before planning the frame tracker:
 /// started like the normal kernel up to its ACPI line, then the error line
@@ -2026,6 +2152,21 @@ fn test() -> Result<()> {
         &LARGE,
     ));
     all.push(processors_scenario(&kernel)?);
+    all.push(no_display_scenario(&kernel)?);
+    let waiting = build_kernel(&["qemu-exit", "wait-at-end"])?;
+    let waiting = fs::read(&waiting)
+        .map_err(|error| format!("could not read the wait-at-end kernel file: {error}"))?;
+    all.push(screen_scenario(&waiting)?);
+    let shown_fault = DELIBERATE_FAULTS
+        .iter()
+        .find(|fault| fault.feature == "fault-invalid-opcode")
+        .ok_or("no fault-invalid-opcode scenario")?;
+    let waiting = build_kernel(&["qemu-exit", "wait-at-end", shown_fault.feature])?;
+    let waiting = fs::read(&waiting)
+        .map_err(|error| format!("could not read the wait-at-end fault kernel file: {error}"))?;
+    all.push(screen_fault_scenario(shown_fault, &waiting)?);
+    fs::create_dir_all(root().join(SCREEN_CAPTURES))
+        .map_err(|error| format!("could not create {SCREEN_CAPTURES}: {error}"))?;
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -2046,9 +2187,25 @@ fn test() -> Result<()> {
     for scenario in all {
         let started = Instant::now();
         let disk = scenario_disk(&scenario)?;
-        let (status, serial) = boot(&disk, scenario.cpu, scenario.memory, scenario.processors)?;
+        let picture_path = format!("{SCREEN_CAPTURES}/{}.ppm", scenario.name);
+        let Booted {
+            status,
+            serial,
+            picture,
+        } = boot(
+            &disk,
+            scenario.cpu,
+            scenario.memory,
+            scenario.processors,
+            scenario.no_display,
+            scenario
+                .capture
+                .map(|marker| (marker, picture_path.as_str())),
+        )?;
         let seconds = started.elapsed().as_secs_f32();
-        if let Some(reason) = boot_failure(&scenario, status, &serial) {
+        let failure = boot_failure(&scenario, status, &serial)
+            .or_else(|| picture.and_then(|picture| screen_failure(&scenario, &serial, picture)));
+        if let Some(reason) = failure {
             eprintln!(
                 "boot scenario {} FAILED after {seconds:.1} s: {reason}\n\
                  --- serial output ---\n{}\n--- end ---",
@@ -2078,6 +2235,32 @@ fn test() -> Result<()> {
     } else {
         Err(format!("boot scenarios failed: {}", failed.join(", ")))
     }
+}
+
+/// Where the boot test keeps the pictures of QEMU's screen it captures,
+/// one PPM file per scenario that captures one, named after it, and, when
+/// one differs from what was expected, the expected picture beside it.
+const SCREEN_CAPTURES: &str = "target/screen";
+
+/// Says why the picture of the screen a scenario captured, `picture` (or
+/// why there is none), is not the kernel's lines in `serial` as the
+/// `display` library renders them in QEMU's mode at the kernel's scale and
+/// colours, pixel for pixel; or `None` if it is. On a difference the
+/// expected picture is written beside the captured one.
+fn screen_failure(scenario: &Scenario, serial: &str, picture: Result<Vec<u8>>) -> Option<String> {
+    let compared = picture.and_then(|bytes| {
+        let seen = screen::read_ppm(&bytes)?;
+        let text = screen::kernel_text(serial, TABLES_MARKER)
+            .ok_or("the serial output has no kernel lines to render")?;
+        let expected = screen::render(&screen::mode(QEMU_WIDTH, QEMU_HEIGHT), &text)?;
+        screen::compare(&seen, &expected).inspect_err(|_| {
+            let path = root().join(format!("{SCREEN_CAPTURES}/{}-expected.ppm", scenario.name));
+            let _ = fs::write(path, screen::ppm(&expected));
+        })
+    });
+    compared
+        .err()
+        .map(|reason| format!("the screen is not the kernel's lines: {reason}"))
 }
 
 /// Lays out the scenario's disk: the boot image from `target/esp`, and its
@@ -2167,16 +2350,31 @@ fn seen_lines<'s>(
     Ok(seen)
 }
 
+/// What a boot gave: QEMU's exit code, or `None` if it ran past
+/// [`BOOT_TIMEOUT`] or was stopped by a signal; the serial output; and for
+/// a boot that captures the screen, the picture's bytes or why there is
+/// none.
+struct Booted {
+    status: Option<i32>,
+    serial: String,
+    picture: Option<Result<Vec<u8>>>,
+}
+
 /// Boots the folder `disk` in QEMU with no window and `memory` (its `-m`),
 /// imitating processor model `cpu` if one is given, with `processors` (its
-/// `-smp`) if given. Returns QEMU's exit code, or `None` if it ran past
-/// [`BOOT_TIMEOUT`] or was stopped by a signal, and the serial output.
+/// `-smp`) if given, and with `no_display` on a machine with no display
+/// device (`-vga none`). With `capture`, a line start and a file under the
+/// repository root: once the serial output has a whole line starting so,
+/// takes a picture of the screen through QEMU's monitor into that file
+/// (once it has stopped changing) and ends QEMU, which then exits with 0.
 fn boot(
     disk: &str,
     cpu: Option<&str>,
     memory: &str,
     processors: Option<&str>,
-) -> Result<(Option<i32>, String)> {
+    no_display: bool,
+    capture: Option<(&str, &str)>,
+) -> Result<Booted> {
     let mut qemu = qemu_command(disk, memory)?;
     if let Some(cpu) = cpu {
         qemu.args(["-cpu", cpu]);
@@ -2184,6 +2382,17 @@ fn boot(
     if let Some(processors) = processors {
         qemu.args(["-smp", processors]);
     }
+    if no_display {
+        qemu.args(["-vga", "none"]);
+    }
+    let listener = match capture {
+        Some(_) => {
+            let listener = screen::Listener::new()?;
+            qemu.args(listener.qemu_args()?);
+            Some(listener)
+        }
+        None => None,
+    };
     qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .stdin(Stdio::null())
@@ -2215,8 +2424,37 @@ fn boot(
         })
     };
 
+    let mut monitor = match &listener {
+        Some(listener) => match listener.accept(Duration::from_secs(30)) {
+            Ok(monitor) => Some(monitor),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    // A whole line of the serial output starting with the capture's
+    // marker.
+    let marked = |marker: &str| {
+        captured.lock().is_ok_and(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .split('\n')
+                .rev()
+                .skip(1)
+                .any(|line| line.starts_with(marker))
+        })
+    };
+    let mut picture = None;
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let status = loop {
+        if let (Some((marker, path)), Some(open), None) = (capture, monitor.as_mut(), &picture)
+            && marked(marker)
+        {
+            picture = Some(open.settled_screendump(&root(), path, Duration::from_millis(300), 20));
+            open.quit();
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
             // The firmware's handler stops the processor for good after
@@ -2236,7 +2474,14 @@ fn boot(
         .lock()
         .map(|bytes| bytes.clone())
         .unwrap_or_default();
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    let picture = capture.map(|(marker, _)| {
+        picture.unwrap_or_else(|| Err(format!("no line starting {marker:?} to capture after")))
+    });
+    Ok(Booted {
+        status,
+        serial: String::from_utf8_lossy(&bytes).into_owned(),
+        picture,
+    })
 }
 
 /// How a step of `check` that did not pass ended.
@@ -2756,12 +3001,13 @@ fn paths_in_markdown(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
-        Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
-        damaged_handoff_scenario, damaged_map_scenario, describe_kernel, fault_scenario, get_u64,
-        locate_qemu, moved_map_scenario, no_room_scenario, page_images, panic_scenario,
-        paths_in_markdown, placed_line, processors_scenario, remap_config, run_steps, scenarios,
-        set_u64, split_kernel, started_on, with_acpi, with_frames,
+        DELIBERATE_FAULTS, FAULT_MARKER, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE,
+        NO_SCREEN, QEMU_SUCCESS_EXIT, Result, Scenario, Step, Stop, acpi_error_scenarios,
+        boot_failure, copied_line, damaged_handoff_scenario, damaged_map_scenario, describe_kernel,
+        fault_scenario, get_u64, locate_qemu, moved_map_scenario, no_display_scenario,
+        no_room_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
+        processors_scenario, remap_config, run_steps, scenarios, screen_fault_scenario,
+        screen_scenario, set_u64, split_kernel, started_on, with_acpi, with_frames,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -3309,41 +3555,48 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 18, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 20, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
+            // The display, before boot services end, its resolution named.
             assert_eq!(
                 scenario.lines[6],
+                "BISMUTH DISPLAY mode=[0..=1000] of [1..=1000] width=[width:1280..=1280] \
+                 height=[height:800..=800] format=1 per-line=1280 masks=0x0,0x0,0x0,0x0 \
+                 base=0x80000000 size=4096000"
+            );
+            assert_eq!(
+                scenario.lines[7],
                 "BISMUTH FIRMWARE LEFT descriptors=[1..=512] usable=[usable:40000..=60000] bs=0"
             );
-            assert_eq!(scenario.lines[7], jump);
-            assert_eq!(scenario.lines[8], "BISMUTH KERNEL TABLES OK");
+            assert_eq!(scenario.lines[8], jump);
+            assert_eq!(scenario.lines[9], "BISMUTH KERNEL TABLES OK");
             assert_eq!(
-                scenario.lines[9],
+                scenario.lines[10],
                 format!(
                     "BISMUTH KERNEL MEMORY regions=[16..=256] usable=[=usable] \
                      kernel=[=tables+{kernel}]"
                 )
             );
             assert_eq!(
-                scenario.lines[10],
+                scenario.lines[11],
                 "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000"
             );
             assert_eq!(
-                scenario.lines[11],
+                scenario.lines[12],
                 "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
                  frame=[1..=65535] stack=[1..=24576]"
             );
             assert_eq!(
-                scenario.lines[12],
+                scenario.lines[13],
                 "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
                  ioapic=0xfec00000 overrides=5 pic=1"
             );
             // The boot stage's usable pages less the 160 held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
             assert_eq!(
-                scenario.lines[13],
+                scenario.lines[14],
                 "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:0..=256] \
                  usable=[=usable-held] free=[free:39738..=65536] in-use=[inuse:3..=6] \
                  bitmap=[hex]"
@@ -3351,20 +3604,28 @@ mod tests {
             // Then the switch, one frame, and the device mapping, three,
             // which the leak test, run after them, counts in use.
             assert_eq!(
-                scenario.lines[14],
+                scenario.lines[15],
                 "BISMUTH KERNEL ADDRESS SPACE root=[hex] dropped=[1..=256] checked=35 frames=1"
             );
             assert_eq!(
-                scenario.lines[15],
+                scenario.lines[16],
                 "BISMUTH KERNEL DEVICE lapic=0xfee00000 at=0xffff808000000000 register=0x50014 \
                  version=0x14 entries=6 pat=0x7040600070406 frames=3 in-use=[=inuse+4]"
             );
             assert_eq!(
-                scenario.lines[16],
+                scenario.lines[17],
                 "BISMUTH KERNEL LEAK TEST frames=2048 before=[=free-4] during=[=free-2052] \
                  after=[=free-4] in-use=[=inuse+4] recount=[=free-4]"
             );
-            assert_eq!(scenario.lines[17], "BISMUTH KERNEL OK");
+            // Then the screen, mapped after the controller's page, which
+            // takes one more last-level table.
+            assert_eq!(
+                scenario.lines[18],
+                "BISMUTH KERNEL SCREEN width=[=width] height=[=height] format=bgr scale=1 \
+                 cells=160x50 fb=0x80000000 at=0xffff808000001000 frames=1 in-use=[=inuse+5] \
+                 replayed=[1..=2048] lost=0"
+            );
+            assert_eq!(scenario.lines[19], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
@@ -3376,35 +3637,35 @@ mod tests {
             &LARGE,
         );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 18);
+        assert_eq!(large.lines.len(), 20);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
-        assert!(large.lines[6].contains("usable=[usable:1200000..=1310720]"));
+        assert!(large.lines[7].contains("usable=[usable:1200000..=1310720]"));
         assert!(
-            large.lines[11].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
+            large.lines[12].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
             "{}",
-            large.lines[11]
+            large.lines[12]
         );
         assert_eq!(
-            large.lines[13],
+            large.lines[14],
             "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:0..=256] \
              usable=[=usable-held] free=[free:1199630..=1835008] in-use=[inuse:74..=114] \
              bitmap=[hex]"
         );
-        for at in [1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17] {
+        for at in [1, 2, 3, 5, 6, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // Two processors: the same lines but the count, and QEMU told so.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
-        assert_eq!(processors.lines.len(), 18);
+        assert_eq!(processors.lines.len(), 20);
         assert_eq!(
-            processors.lines[12],
-            all[0].lines[12].replacen("processors=1", "processors=2", 1)
+            processors.lines[13],
+            all[0].lines[13].replacen("processors=1", "processors=2", 1)
         );
-        assert_eq!(processors.lines[..12], all[0].lines[..12]);
-        assert_eq!(processors.lines[13..], all[0].lines[13..]);
+        assert_eq!(processors.lines[..13], all[0].lines[..13]);
+        assert_eq!(processors.lines[14..], all[0].lines[14..]);
         assert!(all.iter().all(|s| s.processors.is_none()));
         // The kernel exits now, so nothing expects the boot stage's success.
         assert!(all.iter().all(|s| s.exit_code != QEMU_SUCCESS_EXIT));
@@ -3420,17 +3681,17 @@ mod tests {
         assert_eq!(panic.name, "kernel-panic");
         // It panics once the `MEMORY` line is out, before the map's check
         // and the line that announces it.
-        assert_eq!(panic.lines.len(), 11);
-        assert_eq!(panic.lines[..10], all[0].lines[..10]);
-        assert_eq!(panic.lines[10..], ["BISMUTH KERNEL PANIC"]);
+        assert_eq!(panic.lines.len(), 12);
+        assert_eq!(panic.lines[..11], all[0].lines[..11]);
+        assert_eq!(panic.lines[11..], ["BISMUTH KERNEL PANIC"]);
         assert_eq!(panic.absent, ["BISMUTH KERNEL OK"]);
         assert_eq!(panic.exit_code, 67);
         let damaged = damaged_handoff_scenario(&kernel, "damaged.efi".into()).expect("scenario");
         assert_eq!(damaged.name, "damaged-handoff");
         // The tables are loaded before the hand-off is read.
-        assert_eq!(damaged.lines[..9], all[0].lines[..9]);
+        assert_eq!(damaged.lines[..10], all[0].lines[..10]);
         assert_eq!(
-            damaged.lines[9..],
+            damaged.lines[10..],
             ["BISMUTH KERNEL HANDOFF ERROR: the marker is wrong"]
         );
         assert_eq!(damaged.absent, ["BISMUTH KERNEL OK"]);
@@ -3438,9 +3699,9 @@ mod tests {
         assert_eq!(damaged.exit_code, 67);
         let map = damaged_map_scenario(&kernel, "map.efi".into()).expect("scenario");
         assert_eq!(map.name, "damaged-physical-map");
-        assert_eq!(map.lines[..9], all[0].lines[..9]);
+        assert_eq!(map.lines[..10], all[0].lines[..10]);
         assert_eq!(
-            map.lines[9..],
+            map.lines[10..],
             ["BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad"]
         );
         assert_eq!(map.absent, ["BISMUTH KERNEL OK"]);
@@ -3450,9 +3711,9 @@ mod tests {
         // its first read through it faults there.
         let moved = moved_map_scenario(&kernel, "moved.efi".into()).expect("scenario");
         assert_eq!(moved.name, "moved-physical-map");
-        assert_eq!(moved.lines[..10], all[0].lines[..10]);
+        assert_eq!(moved.lines[..11], all[0].lines[..11]);
         assert_eq!(
-            moved.lines[10..],
+            moved.lines[11..],
             ["BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000"]
         );
         assert_eq!(moved.absent, ["BISMUTH KERNEL OK"]);
@@ -3518,18 +3779,18 @@ mod tests {
             assert_eq!(scenario.exit_code, 67, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
             // The proof's line, then the error in place of the ACPI line.
-            assert_eq!(scenario.lines.len(), 13, "{name}");
-            assert!(scenario.lines[11].starts_with("BISMUTH KERNEL PHYSICAL MAP blocks="));
+            assert_eq!(scenario.lines.len(), 14, "{name}");
+            assert!(scenario.lines[12].starts_with("BISMUTH KERNEL PHYSICAL MAP blocks="));
             assert_eq!(
-                scenario.lines[12],
+                scenario.lines[13],
                 format!("BISMUTH KERNEL ACPI ERROR: {reason}")
             );
             if memory == "256M" {
-                assert_eq!(scenario.lines[..12], normal.lines[..12], "{name}");
+                assert_eq!(scenario.lines[..13], normal.lines[..13], "{name}");
             }
         }
         // The damaged table's address is the firmware's; any is matched.
-        let line = &all[4].lines[12];
+        let line = &all[4].lines[13];
         assert!(super::line_matches(
             line,
             "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
@@ -3537,10 +3798,100 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_line_is_held_to_the_display_line_and_the_frames() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let expected = [6, 7, 14, 17, 18].map(|at| normal.lines[at].clone());
+        // What a 256 MiB boot printed.
+        let display = "BISMUTH DISPLAY mode=0 of 30 width=1280 height=800 format=1 per-line=1280 \
+                       masks=0x0,0x0,0x0,0x0 base=0x80000000 size=4096000";
+        let left = "BISMUTH FIRMWARE LEFT descriptors=103 usable=52607 bs=0";
+        let frames = "BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 \
+                      in-use=5 bitmap=0x0000000000100000";
+        let leak = "BISMUTH KERNEL LEAK TEST frames=2048 before=52438 during=50390 after=52438 \
+                    in-use=9 recount=52438";
+        let screen = "BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 \
+                      fb=0x80000000 at=0xffff808000001000 frames=1 in-use=10 replayed=745 lost=0";
+        let seen = |display: &str, screen: &str| {
+            let printed = format!("{display}\n{left}\n{frames}\n{leak}\n{screen}\n");
+            super::seen_lines(&expected, &printed).is_ok()
+        };
+        assert!(seen(display, screen));
+        for screen in [
+            screen.replace("width=1280", "width=1024"),
+            screen.replace("height=800", "height=768"),
+            screen.replace("format=bgr", "format=rgb"),
+            screen.replace("scale=1", "scale=2"),
+            screen.replace("cells=160x50", "cells=80x25"),
+            screen.replace("fb=0x80000000", "fb=0x81000000"),
+            screen.replace("at=0xffff808000001000", "at=0xffff808000000000"),
+            screen.replace("frames=1", "frames=2"),
+            screen.replace("in-use=10", "in-use=9"),
+            screen.replace("in-use=10", "in-use=11"),
+            screen.replace("replayed=745", "replayed=0"),
+            screen.replace("replayed=745", "replayed=2049"),
+            screen.replace("lost=0", "lost=1"),
+        ] {
+            assert!(!seen(display, &screen), "{screen}");
+        }
+        // The resolution is tied to the boot stage's line, which must be
+        // QEMU's mode.
+        let other = display.replace("width=1280", "width=1024");
+        assert!(!seen(&other, &screen.replace("width=1280", "width=1024")));
+        for display in [
+            display.replace("format=1", "format=0"),
+            display.replace("per-line=1280", "per-line=1344"),
+            display.replace("base=0x80000000", "base=0x81000000"),
+            display.replace("size=4096000", "size=16777216"),
+            display.replace("masks=0x0,", "masks=0xff,"),
+        ] {
+            assert!(!seen(&display, screen), "{display}");
+        }
+        // Without a display the kernel's line says so, and the boot stage's
+        // says why.
+        let none = no_display_scenario(&kernel).expect("scenario");
+        assert!(none.no_display);
+        assert_eq!(none.lines.len(), normal.lines.len());
+        assert_eq!(
+            none.lines[6],
+            "BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e"
+        );
+        assert_eq!(none.lines[18], NO_SCREEN);
+        for at in (0..none.lines.len()).filter(|at| ![6, 18].contains(at)) {
+            assert_eq!(none.lines[at], normal.lines[at], "line {at}");
+        }
+        assert!(all_but_capture_have_none(
+            &scenarios(&kernel).expect("scenarios")
+        ));
+    }
+
+    fn all_but_capture_have_none(all: &[Scenario]) -> bool {
+        all.iter().all(|s| s.capture.is_none() && !s.no_display)
+    }
+
+    #[test]
+    fn the_screen_scenarios_capture_after_their_last_line() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let screen = screen_scenario(&kernel).expect("scenario");
+        assert_eq!(screen.capture, Some(KERNEL_MARKER));
+        assert_eq!(screen.exit_code, 0);
+        assert_eq!(screen.lines, normal.lines);
+        let fault = &DELIBERATE_FAULTS[1];
+        let shown = screen_fault_scenario(fault, &kernel).expect("scenario");
+        assert_eq!(shown.name, "screen-fault");
+        assert_eq!(shown.capture, Some(FAULT_MARKER));
+        assert_eq!(shown.exit_code, 0);
+        let plain = fault_scenario(fault, &kernel).expect("scenario");
+        assert_eq!(shown.lines, plain.lines);
+        assert_eq!(shown.fault.map(|f| f.start), plain.fault.map(|f| f.start));
+    }
+
+    #[test]
     fn the_frames_lines_hold_the_kernels_counts_to_the_boot_stages() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
-        let expected = [6, 13, 14, 15, 16].map(|at| normal.lines[at].clone());
+        let expected = [7, 14, 15, 16, 17].map(|at| normal.lines[at].clone());
         // What a 256 MiB boot printed.
         let left = "BISMUTH FIRMWARE LEFT descriptors=103 usable=52607 bs=0";
         let frames = "BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52447 free=52442 \
@@ -3634,9 +3985,9 @@ mod tests {
         assert_eq!(scenario.memory, "256M");
         assert_eq!(scenario.exit_code, 67);
         assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"]);
-        assert_eq!(scenario.lines.len(), 14);
-        assert_eq!(scenario.lines[..13], normal.lines[..13]);
-        let line = &scenario.lines[13];
+        assert_eq!(scenario.lines.len(), 15);
+        assert_eq!(scenario.lines[..14], normal.lines[..14]);
+        let line = &scenario.lines[14];
         assert!(super::line_matches(
             line,
             "BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and \
@@ -3955,8 +4306,8 @@ LEFT u=42
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..17], "{name}");
-            assert!(scenario.lines[16].starts_with("BISMUTH KERNEL LEAK TEST "));
+            assert_eq!(scenario.lines[..], boot.lines[..19], "{name}");
+            assert!(scenario.lines[17].starts_with("BISMUTH KERNEL LEAK TEST "));
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");
             let fault = scenario.fault.as_ref().expect("a fault");

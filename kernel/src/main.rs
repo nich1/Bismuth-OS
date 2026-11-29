@@ -24,9 +24,11 @@ mod fault;
 mod frames;
 mod handoff;
 mod load;
+mod mirror;
 mod physical;
 mod port;
 mod proof;
+mod screen;
 mod serial;
 mod space;
 mod takeover;
@@ -189,6 +191,10 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // The leak test, once the tables have taken their frames, so its
     // counts include them.
     leak_test(&mut memory, &physical, &serial);
+    // The screen, if the boot stage found one: from here every line is
+    // drawn there too, the fault reports among them. Any refusal is a line
+    // and the kernel goes on with the serial port only.
+    mirror::start(&mut memory, root, &mut devices, &physical, &read, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,

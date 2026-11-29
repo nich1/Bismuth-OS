@@ -59,7 +59,9 @@ impl Com1 {
     }
 
     /// Sends text, turning each newline into carriage return plus newline as
-    /// serial terminals expect.
+    /// serial terminals expect, then hands the same text to the screen
+    /// (`mirror`): the serial port first, so nothing on the screen's path,
+    /// a fault in it included, can keep a line from the serial port.
     pub fn write_str(&self, text: &str) {
         for byte in text.bytes() {
             if byte == b'\n' {
@@ -67,19 +69,21 @@ impl Com1 {
             }
             self.write_byte(byte);
         }
+        crate::mirror::text(text);
     }
 
     /// Sends `value` as `0x` and 16 hexadecimal digits.
     pub fn write_hex(&self, value: u64) {
-        self.write_str("0x");
-        for shift in (0..16).rev() {
+        let mut text = *b"0x0000000000000000";
+        for (shift, slot) in (0..16).rev().zip(text.iter_mut().skip(2)) {
             let digit = (value >> (shift * 4)) as u8 & 0xF;
-            self.write_byte(if digit < 10 {
+            *slot = if digit < 10 {
                 b'0' + digit
             } else {
                 b'a' + digit - 10
-            });
+            };
         }
+        self.write_str(core::str::from_utf8(&text).unwrap_or("0x?"));
     }
 
     /// Sends one byte, waiting briefly for the port to be ready.
