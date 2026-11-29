@@ -237,8 +237,20 @@ pub enum ConfigError {
         high: u32,
     },
     /// The register at `offset` read `read` after `wrote` was written back:
-    /// the device did not take its value back.
+    /// the device did not take its value back. Only the command register
+    /// is refused this way; an address register is refused with
+    /// [`ConfigError::DecodingLeftOff`].
     NotRestored { offset: u64, wrote: u32, read: u32 },
+    /// The address register half at `offset` did not read `wrote` after the
+    /// sizing, which put it back: it read `read`, or reading it was refused
+    /// (`None`). It may hold the all-ones read-back, so the command register
+    /// was written back with memory and I/O decoding left off, its other
+    /// bits as found.
+    DecodingLeftOff {
+        offset: u64,
+        wrote: u32,
+        read: Option<u32>,
+    },
     /// Memory or I/O decoding did not turn off for the sizing: the command
     /// register read this after it was written. The address register was
     /// not written, and the command register was written back.
@@ -280,11 +292,13 @@ fn command_dword(command: u16) -> u32 {
 /// turned off in the command register first, so that the register's
 /// passing values decode nothing; all ones written to it, and to its high
 /// half for a 64-bit one; both read back; the value put back, the high half
-/// too, and then the command register as it was; each read back again,
-/// refused unless it holds what was written back. The size comes from the
-/// values read with all ones, through `bismuth_pci::bar_size`. Whatever
-/// fails after decoding was turned off, the register and the command
-/// register are still put back first.
+/// too; each half read back again; only then the command register as it
+/// was, read back too. Each is refused unless it holds what was written
+/// back, and a half that does not leaves decoding off
+/// ([`ConfigError::DecodingLeftOff`]). The size comes from the values read
+/// with all ones, through `bismuth_pci::bar_size`. Whatever fails after
+/// decoding was turned off, the register is still put back first, and the
+/// command register too once both halves read as found.
 pub fn size_bar(config: &mut impl Config, slot: u8) -> Result<SizedBar, ConfigError> {
     if slot >= BAR_SLOTS {
         return Err(ConfigError::NoSlot(slot));
@@ -314,13 +328,19 @@ pub fn size_bar(config: &mut impl Config, slot: u8) -> Result<SizedBar, ConfigEr
         return Err(ConfigError::StillDecoding(now));
     }
     let probed = probe(config, (low_at, low), wide.then_some((high_at, high)));
-    let restored = config.write(COMMAND, command_dword(command));
-    let (low_back, high_back) = probed?;
-    restored?;
-    check(config, low_at, low, u32::MAX)?;
-    if wide {
-        check(config, high_at, high, u32::MAX)?;
+    // Each half read back before decoding comes back on: whatever the probe
+    // gave, decoding is turned on again only over a register shown to hold
+    // what it held.
+    let mut put_back = held(config, low_at, low);
+    if wide && put_back.is_ok() {
+        put_back = held(config, high_at, high);
     }
+    if let Err(error) = put_back {
+        config.write(COMMAND, command_dword(off))?;
+        return Err(error);
+    }
+    config.write(COMMAND, command_dword(command))?;
+    let (low_back, high_back) = probed?;
     check(config, COMMAND, command.into(), 0xFFFF)?;
     let size = bismuth_pci::bar_size(low_back, high_back).map_err(|error| ConfigError::Size {
         error,
@@ -380,6 +400,20 @@ fn read_back(
         None => 0,
     };
     Ok((low, high))
+}
+
+/// Refused with [`ConfigError::DecodingLeftOff`] unless the address
+/// register half at `offset` reads `wrote`; its `read` is `None` if the
+/// read is refused.
+fn held(config: &mut impl Config, offset: u64, wrote: u32) -> Result<(), ConfigError> {
+    match config.read(offset) {
+        Ok(read) if read == wrote => Ok(()),
+        read => Err(ConfigError::DecodingLeftOff {
+            offset,
+            wrote,
+            read: read.ok(),
+        }),
+    }
 }
 
 /// Refused unless the bits of `mask` of the register at `offset` read as
@@ -454,6 +488,28 @@ pub fn push_reason(line: &mut Line, error: &ConfigError) {
                 .push(" after ")
                 .push_hex(wrote.into())
                 .push(" was written back");
+        }
+        ConfigError::DecodingLeftOff {
+            offset,
+            wrote,
+            read,
+        } => {
+            line.push("the register at ").push_hex(offset);
+            match read {
+                Some(read) => {
+                    line.push(" reads ")
+                        .push_hex(read.into())
+                        .push(" after ")
+                        .push_hex(wrote.into())
+                        .push(" was written back");
+                }
+                None => {
+                    line.push(" may not be read back after ")
+                        .push_hex(wrote.into())
+                        .push(" was written back");
+                }
+            }
+            line.push(", so memory and I/O decoding were left off");
         }
         ConfigError::StillDecoding(now) => {
             line.push("decoding did not turn off for the sizing: the command register reads ")
@@ -593,7 +649,9 @@ mod tests {
     #[test]
     fn a_32_bit_register_is_sized_with_decoding_off_and_put_back() {
         let bar = memory_bar(0x1000, 0x8101_1000, 0);
-        let mut fake = Fake::new(0x0007, &[(2, bar)]);
+        // The next slot holds a register of its own, not a high half.
+        let next = memory_bar(0x1000, 0x8102_0000, 0);
+        let mut fake = Fake::new(0x0007, &[(2, bar), (3, next)]);
         let sized = size_bar(&mut fake, 2);
         assert_eq!(
             sized,
@@ -772,14 +830,16 @@ mod tests {
             fake.sticky = Some(sticky);
             assert_eq!(
                 size_bar(&mut fake, 0),
-                Err(ConfigError::NotRestored {
+                Err(ConfigError::DecodingLeftOff {
                     offset,
                     wrote,
-                    read
+                    read: Some(read)
                 })
             );
-            // The command register is put back all the same.
-            assert_eq!(fake.command & 0xFFFF, 0x0006);
+            // Decoding left off over the all-ones read-back, bus mastering
+            // as found.
+            assert_eq!(fake.command & 0xFFFF, 0x0004);
+            assert_eq!(fake.writes().last(), Some(&(COMMAND_AT, 0x0004)));
         }
         // A command register that does not take its value back: decoding
         // stays off.
@@ -836,7 +896,38 @@ mod tests {
     fn whatever_fails_once_decoding_is_off_the_registers_are_put_back() {
         let low = memory_bar(0x4000, 0xC0_0000_0000, 0x4);
         let high = high_half(u32::MAX, 0xC0_0000_0000);
-        for refuse in [('w', 0x10), ('w', 0x14), ('r', 0x10), ('r', 0x14)] {
+        // A refused write leaves the register as found, so decoding comes
+        // back on; a refused read leaves it unknown, so decoding stays off.
+        for (refuse, error, command) in [
+            (
+                ('w', 0x10),
+                ConfigError::Access(DeviceError::Register(0x10)),
+                0x0006,
+            ),
+            (
+                ('w', 0x14),
+                ConfigError::Access(DeviceError::Register(0x14)),
+                0x0006,
+            ),
+            (
+                ('r', 0x10),
+                ConfigError::DecodingLeftOff {
+                    offset: 0x10,
+                    wrote: 0x4,
+                    read: None,
+                },
+                0x0004,
+            ),
+            (
+                ('r', 0x14),
+                ConfigError::DecodingLeftOff {
+                    offset: 0x14,
+                    wrote: 0xC0,
+                    read: None,
+                },
+                0x0004,
+            ),
+        ] {
             let mut fake = Fake::new(0x0006, &[(0, low), (1, high)]);
             // Refused only once decoding is off: the reads before are
             // allowed.
@@ -847,12 +938,8 @@ mod tests {
                 armed: false,
             };
             let result = size_bar(&mut late, 0);
-            assert_eq!(
-                result,
-                Err(ConfigError::Access(DeviceError::Register(refuse.1))),
-                "{refuse:?}"
-            );
-            assert_eq!(fake.command & 0xFFFF, 0x0006, "{refuse:?}");
+            assert_eq!(result, Err(error), "{refuse:?}");
+            assert_eq!(fake.command & 0xFFFF, command, "{refuse:?}");
             assert_eq!(fake.registers[&0x10].value, 0x4, "{refuse:?}");
             assert_eq!(fake.registers[&0x14].value, 0xC0, "{refuse:?}");
         }
@@ -894,6 +981,92 @@ mod tests {
                 self.armed = true;
             }
             self.fake.write(offset, value)
+        }
+    }
+
+    #[test]
+    fn a_refused_read_of_the_command_register_puts_it_back() {
+        let mut fake = Fake::new(0x0006, &[(0, memory_bar(0x1000, 0x9000_0000, 0))]);
+        // Refused once decoding is off: the read that checks it.
+        let mut late = LateRefusal {
+            fake: &mut fake,
+            after: (COMMAND_AT, 0x0004),
+            refuse: ('r', COMMAND_AT),
+            armed: false,
+        };
+        assert_eq!(
+            size_bar(&mut late, 0),
+            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+        );
+        // The address register untouched, the command register as found.
+        assert_eq!(fake.writes(), [(COMMAND_AT, 0x0004), (COMMAND_AT, 0x0006)]);
+        assert_eq!(fake.command & 0xFFFF, 0x0006);
+    }
+
+    /// A fake that notes every write turning memory or I/O decoding on
+    /// while either half of the address register in slot 0 holds something
+    /// other than what it held before the sizing, in the order written; and
+    /// that refuses every write to `refuse_put` after the first, a device
+    /// that refuses its value back.
+    struct Watch<'a> {
+        fake: &'a mut Fake,
+        found: [(u64, u32); 2],
+        refuse_put: Option<u64>,
+        /// The command value written, the half's offset, what it held.
+        over: Vec<(u32, u64, u32)>,
+    }
+
+    impl Config for Watch<'_> {
+        fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+            self.fake.read(offset)
+        }
+
+        fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
+            if self.refuse_put == Some(offset) && self.fake.written.contains(&offset) {
+                return Err(DeviceError::Register(offset));
+            }
+            if offset == COMMAND_AT && value & 3 != 0 {
+                for (at, was) in self.found {
+                    let held = self.fake.registers[&at].value;
+                    if held != was {
+                        self.over.push((value, at, held));
+                    }
+                }
+            }
+            self.fake.write(offset, value)
+        }
+    }
+
+    #[test]
+    fn decoding_never_comes_back_on_over_a_register_not_put_back() {
+        let low = memory_bar(0x4000, 0xC0_0000_0000, 0x4);
+        let high = high_half(u32::MAX, 0xC0_0000_0000);
+        // Put back; a half that does not take its value back; a half whose
+        // putting back is refused.
+        for (sticky, refuse_put) in [
+            (None, None),
+            (Some(0x10), None),
+            (Some(0x14), None),
+            (None, Some(0x10)),
+            (None, Some(0x14)),
+        ] {
+            let mut fake = Fake::new(0x0006, &[(0, low), (1, high)]);
+            fake.sticky = sticky;
+            let mut watch = Watch {
+                fake: &mut fake,
+                found: [(0x10, 0x4), (0x14, 0xC0)],
+                refuse_put,
+                over: Vec::new(),
+            };
+            let result = size_bar(&mut watch, 0);
+            let case = (sticky, refuse_put);
+            assert_eq!(watch.over, [], "{case:?}");
+            let put_back = sticky.is_none() && refuse_put.is_none();
+            assert_eq!(result.is_ok(), put_back, "{case:?}");
+            // Decoding back on only over a register put back; bus
+            // mastering as found either way.
+            let left = if put_back { 0x0006 } else { 0x0004 };
+            assert_eq!(fake.command & 0xFFFF, left, "{case:?}");
         }
     }
 
@@ -1078,6 +1251,24 @@ mod tests {
                 read: 0xFFFF_C004
             }),
             "the register at 0x10 reads 0xffffc004 after 0x4 was written back"
+        );
+        assert_eq!(
+            line(ConfigError::DecodingLeftOff {
+                offset: 0x10,
+                wrote: 0x4,
+                read: Some(0xFFFF_C004)
+            }),
+            "the register at 0x10 reads 0xffffc004 after 0x4 was written back, so memory and \
+             I/O decoding were left off"
+        );
+        assert_eq!(
+            line(ConfigError::DecodingLeftOff {
+                offset: 0x14,
+                wrote: 0xC0,
+                read: None
+            }),
+            "the register at 0x14 may not be read back after 0xc0 was written back, so memory \
+             and I/O decoding were left off"
         );
         assert_eq!(
             line(ConfigError::StillDecoding(0x6)),

@@ -46,11 +46,21 @@ fn reach(
     // SAFETY: the function is one the walk found, of the NVMe class, and
     // nothing else in the kernel drives it. The writes made through it are
     // the sizing of its first address register, with decoding off while
-    // the register holds all ones and both put back after
-    // (`found::size_bar`), and the memory decoding bit set in its command
-    // register (`found::enable_memory`), which makes its register block
-    // answer at the address the firmware gave it. Bus mastering is not
-    // set, so the controller cannot start accesses of its own.
+    // the register holds all ones, the register put back and decoding
+    // turned back on only once it reads as found (`found::size_bar`), and
+    // the memory decoding bit set in its command register if it is off
+    // (`found::enable_memory`), which makes its register block answer at
+    // the address the firmware gave it. Neither changes bus mastering. It
+    // is as the firmware left it: under QEMU on, with the controller
+    // enabled and the admin queues of the firmware's own driver set up in
+    // memory the firmware owned. So the controller can start accesses of
+    // its own, but the kernel gives it no command, no doorbell write and
+    // no memory of its own to reach, and these writes and the reads after
+    // them ask it for none. Not established: that the controller starts
+    // none unasked, and that the firmware's queues lie in memory the kernel
+    // never gives out (the tracker is never given boot-services memory,
+    // "Free memory" in `docs/kernel.md`, but where the queues lie is not
+    // read). The driver's next step, resetting the controller, settles both.
     let mut config = unsafe { ecam::config(kept, controller.at) }.ok_or(NvmeError::NoBus)?;
     let sized = found::size_bar(&mut config, 0).map_err(NvmeError::Sizing)?;
     let block = nvme::block(&sized)?;
@@ -87,12 +97,16 @@ impl nvme::Controller for Controller<'_> {
         // SAFETY: the registers are the controller's block, mapped whole
         // from its sized first address register, with memory decoding on.
         // Only `nvme::read_registers` reads through this, and only CAP
-        // (two 32-bit halves), VS, CC and CSTS, which are read-only or, for
-        // CC, read and written by software, and none of which changes
-        // anything on the controller when read (NVM Express 1.4, "Register
-        // Definition", written from memory). `read_u32` refuses an offset
-        // outside the block or unaligned. Nothing else drives the
-        // controller: the firmware's boot services have ended.
+        // (two 32-bit halves), VS, CC and CSTS, as aligned 32-bit reads,
+        // which NVM Express 1.4, section 3, "Controller Registers", allows
+        // for every register. Their fields are read-only, read and
+        // written by software, or, in CSTS, cleared by writing ones; none
+        // is cleared by reading (the same section's register definitions,
+        // checked against its text). The specification was not found to
+        // say in so many words that reading them has no other effect.
+        // `read_u32` refuses an offset outside the block or
+        // unaligned. Nothing else drives the controller: the firmware's
+        // boot services have ended.
         unsafe { self.0.read_u32(offset) }
     }
 }

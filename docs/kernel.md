@@ -320,7 +320,8 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-15,312 bytes (15,328 with 5 GiB), since `kernel_main` holds what the
+15,312 bytes (with 256 MiB and with 5 GiB; 15,328 in the
+`fault-read-hole` kernel), since `kernel_main` holds what the
 PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
 before that 12,144 (12,160 with 5 GiB; 11,888 with the timer and the walk but
 not the screen, whose step, merged in after them, grew `kernel_main`'s
@@ -1790,7 +1791,9 @@ Once the walk is done, the kernel takes the first step of its first
 driver: it finds the NVMe controller, reaches its registers and reads
 what it says about itself. Nothing is written to a disk, no command is
 sent, and the controller is left as it was found apart from memory
-decoding: not reset, not enabled, no queues, no bus mastering. What the
+decoding: the kernel does not reset it, enable it, give it queues or
+change its bus mastering, which under QEMU the firmware leaves on, with
+the controller enabled (see "What it leaves as found", below). What the
 walk keeps, the writes to configuration space and the sizing of an
 address register are decided in `kernel/src/found.rs`; which controller,
 what is read and the lines in `kernel/src/nvme.rs`; both have no
@@ -1855,23 +1858,35 @@ procedure, and `found::size_bar` follows it over any configuration space
 2. Turn memory and I/O decoding off in the command register (bits 1 and
    0, "Device Control"), every other bit as it was, and read it back: a
    function whose decoding stays on is refused, the command register
-   written back, the address register untouched. With decoding off, the
-   register's passing values decode nothing, so no access of anyone's
-   can land on the device while it holds all ones.
+   written back, the address register untouched; so is one whose command
+   register may not be read back. With decoding off, the register's
+   passing values decode nothing, so no access of anyone's can land on
+   the device while it holds all ones.
 3. Write all ones to the register, and to its high half for a 64-bit
    one, and read both back.
-4. Write back what each held, the low half first, then the command
-   register as it was.
-5. Read each back again: a device that does not take its value back, the
-   register's or the command register's, is refused with what it reads.
-6. Work out the size from the values read back with all ones, with the
+4. Write back what each held, the low half first.
+5. Read each half back again. A half that does not read what was written
+   back, or may not be read, may still hold all ones, so decoding is not
+   turned back on: the command register is written with memory and I/O
+   decoding off and every other bit as found, and the register refused
+   with what it reads and the words that decoding was left off.
+6. Only then write the command register back as it was, and read it
+   back: one that does not take its value back is refused with what it
+   reads.
+7. Work out the size from the values read back with all ones, with the
    `bismuth-pci` library's `bar_size`: the bits that stayed zero are the
    size; none set is a register that is not implemented; an I/O register
    whose upper 16 bits read back as zero decodes 16 address bits.
 
-Whatever fails once decoding is off, the address register and the command
-register are written back before the failure is reported: every register
-an all-ones write reached is put back. The library is strict, as its
+Whatever fails once decoding is off, the address register is written back
+before the failure is reported: every register an all-ones write reached
+is put back. The command register is written back as found only once
+both halves read as found; otherwise decoding stays off, and the device
+answers at none of its memory or I/O addresses until a driver deals with
+it. A write
+the kernel's own checks refuse reaches nothing, so after a refused write
+of the command register it holds what the write before left there. The
+library is strict, as its
 verifier noted: a 64-bit register whose high bits are hard-wired to zero
 (a device that decodes fewer address bits than 64) reads back as no power
 of two and is refused, after it is put back. No device the kernel meets
@@ -1881,8 +1896,11 @@ has been seen to do that; loosening it waits for one. The tests cover a
 hard-wired) and an unimplemented register, high bits hard-wired, a
 reserved width, a register, a high half and a command register that do
 not take their values back, decoding that does not turn off, a refusal
-at each step, and that no address register is ever written with decoding
-on.
+at each step, that no address register is ever written with decoding
+on, and that decoding is never turned back on while a half holds
+anything but what it held (a fake that watches every write of the
+command register, for halves that do not take their values back and for
+a refused putting back).
 
 **The controller.** The kernel takes the first function the walk kept of
 class 01, subclass 08, interface 02: mass storage, non-volatile memory,
@@ -1901,12 +1919,12 @@ physical memory, which `device::map` accepts: it holds no memory and
 shares no 2 MiB block with any. Then it turns memory decoding on in the
 command register (bit 1), if it is not on already, and reads it back;
 nothing else in the command register changes, bus mastering (bit 2)
-included, so the controller cannot start accesses of its own. Then it
-reads, through the mapping, CAP (two 32-bit reads, low half first), VS,
-CC and CSTS (NVM Express 1.4, "Register Definition"), in that order,
-each read-only or, for CC, a register whose read changes nothing, and
-decodes them with the `bismuth-nvme` library. It writes nothing to the
-controller.
+included, which stays as the firmware left it. Then it reads, through the
+mapping, CAP (two 32-bit reads, low half first), VS, CC and CSTS (NVM
+Express 1.4, "Register Definition"), in that order, aligned 32-bit reads
+as section 3, "Controller Registers", allows, none of them a register
+whose read clears anything, and decodes them with the `bismuth-nvme`
+library. It writes nothing to the controller.
 
 **The line.** Under QEMU, in the `pci-devices` scenario:
 
@@ -1947,14 +1965,32 @@ and carries on; that is the line on QEMU's default machine, on
 `pci-bridge`, and on `pci-host-bridge`, whose controller is behind a
 host bridge the walk does not follow ("Other host bridges").
 
+**What it leaves as found.** Under QEMU the firmware leaves the
+controller's command register at `0x0007`, I/O and memory decoding and
+bus mastering all on (QEMU's monitor, `xp /1wx 0xe0028004` read
+`0x00100007`, the same with and without the kernel's step), and leaves
+the controller enabled and ready (CC.EN 1, CSTS.RDY 1) with the admin
+queues its own NVMe driver set up, in memory the firmware owned. So
+memory decoding was already on (the kernel writes nothing to turn it
+on), and the controller could still start accesses of its own, at
+whatever its left-over queues point to; the kernel gives it no command,
+no doorbell write and no queue memory, so nothing of the kernel's asks it
+to. That the controller starts no access unasked, and that the memory
+those queues lie in is not memory the kernel has since given out, is not
+established. Both are dealt with when the driver first resets the
+controller, its next step, which is when bus mastering is decided too.
+
 **When it goes wrong.** Every failure is a line, `BISMUTH KERNEL NVME
 ERROR: <ssss:bb:dd.f> ` and the reason, and the kernel carries on to the
 screen: `its bus is not among the mappings the PCI walk kept`; `sizing
 its first address register: ` and `there is no address register in slot
 <n>`, `a 64-bit address register in its last slot, <n>`, `decoding did
 not turn off for the sizing: the command register reads <value>`, `the
-register at <offset> reads <value> after <value> was written back`, `the
-address register's read-back is not a size: low=<value> high=<value>`,
+register at <offset> reads <value> after <value> was written back` (the
+command register, or an address register's half, followed then by `, so
+memory and I/O decoding were left off`), `the register at <offset> may
+not be read back after <value> was written back, so memory and I/O
+decoding were left off`, `the address register's read-back is not a size: low=<value> high=<value>`,
 `the address register has a reserved width: low=<value> high=<value>` or
 a refused access in the device area's words (`the register may not be
 read at <offset>`, which a write gives too, or `the register is not
@@ -1980,12 +2016,15 @@ Codes", for base class 01; PCI Express Base Specification, ECAM, for the
 4 KiB of each function; NVM Express Base Specification 1.4, "PCI
 Header" (MLBAR, MUBAR) and "Register Definition" (CAP, VS, CC and CSTS at
 0x00, 0x08, 0x14 and 0x1C, their fields as `bismuth-nvme` reads them).
-Written from memory and not checked section by section: the subclass 08
-and interface 02 for NVM Express (from the PCI Code and ID Assignment
-Specification); that the sizing note asks for decoding off rather than
-merely advising it; that NVMe's 64-bit registers may be read as two
-32-bit halves and that reading CAP, VS, CC and CSTS has no side effect;
-the 512 KiB of doorbells behind the 2 MiB bound; and that the firmware's NVMe driver
+Checked against the NVM Express 1.4 text: that its registers may be read
+with aligned 32-bit accesses, CAP as two halves (section 3, "Controller
+Registers"), and that none of CAP, VS, CC and CSTS is cleared by reading;
+not found stated there in so many words, that reading them has no other
+effect. Written from memory and not checked section by section: the
+subclass 08 and interface 02 for NVM Express (from the PCI Code and ID
+Assignment Specification); that the sizing note asks for decoding off
+rather than merely advising it; the 512 KiB of doorbells behind the 2 MiB
+bound; and that the firmware's NVMe driver
 may leave the controller enabled after boot services end (seen under
 QEMU, not read anywhere).
 
