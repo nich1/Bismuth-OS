@@ -10,8 +10,8 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Fifty-one scenarios, below, three of which compare a picture of the screen |
-| Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | The scenarios below, three of which compare a picture of the screen |
+| Before-and-after snapshots | Growth nobody explained | Every pull request | Two snapshots, the footprint and the stack figures; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
 | Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
@@ -38,9 +38,12 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty-one scenarios (the thirty-nine rows of the table in
+There are fifty-one scenarios: the thirty-nine rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
-it): a good boot, kernel files that are
+it. The boot test fails before it boots if this count, or the one in
+`docs/boot.md`, is not the number it runs, and after, if the stack
+figures are not `snapshots/stack.txt`'s ("Stack figures", below). They
+are a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
@@ -66,7 +69,7 @@ a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
 large enough for its frame tracker's bitmap, a machine without an HPET
 (the timer is measured against the interval timer), one without an HPET
-or an interval timer, a kernel whose timer never fires, and twelve
+or an interval timer, a kernel whose timer never fires, and the
 deliberate faults, all made on the kernel's own address table, two of
 them through the map of physical memory, one at a lower-half address the
 firmware had mapped, one into the kernel's first device mapping and one
@@ -232,18 +235,14 @@ now draws a line only once it is whole on the serial port): the kernel's
 lines all end in a newline before the capture, so the same text reaches
 the console, and both `screen` and `screen-fault` compared equal.
 
-Nor did it change when the timer's and the PCI walk's lines came before
-the screen: a normal boot then draws 23 lines from the tables' line on,
-1,970 bytes replayed from before the screen was ready and none lost, the
-longest 152 characters, so on the 160 by 50 cells nothing wraps or
-scrolls (`screen-fault` adds its `FAULT` line, still well inside the 50
-rows). Both compared equal, `screen` in 3.3 s and `screen-fault` in 3.2 s.
-With the NVMe line after the walk's (the none line, on that machine), a
-normal boot draws 24 lines, 2,055 bytes replayed and none lost; both
-compared equal again, in 3.5 s and 3.7 s. With the `ACPI` line's
-`x2nmis=`, `listed=`, `read=` and `skipped=` as well, still 24 lines,
-the longest 151 characters, 2,091 bytes replayed and none lost; both
-compared equal, in 3.4 s and 3.3 s.
+Nor did it change as the timer's, the PCI walk's and the NVMe lines came
+before the screen: a normal boot's lines from the tables' line on fit
+the 160 by 50 cells without wrapping or scrolling (`screen-fault` adds
+its `FAULT` line, still inside the 50 rows), and what it replays from
+before the screen was ready fits the 4 KiB buffer, none lost. How many
+bytes each boot replayed is its `SCREEN` line's `replayed=`, which the
+boot test's output shows; it is not in a snapshot, since it moves by one
+between runs of the same build, as the digits of the timer's line do.
 
 With the console's grid (`docs/kernel.md`, "The screen") the kernel no
 longer reads the frame buffer, and `screen-scroll` was added so that a
@@ -572,8 +571,8 @@ report is stored in the repository; every pull request shows the difference,
 and each changed line has to be explained. Growth nobody explained fails the
 check.
 
-The footprint snapshot exists; every other snapshot below is planned, and
-each arrives with the feature it measures.
+The footprint and stack figures snapshots exist; every other snapshot
+below is planned, and each arrives with the feature it measures.
 
 ### Footprint (in place)
 
@@ -628,6 +627,59 @@ Limits to know about:
   of code that generates code) is not seen.
 - Planned: the work needed to reach the first line of output. It is not
   measured yet.
+
+### Stack figures (in place)
+
+Four of the kernel's lines say how deep below its top its 64 KiB stack
+went during one step, as `stack=<bytes>`: `PHYSICAL MAP` (the proof of
+the map), `ACPI` (the reading of the ACPI tables), `TIMER` (from the
+calibration to the last tick, interrupt frames included) and `PCI WALK`
+(the walk of the PCI buses); `docs/kernel.md`, "How deep the stack
+goes", says how. Each includes `kernel_main`'s own frame, so a change to
+what that function keeps usually moves all four, though not always by
+the same amount. The boot test holds each to a
+bound well above it (`PROOF_STACK_LIMIT`, `ACPI_STACK_LIMIT`,
+`TIMER_STACK_LIMIT` and `WALK_STACK_LIMIT` in `xtask/src/main.rs`), so
+that only a step that grows much deeper fails there.
+
+The figures are in `snapshots/stack.txt`, which `cargo xtask test
+--update` writes once every scenario has passed. For each figure it
+gives the value most scenarios share, then each scenario whose figure
+differs, by name (the `fault-read-hole` and `screen-scroll` kernels are
+builds of their own, most likely with a slightly different
+`kernel_main` frame), then
+the deepest, where it was seen and how far it is under its bound; then
+each scenario with the figures it prints (`all`, `none`, or their
+names). A build gives the same figures on every run. A separate file and
+not lines of `snapshots/footprint.txt`: the footprint is measured from a
+build, without QEMU, and these only by booting.
+
+`cargo xtask test`, and so `cargo xtask check`, compares them once every
+scenario has passed, and fails with a line for each figure that moved:
+
+```text
+check: boot test: FAILED: the stack figures differ from snapshots/stack.txt:
+check: boot test: TIMER stack in screen-scroll: <bytes> in snapshots/stack.txt, <bytes> now (+32)
+```
+
+When the value most scenarios share moved, that is one line (`ACPI
+stack, the value most scenarios share: ...`), and after it a scenario is
+named whenever its own figure moved by another amount than the shared
+value did, with its old and new figure, or, if its figure stayed where
+it was, saying it did not move; a scenario whose figure moved by exactly
+the shared value's amount is not named, so a change that moves every
+figure alike prints one line a figure. When the shared value did not
+move, a scenario is named if its figure moved. A scenario added or gone,
+or a figure a scenario started or stopped printing, is a line of its
+own. A
+failure says the stack use changed, not that it is too deep, which is
+what the bounds catch. If the change is intended, run `cargo xtask test
+--update`, commit `snapshots/stack.txt` and say in the pull request why
+each figure moved; if it is not, find what grew.
+
+The `SCREEN` line's `replayed=` is not in the snapshot: it moves by one
+between runs of the same build. The boot test holds it from 1 to the
+4 KiB buffer and shows each boot's value.
 
 ### Performance
 

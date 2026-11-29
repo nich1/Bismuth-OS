@@ -319,40 +319,20 @@ live can be below the stack pointer when it is filled: the kernel's target
 has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
-as well as with the proof: in the debug kernel the boot test runs it is
-13,136 bytes, with 256 MiB and with 5 GiB alike, and 13,152 in the
-`fault-read-hole` kernel, a build of its own, since `kernel_main` holds
-the reference clock for the NVMe controller's reset, 96 bytes more
-("Reaching a device"); before that 13,040, and 13,056 in the
-`fault-read-hole` kernel, since the ACPI reading
-keeps its tables already read; before that 12,944, and 12,960 in the
-`fault-read-hole` kernel, since the device area, the
-record of the kernel's table frames and what the PCI walk keeps moved
-out of that frame into statics ("Records that live for the whole run");
-before that 16,848, and 16,864 in the `fault-read-hole` kernel, since
-the device area's record of what it mapped and the record of the
-kernel's table frames, 520 and 264 bytes, joined that frame; before that
-16,064, and 16,080 in
-the `fault-read-hole` kernel, since `kernel_main` holds what the
-PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
-before that 12,896 with 256 MiB and with 5 GiB alike, and 12,912 in the
-`fault-read-hole` kernel (12,144, and 12,160 with 5 GiB, before the ACPI
-reading came to keep the MCFG and skip the tables it cannot read, which grew
-`kernel_main`'s frame by 752 bytes, as the `TIMER` figure shows
-too; 11,888 with the timer and the walk but
-not the screen, whose step, merged in after them, grew `kernel_main`'s
-frame by 256 bytes, as the `TIMER` and `PCI WALK` figures show too;
-11,696 with the timer and not the PCI walk, 11,712 with
-the walk and not the timer; 11,520 before both the ACPI reading kept the
-MADT and the HPET table for the interrupt controllers and the kernel's
-lines grew from 160 to 256 bytes for the PCI walk's, two of which are in
-that frame; 10,720 before the ACPI reading added its locals to
-`kernel_main`, 11,280 before the free memory it keeps there, below,
-11,424 before the switch to its own table and the device mapping, whose
-results it keeps there too);
-the test allows up to 24,576, so a
-change that makes it much deeper fails there while 40 KiB of the stack are
-still free. (The write test once kept its 4 KiB of saved words in an array
+as well as with the proof, and so do the `ACPI`, `TIMER` and `PCI WALK`
+figures, measured the same way: whatever `kernel_main` comes to keep
+usually moves all four, by about its size or more in the debug build,
+and not always by the same amount or all of them (keeping the ACPI
+tables moved the proof's figure and the timer's and not the walk's; the
+three records took 3,960 bytes and the figures came down by 3,904). It is the same with 256 MiB and with
+5 GiB. The `fault-read-hole` and `screen-scroll` kernels are builds of
+their own, and their figures differ from the normal kernel's by a few
+words: most likely `kernel_main`'s frame, which their features change;
+that was not looked into further. Each scenario's
+figures are in `snapshots/stack.txt`, which the boot test compares on
+every run (`docs/testing.md`, "Stack figures"). The test allows up to
+24,576 for the proof, so a change that makes it much deeper fails there
+while 40 KiB of the stack are still free. (The write test once kept its 4 KiB of saved words in an array
 moved by value, copied several times without optimisation: 63,784 bytes,
 less than 2 KiB from the guard page.) The tables `translate` reads are
 copied 4 KiB at a time onto the stack; the walk reads single entries and
@@ -503,7 +483,7 @@ lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
 pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n> stack=<bytes>`,
 under QEMU with one processor:
 
-`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=13304`
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=...`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
   entries (type 9) that are enabled and whose ID no local APIC entry
@@ -546,16 +526,12 @@ under QEMU with one processor:
 - `stack`: how deep below its top the reading took the kernel's stack,
   measured as for the proof of the map and the walk of the PCI buses (the
   stack marked just before, scanned just after), so `kernel_main`'s own
-  frame is in it: 13,304 bytes in the debug kernel the boot test runs,
-  13,320 in the `fault-read-hole` kernel and 13,400 in the
-  `screen-scroll` one, 4 KiB of it the bitmap of x2APIC IDs the processor
-  count checks.
+  frame is in it, and 4 KiB of it is the bitmap of x2APIC IDs the
+  processor count checks (the figures: `snapshots/stack.txt`).
   The bitmap stays on the stack; what was cut is the reading's own frame,
   which is gone before the count runs (`acpi::keep_tables` is a function
-  of its own): measured the same way before, with both on the stack
-  together, the same boot took 17,032, against 16,328 with the cut, both
-  before the kernel's long-lived records moved out of `kernel_main`'s
-  frame.
+  of its own): when the cut was made, it took the same boot's figure down
+  by 704 bytes (a historical figure).
   The boot test holds it to 24 KiB.
 
 Addresses are hexadecimal without leading zeros. This line only reports
@@ -673,12 +649,7 @@ returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes when it was added; 16,848 with the record
-of table frames inside it, which added 264; 12,944 once the record
-and the kernel's other two long-lived records were statics; 13,040 once
-the ACPI reading kept its tables already read; 13,136 now that it holds
-the reference clock for the NVMe controller's reset too, "The map of
-physical memory"). When an
+figures ("The map of physical memory"). When an
 interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
@@ -917,15 +888,13 @@ the writable segment's 3,448 more bytes of zeroed data and 536 of
 initialised data taking it into one more page.
 
 **What the stack gained.** In the debug kernel the boot test runs, every
-`stack=` figure came down by 3,904 bytes: the proof's from 16,848 to
-12,944 (16,864 to 12,960 in the `fault-read-hole` kernel), the timer's
-from 15,360 to 15,392 down to 11,456 to 11,488, the walk's from 21,272
-to 17,368 (21,288 to 17,384), with 256 MiB and with 5 GiB alike. The
-three records are 3,960 bytes (528, 264 and 3,168); the 56 the frame
-did not lose are, by the count of what it holds now and not read from
-the compiled code, the references (three locals and one inside
-`Memory`, which shrank by 256 bytes) and the debug build's slots for the
-three answers before they are checked.
+`stack=` figure came down by 3,904 bytes when the records moved, with
+256 MiB and with 5 GiB alike (a historical figure). The three records
+are 3,960 bytes (528, 264 and 3,168); the 56 the frame did not lose are,
+by the count of what it held then and not read from the compiled code,
+the references (three locals and one inside `Memory`, which shrank by
+256 bytes) and the debug build's slots for the three answers before they
+are checked.
 
 **Exactly one device area.** The soundness of `device::lend_bytes`, and
 of every register access, rests on no physical page being mapped twice,
@@ -1652,7 +1621,7 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11648`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=...`
 
 the clock, the measured rate after the divisor, how many measurements
 were taken, how many of them were set aside for a wide bracket and
@@ -1661,34 +1630,20 @@ ticks counted after the first, their time in microseconds, and how deep
 the stack went from before the calibration to after the last tick,
 interrupt frames included, measured as the proof's figure is (from the
 stack's top, so it includes `kernel_main`'s and `start_timer`'s frames).
-It grew from 6,720 to about 8,930 bytes with the register tests, whose
-arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
-calibration's several measurements (`calibrate_and_tick` keeps them for
-`timing::settle`), and to 10,400 once the PCI walk joined the kernel,
-and to 10,656 once the screen did (`kernel_main`'s frame, which the
-figure includes, 256 bytes larger), and to 11,408 once the ACPI reading
-came to keep the MCFG and skip the tables it cannot read (the same
-frame, 752 bytes larger), and to 14,576 once `kernel_main`
-held what the walk keeps ("Reaching a device"), and to 15,360 with the
-records of device mappings and table frames in that frame too (784
-bytes). At its deepest over the boot test's scenarios, 15,472 in the
-`screen-scroll` kernel (112 bytes more than the normal kernel, as on its
-`PHYSICAL MAP` and `PCI WALK` lines, 16,960 and 21,384, so most likely
-`kernel_main`'s frame; not looked into further; 15,392 with
-`fault-interrupts-on`), that left 912 bytes under the boot test's
-bound of 16 KiB. The three records then moved out of that frame into
-statics ("Records that live for the whole run"), and it came down to
-11,456, 11,568 at its deepest in the `screen-scroll` kernel (11,488
-with `fault-interrupts-on`): 4,816 bytes under the bound. Once the ACPI
-reading kept its tables already read (80 bytes more of `kernel_main`'s
-frame), it was 11,536, 11,648 at its deepest in the `screen-scroll`
-kernel (11,568 with `fault-interrupts-on`): 4,736 bytes under the bound.
-Once `kernel_main` kept the reference clock for the NVMe controller's
-reset (96 bytes of `kernel_main`'s frame, 16 more elsewhere; taking the
-clock out of the reference by value had first cost 272 in all, the
-debug build copying the whole reference onto `start_timer`'s frame), it
-is 11,648, 11,744 at its deepest in the `screen-scroll` kernel (11,680
-with `fault-interrupts-on`): 4,640 bytes under the bound.
+The register tests' arrays and `hlt` interrupt frame sit on it, and so do
+the calibration's several measurements (`calibrate_and_tick` keeps them
+for `timing::settle`). It is deepest in the `screen-scroll` kernel, whose
+`kernel_main` frame is a little larger, as its `PHYSICAL MAP` and `PCI
+WALK` figures show too, and a little deeper with `fault-interrupts-on`
+than in the normal kernel; each scenario's figure, the deepest and its
+room under the boot test's bound of 16 KiB are in `snapshots/stack.txt`.
+That room was once down to 912 bytes, when `kernel_main` held the three
+long-lived records in its frame, before they moved into statics
+("Records that live for the whole run"; a historical figure). Taking the
+reference clock out of its reference by value, when `kernel_main` came
+to keep it for the NVMe controller's reset, at first cost 272 bytes in
+all, the debug build copying the whole reference onto `start_timer`'s
+frame (a historical figure).
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1783,8 +1738,7 @@ middle over the comparison ran from 10,015,500 to 16,101,100 ns (the
 stretch lasting longer when the host stalls the guest), and the interval
 timer's time was from 6.6% below to 2.2% above it on a loaded host,
 within 0.1% on an idle one; every comparison agreed on its first
-attempt. The `stack=` figure was from 8,928 to 9,056 bytes before this
-change and from 9,632 to 9,664 with it.
+attempt.
 
 **When it goes wrong.** `BISMUTH KERNEL TIMER ERROR: ` and one of: `the
 HPET's period is zero or above 100 ns: capabilities=<value>`, `the
@@ -1859,26 +1813,8 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 11,648 to 11,680 bytes from the stack's top
-over the boot test's scenarios, and 11,744 in the `screen-scroll` kernel
-(11,536 to 11,568, and 11,648 in the `screen-scroll` kernel, before
-`kernel_main` kept the reference clock for the NVMe controller's reset;
-11,456 to 11,488, and 11,568 in the `screen-scroll` kernel, before the
-ACPI reading kept its tables already read; 15,360 to 15,392, and 15,472
-in the `screen-scroll` kernel, before the
-device area, the record of table frames and the walk's record, 3,904
-bytes of the frame, moved into statics; 14,576 to 14,608, and 14,688 in
-the `screen-scroll` kernel, before the records of device mappings and
-table frames, 784 bytes, joined `kernel_main`'s frame; 11,408 to 11,440
-before `kernel_main`
-held the walk's record; 10,656 to 10,688 before the ACPI reading
-came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
-752 bytes; 10,400 to 10,432 before the screen's
-step joined the kernel; 9,632 to 9,664 before the PCI walk's
-step joined the kernel, whose lines grew the kernel's line type from 160
-to 256 bytes; 6,720 before the register tests; 8,928 to 9,056 while the
-calibration took one measurement), includes it,
-and the boot test holds it to 16 KiB.
+on the `TIMER` line includes it, and the boot test holds it to 16 KiB
+(the figures: `snapshots/stack.txt`).
 
 **A fault inside the handler, or with interrupts on.** A fault is
 delivered through its own vector's stub, which reports and stops, on the
@@ -2110,7 +2046,7 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17464`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=...`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
@@ -2142,28 +2078,12 @@ a bus: `Ecam::map_bus` held both the table builder's reader
 a 4 KiB buffer, about 9 KiB of frame, and called the builder's
 constructor, about 4 KiB more, from inside it. The two steps are now
 functions of their own, never inlined, so only one reader is on the
-stack at a time. The stack figure on the walk's line went from 19,080
-bytes (19,416 with the bus limits added) to 15,448 in the debug kernel
-on every scenario the boot test walks in, 15,464 in the
-`fault-read-hole` kernel (an earlier review measured 14,744 for the
-old code with the pages' lookups taken out, the lookup's reader with
-them); with the timer's step before the walk it was 15,624, and 15,640
-in the `fault-read-hole` kernel; with the screen's step in the kernel
-too, 15,880, and 15,896 in the `fault-read-hole` kernel (all of these
-with the walk searching the ACPI tables for the MCFG itself); since the
-ACPI reading keeps the MCFG for the walk and skips the tables it cannot
-read, 16,856, and 16,872 in the `fault-read-hole` kernel: 976 bytes
-more, 752 of them `kernel_main`'s larger frame; with the record of what
-the walk keeps in `kernel_main`'s frame too, 20,520, and 20,536 in the
-`fault-read-hole` kernel; with the records of device mappings and table
-frames in that frame as well, 21,272, and 21,288 in the
-`fault-read-hole` kernel; with all three records moved out of it into
-statics ("Records that live for the whole run"), 17,368, and 17,384 in
-the `fault-read-hole` kernel; with the reference clock kept there as
-well, 17,464, and 17,480 in the `fault-read-hole` kernel. It includes
-the frame of `kernel_main` and the
-mapping's own depth. The boot test allows up to 32,768, so a walk that
-grows much deeper fails there with half the stack free.
+stack at a time; the split took the walk's figure down by 3,632 bytes
+when it was made (a historical figure). The figure includes the frame of
+`kernel_main` and the mapping's own depth; without the MCFG
+(`mcfg-refused`) there is no mapping, and it is far smaller. The figures
+are in `snapshots/stack.txt`. The boot test allows up to 32,768, so a
+walk that grows much deeper fails there with half the stack free.
 
 **When it goes wrong.** What is about one function is skipped, as
 above. What is not stops the kernel: each is its own line, `BISMUTH
@@ -3268,13 +3188,11 @@ while the console drew gave a whole report after a whole line three
 times out of three, where drawing each piece had cut the line before the
 report once in three.
 
-**What was printed before.** The kernel's lines up to the screen's, 2,103
-bytes under QEMU (2,131 with 5 GiB, up to 2,481 with the boot test's
-added devices: the controllers', the timer's, a line per PCI function
-and the NVMe line come before the screen; 1,970 before the NVMe line
-and the `ACPI` line's `x2nmis=`, `listed=`, `read=` and `skipped=`,
-and 2,090 before its `stack=`),
-are kept as they are printed in a buffer of
+**What was printed before.** The kernel's lines up to the screen's (the
+controllers', the timer's, a line per PCI function and the NVMe line
+come before it, so the boot test's added devices make more; each boot's
+count is its `SCREEN` line's `replayed=`) are kept as they are printed
+in a buffer of
 4 KiB in the same static (`screen::Early`) and drawn first when the
 console is ready, after it clears the screen. The buffer was 2 KiB while
 the screen came straight after the leak test, at about 750 bytes; with
@@ -3295,7 +3213,7 @@ bgr or mask> scale=<n> cells=<columns>x<rows> fb=<address> at=<address>
 frames=<n> in-use=<n> replayed=<bytes> lost=<bytes>`, the first line drawn
 as it is printed, under QEMU:
 
-`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=2103 lost=0`
+`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=... lost=0`
 
 the resolution and format as the library read them, the scale and cells,
 the frame buffer's physical address and where it is mapped, the table
@@ -3352,7 +3270,7 @@ acceleration, with the debug kernel the boot test runs:
 
 - Starting the screen (the mapping, its checks, clearing 1280 by 800
   pixels and drawing the 745 bytes kept then, before the timer and the
-  walk came first; not measured again with 1,970) took about 0.4 s, about 1.7
+  walk came first; not measured again since) took about 0.4 s, about 1.7
   billion time-stamp ticks; a 256 MiB boot that reaches the kernel's end
   took 3.2 s with a display against 2.6 s with `-vga none` in the same
   run of the boot test, the firmware's own display work included.
@@ -3397,15 +3315,9 @@ acceleration, with the debug kernel the boot test runs:
   figures are the same before and after the line buffer, and depend a
   little on where the two calls go (a review with its own
   instrumentation saw 22,280, and the first version of this section
-  gave 19,096). The proof's figure on the `PHYSICAL MAP` line, 11,776
-  then, was the same as before the screen; with the timer and the PCI
-  walk merged in it was 12,144, and 12,896 once the ACPI reading
-  came to keep the MCFG and skip the tables it cannot read, 16,064 with
-  the walk's record, 16,848 with the records of device mappings and
-  table frames, 12,944 once those records and the walk's moved into
-  statics, 13,040 once the ACPI reading kept its tables already read,
-  and it is 13,136 with the reference clock kept for the NVMe reset
-  ("The map of physical memory").
+  gave 19,096); all three figures are from when the screen's step was
+  added (historical figures). The proof's figure on the `PHYSICAL MAP`
+  line did not change with the screen.
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
   full so that it scrolled, went to 3,343 bytes below the top of the
   double fault's stack (`fault-stack-overflow`) and 3,344 below the top
