@@ -90,7 +90,17 @@ pub unsafe extern "efiapi" fn efi_main(
     // SAFETY: boot services are running and `found` is the address the
     // firmware's configuration table gave.
     unsafe {
-        damage_madt(found)
+        damage_table(found, *b"APIC")
+    };
+    #[cfg(feature = "damage-mcfg")]
+    // SAFETY: as for `damage-madt`.
+    unsafe {
+        damage_table(found, *b"MCFG")
+    };
+    #[cfg(feature = "damage-madt-copy")]
+    // SAFETY: as for `damage-madt`.
+    unsafe {
+        damage_madt_copy(found)
     };
     #[cfg(feature = "move-listed-table")]
     // SAFETY: as for `damage_madt`.
@@ -297,7 +307,12 @@ fn read_kernel(
 ///
 /// As for [`table_of_tables`], and only the root pointer and the tables it
 /// leads to may be asked for, each with the length it states.
-#[cfg(any(feature = "damage-madt", feature = "move-listed-table"))]
+#[cfg(any(
+    feature = "damage-madt",
+    feature = "move-listed-table",
+    feature = "damage-mcfg",
+    feature = "damage-madt-copy"
+))]
 unsafe fn firmware_bytes(at: u64, length: usize) -> &'static [u8] {
     // SAFETY: by the contract the tables are identity mapped and readable,
     // and nothing writes them while the slice lives.
@@ -314,7 +329,12 @@ unsafe fn firmware_bytes(at: u64, length: usize) -> &'static [u8] {
 /// 2.10, section 2.3.4), and `root` must be the address the firmware's
 /// configuration table gave: its tables are the firmware's, in memory it
 /// gave over to them, which nothing else reads or writes meanwhile.
-#[cfg(any(feature = "damage-madt", feature = "move-listed-table"))]
+#[cfg(any(
+    feature = "damage-madt",
+    feature = "move-listed-table",
+    feature = "damage-mcfg",
+    feature = "damage-madt-copy"
+))]
 unsafe fn table_of_tables(root: u64) -> Option<(u64, usize, bismuth_acpi::TableList<'static>)> {
     use bismuth_acpi::{Header, Root, Rsdp, TableList};
     // SAFETY: by this function's contract; only the root pointer and the
@@ -379,17 +399,18 @@ unsafe fn move_listed_table(root: u64) {
     }
 }
 
-/// For the boot test's `damaged-madt` scenario only: flips the low bit of
-/// the MADT's OEM revision (byte 24 of its header, ACPI 6.5, section
-/// 5.2.6), so that its checksum fails and nothing else about it changes.
-/// Finds it from the root pointer at `root` through the table of tables,
-/// with the ACPI reader; does nothing if a step fails.
+/// For the boot test's `damaged-madt` and `mcfg-refused` scenarios only:
+/// flips the low bit of the OEM revision (byte 24 of its header, ACPI 6.5,
+/// section 5.2.6) of the first listed table whose signature is
+/// `signature`, so that its checksum fails and nothing else about it
+/// changes. Finds it from the root pointer at `root` through the table of
+/// tables, with the ACPI reader; does nothing if a step fails.
 ///
 /// # Safety
 ///
 /// As for [`table_of_tables`].
-#[cfg(feature = "damage-madt")]
-unsafe fn damage_madt(root: u64) {
+#[cfg(any(feature = "damage-madt", feature = "damage-mcfg"))]
+unsafe fn damage_table(root: u64, signature: [u8; 4]) {
     use bismuth_acpi::Header;
     // SAFETY: by this function's contract.
     let Some((_, _, list)) = (unsafe { table_of_tables(root) }) else {
@@ -398,14 +419,68 @@ unsafe fn damage_madt(root: u64) {
     // SAFETY: as above; the listed tables' headers, 36 bytes each.
     let bytes = |at: u64, length: usize| unsafe { firmware_bytes(at, length) };
     for address in list.addresses() {
-        if Header::read(bytes(address, 36)).is_ok_and(|header| header.signature == *b"APIC") {
+        if Header::read(bytes(address, 36)).is_ok_and(|header| header.signature == signature) {
             let byte = (address + 24) as *mut u8;
-            // SAFETY: the MADT's header is identity mapped firmware memory
+            // SAFETY: the table's header is identity mapped firmware memory
             // that holds ACPI tables, which nothing else uses meanwhile; no
             // slice of it is alive here.
             unsafe { byte.write_volatile(byte.read_volatile() ^ 0x01) };
             return;
         }
+    }
+}
+
+/// For the boot test's `madt-copy-refused` scenario only: writes a copy of
+/// the first listed MADT over the table the table of tables lists first,
+/// with the low bit of the copy's OEM revision (byte 24 of its header,
+/// ACPI 6.5, section 5.2.6) flipped so that its checksum fails. The table
+/// of tables is not changed, so it then lists that damaged MADT first and
+/// the good one after it. Does nothing if a step fails, if the first table
+/// is the MADT, or if it is shorter than the MADT (on QEMU it is the FACP,
+/// 244 bytes, against the MADT's 120).
+///
+/// # Safety
+///
+/// As for [`table_of_tables`]; and nothing may read the first listed table
+/// afterwards but the kernel, which does not need it (on QEMU the FACP).
+#[cfg(feature = "damage-madt-copy")]
+unsafe fn damage_madt_copy(root: u64) {
+    use bismuth_acpi::Header;
+    // SAFETY: by this function's contract.
+    let Some((_, _, list)) = (unsafe { table_of_tables(root) }) else {
+        return;
+    };
+    // SAFETY: as above; the listed tables' headers, 36 bytes each.
+    let header = |at: u64| Header::read(unsafe { firmware_bytes(at, 36) }).ok();
+    let Some(first) = list.addresses().next() else {
+        return;
+    };
+    let Some(madt) = list
+        .addresses()
+        .find(|&at| header(at).is_some_and(|h| h.signature == *b"APIC"))
+    else {
+        return;
+    };
+    let (Some(first_header), Some(madt_header)) = (header(first), header(madt)) else {
+        return;
+    };
+    if first == madt || first_header.length < madt_header.length {
+        return;
+    }
+    let (from, to) = (madt as *const u8, first as *mut u8);
+    // SAFETY: both tables are identity mapped firmware memory that holds
+    // ACPI tables, which nothing else uses meanwhile; the MADT's stated
+    // length is read from it and as many bytes are written into the first
+    // table, which states at least that length, so nothing is written past
+    // it (two tables that overlapped would only garble the copy); no slice
+    // of either is alive here.
+    unsafe {
+        for offset in 0..madt_header.length {
+            to.add(offset)
+                .write_volatile(from.add(offset).read_volatile());
+        }
+        let byte = to.add(24);
+        byte.write_volatile(byte.read_volatile() ^ 0x01);
     }
 }
 

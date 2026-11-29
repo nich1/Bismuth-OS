@@ -320,8 +320,8 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-16,064 bytes, with 256 MiB and with 5 GiB alike, and 16,080 in the
-`fault-read-hole` kernel, since `kernel_main` holds what the
+16,160 bytes, with 256 MiB and with 5 GiB alike, and 16,176 in the
+`fault-read-hole` kernel, since the ACPI reading keeps its tables already read (16,064 and 16,080 before), and since `kernel_main` holds what the
 PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
 before that 12,896 with 256 MiB and with 5 GiB alike, and 12,912 in the
 `fault-read-hole` kernel (12,144, and 12,160 with 5 GiB, before the ACPI
@@ -367,7 +367,9 @@ finds the root pointer through the firmware's configuration table and
 passes its address in the hand-off structure (`docs/handoff.md`); the
 kernel reads the tables once it has proved the map, through the map, in
 `kernel/src/acpi.rs`, which has no hardware code and is tested through
-`xtask`. Every byte of them is parsed by the `bismuth-acpi` library.
+`xtask`. Every byte of them is parsed by the `bismuth-acpi` library, and
+the HPET table's and the MCFG's own fields by the `bismuth-timers` and
+`bismuth-pci` libraries.
 
 **What may be read.** The kernel reads only memory the hand-off lists as
 ACPI reclaimable or ACPI preserved, wholly, inside the map's reach
@@ -406,38 +408,56 @@ outlives the reading.
 **The order.** The hand-off's root pointer; the XSDT if the root pointer
 names one (revision 2 or more and a non-zero address), else the RSDT, and
 it must have the signature the root pointer said; then, in the order the
-table of tables lists them, the header of every listed table; the first
-MADT is read whole, and so are the first HPET table (signature `HPET`,
-IA-PC HPET 1.0a, section 3.2.4), which the timer's calibration reads
-with the `bismuth-timers` library ("Calibrating the timer"), and the
-first MCFG, which the walk of the PCI buses reads with the `bismuth-pci`
-library ("The PCI buses"). QEMU lists its HPET table and MCFG after the
-MADT, so the reading goes on past it (`acpi::read_tables`), once, for all
-three. The reading comes before the deliberate faults, which now run on
-the kernel's own address table and so after the switch; the local
-interrupt controller's address it gives is what the kernel maps first.
+table of tables lists them, the header of every listed table. Three
+kinds are kept: the MADT, the HPET table (signature `HPET`, IA-PC HPET
+1.0a, section 3.2.4), which the timer's calibration uses ("Calibrating
+the timer"), and the MCFG, which the walk of the PCI buses uses ("The PCI
+buses"). A table of one of those kinds listed before one of its kind has
+been accepted is read whole and given to its own reader: the
+`bismuth-acpi` library's MADT reader, the `bismuth-timers` library's HPET
+table reader, the `bismuth-pci` library's MCFG reader. The first copy of
+each kind that its reader accepts is the one kept, already read: the
+clock and the walk are handed the reader's result and never read the
+bytes again, so nothing later refuses what the reading kept. A later copy
+of a kind already kept has only its header read. QEMU lists its HPET
+table and MCFG after the MADT, so the reading goes on past it
+(`acpi::read_tables`), once, for all three. The reading comes before the
+deliberate faults, which now run on the kernel's own address table and
+so after the switch; the local interrupt controller's address it gives
+is what the kernel maps first.
 
 **What is needed, and what is skipped.** The kernel needs the root
-pointer, the table of tables and the MADT: any of them that may not be
-read or that the reader refuses stops the reading, and so does a list
-with no MADT. Any other listed table it cannot read is skipped: a header
-that may not be read (out of ACPI memory, past the reach, in a block the
-map leaves out) or that states a length shorter than a header (zero, for
-example), and an HPET table or MCFG whose stated length runs out of ACPI
-memory. On real firmware some listed tables lie in reserved memory, which
-the kernel may not read; nothing ensures the MADT is not among them ("A
-known limit", below). A table whose header cannot be read cannot be told
-apart, so it may be the MADT; it is skipped like any other, and the first
-MADT listed after it whose header can be read is the one read. Only when
-the list has no MADT whose header can be read does the reading end with
-no MADT, and the error line says how many tables were skipped. A skipped
-HPET table or MCFG is as if none were listed (the
-next one listed of the same signature is read instead): the clock falls
-back to the interval timer and the PCI buses are not walked. Only the
-kept tables are read past their header, so a failing checksum is found
-only in those: the MADT's stops the kernel, the HPET table's is the
-`CLOCK FALLBACK` line, and the MCFG's is `BISMUTH KERNEL PCI NO MCFG: `
-and the reader's reason, and the kernel carries on without the buses.
+pointer, the table of tables and a MADT: either of the first two that may
+not be read or that the reader refuses stops the reading. Any listed
+table it cannot use is skipped, and the reading goes on: a header that
+may not be read (out of ACPI memory, past the reach, in a block the map
+leaves out) or that states a length shorter than a header (zero, for
+example), and a MADT, HPET table or MCFG whose stated length runs out of
+ACPI memory or that its reader refuses (a failing checksum, say). The
+three kinds are treated alike: a skipped copy is as if it were not
+listed, and the next copy listed of the same kind is tried instead. So a
+damaged MADT listed before a good one no longer stops the kernel: it is
+skipped and the good one read. On real firmware some listed tables lie in
+reserved memory, which the kernel may not read; nothing ensures the MADT
+is not among them ("A known limit", below). A table whose header cannot
+be read cannot be told apart, so it may be the MADT; it is skipped like
+any other. Only when no listed MADT is accepted does the reading end: if
+some MADTs were tried, the error line gives the last one's reason, and
+how many were tried when more than one was (`the MADT at <address>
+<reason>; MADTs tried: <n>`); if none had a header that could be read, it
+says the list has no MADT it could read and how many tables were skipped.
+With no HPET table or MCFG accepted the clock falls back to the interval
+timer and the PCI buses are not walked; when copies were listed and all
+refused, the line that says so gives the last one's reason, as the skip
+line words it: `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ` or
+`BISMUTH KERNEL PCI NO MCFG: ` and, for example, `the MCFG at 0xf776000
+fails its checksum`. The kernel carries on. That reason is kept with the
+reading's result (`acpi::Optional::Refused`), not taken from the skip
+lines, so it is there even when the skip line was past the limit below.
+An HPET table its reader accepts can still give a base of zero or one off
+a 4 KiB boundary, which the clock checks itself: that is the one
+`CLOCK FALLBACK` line for a table the reading kept, and a later copy is
+not tried for it.
 
 Each skipped table is a line before the `ACPI` line (or its error line),
 `BISMUTH KERNEL ACPI SKIPPED entry <n>: ` and the reason as an error line
@@ -445,19 +465,33 @@ words it, `<n>` counting the table of tables' entries from 0, for example
 
 `BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`
 
+or, for a MADT copy whose checksum fails,
+
+`BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at 0xf779000 fails its checksum`
+
 A table of tables can list millions of entries, so only the first 8
 skipped get a line of their own (`acpi::SKIPS_SHOWN`); if there are more,
 one more line, `BISMUTH KERNEL ACPI SKIPPED <n> more`, gives the count of
-the rest. The `listed-table-skipped` scenario boots a boot stage built
-with `move-listed-table`, which points the first entry at 640 KiB, and
-checks the skip line and the counts.
+the rest. Which skips get a line, and that count, are decided by
+`acpi::SkipLines`, which the unit tests hold to no line for 0 skips, one
+each for 1 and 8, and the count line for 9 and for 10,000. Three
+scenarios boot a boot stage built to change the firmware's tables:
+`listed-table-skipped` (built with `move-listed-table`, which points the
+first entry at 640 KiB) checks the skip line and the counts;
+`mcfg-refused` (`damage-mcfg`, which flips a byte of the MCFG so that its
+checksum fails) checks the skip line, the `PCI NO MCFG` line with the
+reason, a walk of no entries, the NVMe none line and a normal end; and
+`madt-copy-refused` (`damage-madt-copy`, which writes a copy of the MADT
+with a byte flipped over the FACP, the table QEMU lists first) checks that
+the damaged copy is skipped and the good MADT after it read, and a normal
+end.
 
 **The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
 lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
-pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n>`, under QEMU
-with one processor:
+pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n> stack=<bytes>`,
+under QEMU with one processor:
 
-`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0`
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=16328`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
   entries (type 9) that are enabled and whose ID no local APIC entry
@@ -494,9 +528,19 @@ with one processor:
   its LINT0 and LINT1 entries as type 4 entries do now, and those are
   written through the x2APIC's model-specific registers.
 - `listed`, `read`, `skipped`: how many tables the table of tables lists,
-  how many of them were read (their header, and the whole of the MADT,
-  the HPET table and the MCFG) and how many were skipped. `listed` is
-  their sum.
+  how many of them were read (their header, and the whole of each MADT,
+  HPET table and MCFG given to its reader and accepted) and how many were
+  skipped. `listed` is their sum.
+- `stack`: how deep below its top the reading took the kernel's stack,
+  measured as for the proof of the map and the walk of the PCI buses (the
+  stack marked just before, scanned just after), so `kernel_main`'s own
+  frame is in it: 16,328 to 16,344 bytes in the debug kernel the boot test
+  runs, 4 KiB of it the bitmap of x2APIC IDs the processor count checks.
+  The bitmap stays on the stack; what was cut is the reading's own frame,
+  which is gone before the count runs (`acpi::keep_tables` is a function
+  of its own): measured the same way before, with both on the stack
+  together, the same boot took 17,032.
+  The boot test holds it to 24 KiB.
 
 Addresses are hexadecimal without leading zeros. This line only reports
 what is there; the controllers are programmed from the MADT's own
@@ -507,7 +551,8 @@ ERROR: ` and then either `the hand-off gives no root pointer` (the
 firmware gave none, or the structure is older than 1.2), or `the <what>
 at <address> <problem>`, where `<what>` is `root pointer`, `RSDT`,
 `XSDT`, `table` (a listed table, while its header is read), `MADT`, or,
-on a skip line only, `HPET table` or `MCFG`, and
+on a skip line and the clock's and the walk's lines only, `HPET table` or
+`MCFG`, and
 `<problem>` is one of the refusals above (`reaches past the map of
 physical memory`, `is in a 2 MiB block the map leaves out`, `is in memory
 the map does not cover`, `is not in ACPI memory`), what the reader
@@ -515,8 +560,13 @@ refused (`has the wrong signature`, `fails its checksum`, `fails its
 extended checksum`, `states a length shorter than its fields`, `states a
 length past its bytes`, `names no table of tables`, `is not a whole number
 of entries`, `has an entry too short for its type at offset <n>`, `has an
-entry running past its end at offset <n>`, `is cut short`), or `lists no
+entry running past its end at offset <n>`, `is cut short`, and for an HPET
+table `is shorter than its 56 bytes` or `puts the registers outside
+memory`, for an MCFG `is shorter than its reserved bytes`, for either `is
+refused by the reader` for any other refusal), or `lists no
 MADT`, followed by ` it could read; tables skipped: <n>` when some were.
+A MADT's line is followed by `; MADTs tried: <n>` when every one of
+several listed was refused.
 For example `BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000
 fails its checksum`. No revision is refused: the reader takes any root
 pointer revision below 2 (1 is not defined) as the 20-byte form and any
@@ -533,11 +583,12 @@ that take it away on purpose see the error.
 leaves out or does not cover, such as reserved memory, or in memory of
 another kind. A table the kernel does without is then skipped with its
 line; the root pointer or the table of tables there is a clean error line
-naming it and its address. So is a MADT whose header can be read but whose
-whole table cannot; a MADT whose header cannot be read is skipped, and if
-no later one can be read, the error line says the list has no MADT it
-could read and how many tables were skipped. Giving such memory a mapping of its
-own, or accepting other kinds, is a later task.
+naming it and its address. A MADT there is skipped like any other table,
+whether its header or only its whole table cannot be read, and a later
+copy is tried; if none is accepted, the error line names the last one
+tried and why, or, if no header could be read, says the list has no MADT
+it could read and how many tables were skipped. Giving such memory a
+mapping of its own, or accepting other kinds, is a later task.
 
 ## Free memory
 
@@ -604,7 +655,7 @@ kernel because that function never returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes when it was added; 16,064 now, "The map
+figure (11,280 to 11,424 bytes when it was added; 16,160 now, "The map
 of physical memory"). When an interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
@@ -1170,15 +1221,17 @@ values that `timing::Tally` adds up, wrapping: the HPET's main counter
 up, 64 or 32 bits; channel 2 down, 16 bits.
 
 **The HPET.** From the HPET table (`bismuth_timers::hpet::Description`),
-its base must be non-zero and on a 4 KiB boundary
-(`timing::hpet_table`, `timing::check_hpet_base`; the library's reader
+which the ACPI reading kept once the library's reader accepted it ("The
+ACPI tables"), its base must be non-zero and on a 4 KiB boundary
+(`timing::hpet_base`, `timing::check_hpet_base`; the library's reader
 does not check these). A page-aligned base leaves the registers inside
 its page, so they cannot wrap past the top of the address range; a base
 past the processor's physical addresses is refused by the device
-mapping. A table the reader refuses, or a base refused here, is a
-malformed table: the kernel says so in `BISMUTH KERNEL CLOCK FALLBACK to
-the interval timer: <reason>` and uses the interval timer instead (shown
-in QEMU with the table cut to 40 bytes: `the HPET table is refused`). The
+mapping. A base refused here, or HPET tables listed and every one refused
+by the reading, means the kernel says so in `BISMUTH KERNEL CLOCK
+FALLBACK to the interval timer: <reason>` and uses the interval timer
+instead (for every table refused, the last one's reason as its skip line
+words it, such as `the HPET table at 0xf777000 fails its checksum`). The
 HPET is mapped as a device, 500h bytes: its general registers and as
 many as 32 timers' at 100h + 20h × N, which pass the 400h of the
 library's `REGISTERS_SIZE` from the 25th timer on, all inside its page.
@@ -1377,8 +1430,8 @@ figure includes, 256 bytes larger), and to 11,408 once the ACPI reading
 came to keep the MCFG and skip the tables it cannot read (the same
 frame, 752 bytes larger), and to 14,576 once `kernel_main`
 held what the walk keeps ("Reaching a device"). At its deepest over the
-boot test's scenarios, 14,608 with `fault-interrupts-on`, that leaves
-1,776 bytes under the boot test's bound of 16 KiB.
+boot test's scenarios, 14,608 with `fault-interrupts-on`, then 14,688 once the ACPI reading kept its tables already read (80 bytes more of `kernel_main`'s frame), that leaves
+1,696 bytes under the boot test's bound of 16 KiB.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1465,8 +1518,9 @@ calibration counted no local timer ticks`, `no periodic count for the
 measured rate: <n> Hz`, `no tick within <n> us`, `only <n> ticks arrived
 in the time allowed`, `the ticks took <n> us, less than the least <n>
 us`, `no time for <n> ticks fits in 64 bits`. The kernel stops with its
-failure code. A malformed HPET table (`the HPET table is refused`, `the
-HPET's base is zero or unaligned: <address>`) is not an error but the
+failure code. An HPET table refused while the tables were read (its
+reason as on its skip line), or one with a base the clock refuses (`the
+HPET's base is zero or unaligned: <address>`), is not an error but the
 `CLOCK FALLBACK` line.
 
 ## The interrupt path
@@ -1524,8 +1578,8 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 14,576 to 14,608 bytes from the stack's top
-over the boot test's scenarios (11,408 to 11,440 before `kernel_main`
+on the `TIMER` line, from 14,656 to 14,688 bytes from the stack's top
+over the boot test's scenarios (14,576 to 14,608 before the ACPI reading kept its tables already read; 11,408 to 11,440 before `kernel_main`
 held the walk's record; 10,656 to 10,688 before the ACPI reading
 came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
 752 bytes; 10,400 to 10,432 before the screen's
@@ -1581,18 +1635,22 @@ and last bus. The base is bus 0's even when the entry starts at a later
 bus.
 
 **Finding the MCFG.** `acpi::read_tables` keeps the first MCFG listed
-that it can read, whole, exactly its stated length, while it reads the
-other tables ("The ACPI tables"); an unreadable one is skipped there
+that it can read, whole, exactly its stated length, and that the
+library's reader accepts, while it reads the other tables ("The ACPI
+tables"); an unreadable or refused one is skipped there
 with its line. QEMU's is the fourth table the XSDT lists, after the FACP,
 the MADT and the HPET, at `0xf776000` in the capture
 `acpi/tests/data/qemu-q35.md` describes, on which that is tested. No
 MCFG is not an error: the kernel prints `BISMUTH KERNEL PCI NO MCFG`,
 then the walk's line with nothing walked, and carries on. The library
 checks the table (its checksum, its signature, a whole number of
-entries); one it refuses is not an error either, since the kernel can do
-without the buses: it prints `BISMUTH KERNEL PCI NO MCFG: ` and the
-reason, such as `the MCFG at 0xf776000 fails its checksum`, then the
-walk's line with nothing walked. Otherwise it prints a line for each
+entries) while the ACPI tables are read, and the walk is handed only a
+table it accepted; one it refuses is skipped there with its line and the
+next MCFG listed is tried. If every one listed is refused, that is not
+an error either, since the kernel can do without the buses: it prints
+`BISMUTH KERNEL PCI NO MCFG: ` and the last one's reason, such as `the
+MCFG at 0xf776000 fails its checksum`, then the walk's line with nothing
+walked (the `mcfg-refused` scenario). Otherwise it prints a line for each
 entry before walking any:
 
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`
@@ -2375,7 +2433,7 @@ acceleration, with the debug kernel the boot test runs:
   then, was the same as before the screen; with the timer and the PCI
   walk merged in it was 12,144, and 12,896 once the ACPI reading
   came to keep the MCFG and skip the tables it cannot read, and it is
-  16,064 with the walk's record
+  16,064 with the walk's record and 16,160 once the ACPI reading kept its tables already read
   ("The map of physical memory").
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
   full so that it scrolled, went to 3,120 bytes below the top of the

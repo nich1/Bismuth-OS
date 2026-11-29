@@ -172,19 +172,21 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         read: &read,
         physical: &physical,
     };
-    let mut skipped = 0u64;
+    let mut skips = acpi::SkipLines::new();
+    // How deep the reading takes the stack, for the line.
+    cpu::mark_stack();
     let result = acpi::read_tables(&read, &memory, &mut |skip| {
-        if skipped < acpi::SKIPS_SHOWN {
-            print_line(&serial, &acpi::skip_line(&skip));
+        if let Some(line) = skips.line(&skip) {
+            print_line(&serial, &line);
         }
-        skipped = skipped.saturating_add(1);
     });
-    if let Some(line) = acpi::more_skipped_line(skipped) {
+    let stack = cpu::stack_used();
+    if let Some(line) = skips.more() {
         print_line(&serial, &line);
     }
     let tables = match result {
         Ok(tables) => {
-            serial.write_str(acpi::summary_line(&tables.summary).as_str());
+            serial.write_str(acpi::summary_line(&tables.summary, stack).as_str());
             tables
         }
         Err(error) => {
@@ -239,7 +241,7 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         &mut memory,
         root,
         &mut devices,
-        tables.mcfg,
+        &tables.mcfg,
         &physical,
         &mut kept,
         &serial,
@@ -480,6 +482,17 @@ fn block(memory: &Memory) -> core::ops::Range<u64> {
 fn print_line(serial: &serial::Com1, line: &acpi::Line) {
     serial.write_str(line.as_str());
     serial.write_str("\n");
+}
+
+/// Prints the clock's fallback line if HPET tables were listed and the
+/// reading refused every one, with the last one's reason. A function of its
+/// own, never inlined, so that its line is not in `start_timer`'s frame,
+/// which the `TIMER` line's stack figure counts.
+#[inline(never)]
+fn refused_hpet(serial: &serial::Com1, hpet: &acpi::Optional<bismuth_timers::hpet::Description>) {
+    if let acpi::Optional::Refused(error) = hpet {
+        print_line(serial, &timing::refused_hpet_line(error));
+    }
 }
 
 /// Builds the kernel's own top-level table, switches to it and checks it,
@@ -777,15 +790,16 @@ fn start_timer(
             Err(failure) => fail(failure),
         }
     }
-    // SAFETY: the bytes are the firmware's HPET table as the ACPI reading
-    // found it, so its base, once checked, is the HPET's; `map` is
-    // `map_checked`, as above; nothing else in the kernel drives the HPET
-    // or the interval timer's channel 2 and port 61h; interrupts are off.
-    let reference =
-        match unsafe { controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) } {
-            Ok(reference) => reference,
-            Err(failure) => fail(failure),
-        };
+    refused_hpet(serial, &tables.hpet);
+    // SAFETY: the table is the firmware's HPET table as the ACPI reading
+    // found and its reader accepted it, so its base, once checked, is the
+    // HPET's; `map` is `map_checked`, as above; nothing else in the kernel
+    // drives the HPET or the interval timer's channel 2 and port 61h;
+    // interrupts are off.
+    let reference = match unsafe { controllers::reference(tables.hpet.accepted(), &mut map) } {
+        Ok(reference) => reference,
+        Err(failure) => fail(failure),
+    };
     if let Some(reason) = reference.fallback {
         print_line(serial, &timing::fallback_line(reason));
     }
