@@ -58,6 +58,7 @@ dependencies = [
  "bismuth-frames",
  "bismuth-handoff",
  "bismuth-paging",
+ "bismuth-pci",
 ]
 
 [[package]]
@@ -93,4 +94,5 @@ dependencies = [
  "bismuth-frames",
  "bismuth-handoff",
  "bismuth-paging",
+ "bismuth-pci",
 ]

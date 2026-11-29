@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-five scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-seven scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -36,13 +36,16 @@ QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
 interrupt hardware its ACPI tables describe.
 
-There are thirty-five scenarios: a good boot, kernel files that are
+There are thirty-seven scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, five where the kernel cannot read the ACPI
+processors and room for four, three with devices added to the machine (an
+NVMe and a USB controller; a USB controller behind a bridge behind a
+root port; a second host bridge with a root port and an NVMe controller
+on the buses it roots), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
@@ -54,19 +57,39 @@ mapped and one into the kernel's first device mapping. Three run with 5 GiB,
 rest, among them `fault-run-map`, run with 256 MiB. Every scenario whose
 kernel ends normally, and every fault scenario, expects its ACPI line, its
 frame tracker's line, the line for its switch to its own address table,
-the line for its first device mapping and its leak test's line, with the
-frames the tables took held to the tracker's counts. `docs/boot.md`, "How it is
+the line for its first device mapping, its leak test's line and the
+lines of its walk of the PCI buses, one per function QEMU's monitor
+lists for the machine, with the frames the tables took held to the
+tracker's counts. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
 fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
 on the development machine and a 5 GiB one about 4 s; the code host's
 machines have not been timed.
 
+**What the expected lines depend on.** Most expected lines hold what
+the boot test controls: the kernel file, the memory, the processors and
+the devices it adds. Two things it does not control shape the PCI lines.
+Which functions the machine has, where they are, their IDs, classes,
+header types and which address registers each has, of what kind, come
+from QEMU's machine type, `q35`, and its version (the boot test was
+written against QEMU 11.1.0); those are expected exactly, and a QEMU
+that changes its machine's devices fails them. The addresses in the
+address registers are placed by the firmware, so another firmware build,
+or another processor address width that makes it place 64-bit windows
+elsewhere, moves them; those are expected as any address (`[hex]`), in
+every function line of every scenario. None of the registers listed is
+at an address the machine fixes. The MCFG entry's base and buses on the
+`ECAM` line are what the firmware wrote into the table and are still
+expected exactly (`0xe0000000`, buses 00 to ff, which QEMU's firmware
+has used for this machine); a firmware that moves its window fails that
+line, and only that line, in each scenario that walks.
+
 Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
-the local interrupt controller, failed its leak test, or reported a
-fault; 35 means the boot stage reported a failure. All come from the
+the local interrupt controller, failed its leak test, could not walk
+the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the

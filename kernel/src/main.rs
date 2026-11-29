@@ -9,8 +9,10 @@
 //! its own side and prints what it found, reads the ACPI tables through the
 //! map and prints what interrupt hardware they describe, sets up its free
 //! memory, switches to an address table of its own and maps the local
-//! interrupt controller into its device area, runs its leak test, then one
-//! more line on the serial port, and stops.
+//! interrupt controller into its device area, runs its leak test, finds
+//! the MCFG among the ACPI tables and walks the PCI buses it describes,
+//! printing a line for each function found, then one more line on the
+//! serial port, and stops.
 
 #![no_std]
 #![no_main]
@@ -19,11 +21,13 @@ mod acpi;
 mod cpu;
 mod deliberate;
 mod device;
+mod ecam;
 mod entry;
 mod fault;
 mod frames;
 mod handoff;
 mod load;
+mod pci;
 mod physical;
 mod port;
 mod proof;
@@ -189,6 +193,9 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // The leak test, once the tables have taken their frames, so its
     // counts include them.
     leak_test(&mut memory, &physical, &serial);
+    // The PCI buses, once the leak test has its counts: the buses walked
+    // are mapped into the device area, and their table frames counted.
+    ecam::walk_buses(&mut memory, root, &mut devices, &read, &physical, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,
