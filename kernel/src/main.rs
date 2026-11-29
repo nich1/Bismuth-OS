@@ -13,7 +13,8 @@
 //! the interrupt controllers, calibrates its timer and takes ten timer
 //! interrupts, finds the MCFG among the ACPI tables and walks the PCI
 //! buses it describes, printing a line for each function found, reaches
-//! the first NVMe controller found and prints what its registers say, then, if
+//! the first NVMe controller found and prints what its registers say,
+//! resets it and turns its bus mastering off and prints that, then, if
 //! the boot stage found a screen, maps its frame buffer, replays the lines
 //! printed so far onto it and draws every later line there as well as on
 //! the serial port, then prints one more line, and stops.
@@ -218,8 +219,9 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // The interrupt controllers, the reference clock and the timer, after
     // the leak test, so its line keeps its counts, and before the
     // deliberate faults, so every fault is taken with the controllers set
-    // up (`docs/kernel.md`, "The interrupt controllers").
-    start_timer(
+    // up (`docs/kernel.md`, "The interrupt controllers"). The reference
+    // clock is kept for the later waits that need time.
+    let clock = start_timer(
         &mut memory,
         root,
         &mut devices,
@@ -245,9 +247,18 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         &serial,
     );
     // The first NVMe controller the walk kept: its register block sized,
-    // mapped after the buses' pages, decoding on, its registers read. Any
+    // mapped after the buses' pages, decoding on, its registers read, then
+    // reset, timed by the clock, and its bus mastering turned off. Any
     // failure is a line and the kernel goes on.
-    storage::read_controller(&mut memory, root, &mut devices, &physical, &kept, &serial);
+    storage::read_controller(
+        &mut memory,
+        root,
+        &mut devices,
+        &physical,
+        &kept,
+        &clock,
+        &serial,
+    );
     // The screen, if the boot stage found one, last before the deliberate
     // faults: the lines printed so far are replayed onto it from the early
     // text, and from here every line is drawn there too, the fault reports
@@ -721,7 +732,8 @@ fn device_failed(serial: &serial::Com1, error: space::DeviceError) -> ! {
 /// the legacy controllers moved and masked if the MADT has them; the local
 /// controller at `lapic`; every I/O controller mapped and masked; the
 /// reference clock; the calibration and the ticks, with how deep the stack
-/// went meanwhile. On a failure prints its error line and stops.
+/// went meanwhile; returns the reference clock, kept for later waits. On a
+/// failure prints its error line and stops.
 fn start_timer(
     memory: &mut Memory,
     root: u64,
@@ -730,7 +742,7 @@ fn start_timer(
     lapic: &device::Registers,
     tables: &acpi::Tables,
     serial: &serial::Com1,
-) {
+) -> controllers::Timekeeper {
     let fail = |failure: controllers::Failure| -> ! {
         match failure {
             controllers::Failure::Interrupts(error) => {
@@ -781,7 +793,7 @@ fn start_timer(
     // found it, so its base, once checked, is the HPET's; `map` is
     // `map_checked`, as above; nothing else in the kernel drives the HPET
     // or the interval timer's channel 2 and port 61h; interrupts are off.
-    let reference =
+    let mut reference =
         match unsafe { controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) } {
             Ok(reference) => reference,
             Err(failure) => fail(failure),
@@ -818,6 +830,7 @@ fn start_timer(
         }
         Err(failure) => fail(failure),
     }
+    reference.keep()
 }
 
 /// Plans the frame tracker from the hand-off's regions, lends the block

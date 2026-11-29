@@ -111,6 +111,9 @@ mod kernel_nvme;
 use kernel_found as found;
 #[cfg(test)]
 use kernel_pci as pci;
+// The NVMe controller's reset finds the counted waits as `crate::timing`.
+#[cfg(test)]
+use kernel_timing as timing;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -764,7 +767,7 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against 16,064 to 16,080 measured
+/// use, as its line reports them: 24 KiB, against 16,160 to 16,176 measured
 /// in the debug kernel the boot test runs, so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
@@ -942,7 +945,7 @@ fn default_screen_line() -> String {
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
 /// The most bytes of its stack the kernel's walk of the PCI buses may use,
-/// as its line reports them: 32 KiB, against 20,520 to 20,536 measured in
+/// as its line reports them: 32 KiB, against 20,616 to 20,632 measured in
 /// the debug kernel the boot test runs, so a change that makes the walk
 /// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
@@ -1014,6 +1017,20 @@ fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
 const NO_NVME: &str =
     "BISMUTH KERNEL NVME none: no function of class 01 08 02 among those the PCI walk kept";
 
+/// The kernel's line once it has taken QEMU's NVMe controller from the
+/// firmware (`kernel/src/nvme.rs`): found enabled and ready, CC written,
+/// then disabled and not ready, without fatal status, and its bus
+/// mastering, which the firmware left on, off, the command register then
+/// reading 3 (I/O and memory decoding). The wait is held only to the
+/// controller's own bound, CAP.TO's 7.5 s, which the kernel enforces
+/// itself, since how long it takes under QEMU depends on the host; and
+/// from below at 1 us, which any clock that moves at all between the
+/// wait's first reading and its first turn gives (the HPET's 10 ns ticks,
+/// on this machine), so that a clock that does not move fails.
+const NVME_RESET: &str = "BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 \
+                          wrote=1 enabled=0 ready=0 fatal=0 waited=[1..=7500000]us \
+                          was-master=1 master=0 command=0x3";
+
 /// What QEMU's NVMe controller's first address register decodes: 16 KiB,
 /// as its monitor gives it (`info pci`: `BAR0: 64 bit memory at
 /// 0xc000000000 [0xc000003fff]`, `nvme/tests/data/qemu-registers.md`).
@@ -1039,6 +1056,7 @@ fn with_nvme(scenario: &mut Scenario, hpet: bool, buses: u64, frames: u64) -> Re
          version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 \
          enabled=1 ready=1 fatal=0 frames={taken} in-use=[=inuse+{in_use}]"
     );
+    scenario.lines.insert(line + 1, NVME_RESET.to_string());
     let screen = line_starting(scenario, "BISMUTH KERNEL SCREEN ")?;
     scenario.lines[screen] = screen_line(before + QEMU_NVME_BYTES, in_use);
     Ok(())
@@ -1106,7 +1124,7 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 14,576 to 14,608 measured in the debug kernel.
+/// proof's figure is: 14,688 to 14,720 measured in the debug kernel.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -4833,7 +4851,7 @@ mod tests {
         }
         // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
         // the NVMe controller (01, 08, 02) among the machine's own five.
-        assert_eq!(devices.lines.len(), 35);
+        assert_eq!(devices.lines.len(), 36);
         assert!(
             devices.lines[26].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
@@ -4854,10 +4872,18 @@ mod tests {
              entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 \
              ready=1 fatal=0 frames=0 in-use=[=inuse+4]"
         );
+        // Then taken from the firmware: reset within its 7.5 s, bus
+        // mastering off.
+        assert_eq!(
+            devices.lines[33],
+            "BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 \
+             enabled=0 ready=0 fatal=0 waited=[1..=7500000]us was-master=1 master=0 \
+             command=0x3"
+        );
         // Then the screen 16 KiB further on, from 0x107000, in the same
         // tables as on the normal boot.
         assert_eq!(
-            devices.lines[33],
+            devices.lines[34],
             normal.lines[31].replace("at=0xffff808000103000", "at=0xffff808000107000")
         );
         // Behind the root port and the bridge behind it, buses 1 and 2, and

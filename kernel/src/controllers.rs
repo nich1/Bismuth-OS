@@ -384,7 +384,76 @@ impl Reference {
 
     /// The counter as it reads now.
     fn read(&self) -> u64 {
-        match &self.source {
+        self.source.read()
+    }
+
+    /// What a later wait needs of the clock, kept once the timer is
+    /// calibrated: where it is read, its rate and how its counter moves,
+    /// without the rest, so that `kernel_main` holds little. Taken through
+    /// a borrow, the interval timer left in its place, rather than by
+    /// value, which in the kernel's debug build copies the whole
+    /// reference onto `start_timer`'s frame, the `TIMER` line's figure.
+    /// The reference is not to be read after.
+    pub fn keep(&mut self) -> Timekeeper {
+        Timekeeper {
+            source: core::mem::replace(&mut self.source, Source::Pit),
+            rate: self.rate,
+            counter: self.counter,
+        }
+    }
+
+    /// Reads the clock until it moves, at most `timing::ADVANCE_READS`
+    /// times.
+    fn check_moves(&self) -> Result<(), TimerError> {
+        let first = self.read();
+        for _ in 0..timing::ADVANCE_READS {
+            if self.read() != first {
+                return Ok(());
+            }
+            cpu::spin_hint();
+        }
+        Err(TimerError::Stopped(timing::ADVANCE_READS))
+    }
+
+    /// Waits, a counted loop, until `limit` reference ticks have gone by on
+    /// `tally` (`timing::wait`), and returns the ticks by then.
+    fn wait(&self, tally: &mut Tally, limit: u64) -> Result<u64, TimerError> {
+        let (now, _) = timing::wait(
+            tally,
+            limit,
+            timing::turn_limit(timing::CALIBRATION_NS),
+            || self.read(),
+            || None::<()>,
+            cpu::spin_hint,
+        )?;
+        Ok(now)
+    }
+}
+
+/// The reference clock as [`Reference::keep`] keeps it for later waits:
+/// the NVMe controller's reset times its wait with it
+/// (`kernel/src/storage.rs`). Its readings must be taken close enough
+/// together that the counter cannot turn over between two, as for every
+/// wait: the interval timer's less than 54.9 ms apart.
+pub struct Timekeeper {
+    source: Source,
+    /// Its rate.
+    pub rate: Rate,
+    /// How its counter moves.
+    pub counter: Counter,
+}
+
+impl Timekeeper {
+    /// The counter as it reads now.
+    pub fn read(&self) -> u64 {
+        self.source.read()
+    }
+}
+
+impl Source {
+    /// The counter as it reads now.
+    fn read(&self) -> u64 {
+        match self {
             Source::Hpet(registers, true) => {
                 let half = |offset: usize| {
                     // SAFETY: offsets F0h and F4h are the two halves of the
@@ -425,33 +494,6 @@ impl Reference {
                 }
             }
         }
-    }
-
-    /// Reads the clock until it moves, at most `timing::ADVANCE_READS`
-    /// times.
-    fn check_moves(&self) -> Result<(), TimerError> {
-        let first = self.read();
-        for _ in 0..timing::ADVANCE_READS {
-            if self.read() != first {
-                return Ok(());
-            }
-            cpu::spin_hint();
-        }
-        Err(TimerError::Stopped(timing::ADVANCE_READS))
-    }
-
-    /// Waits, a counted loop, until `limit` reference ticks have gone by on
-    /// `tally` (`timing::wait`), and returns the ticks by then.
-    fn wait(&self, tally: &mut Tally, limit: u64) -> Result<u64, TimerError> {
-        let (now, _) = timing::wait(
-            tally,
-            limit,
-            timing::turn_limit(timing::CALIBRATION_NS),
-            || self.read(),
-            || None::<()>,
-            cpu::spin_hint,
-        )?;
-        Ok(now)
     }
 }
 

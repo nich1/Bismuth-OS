@@ -3,9 +3,12 @@
 //! (the first the walk kept of class 01, subclass 08, interface 02), its
 //! register block from its first address register once sized, the
 //! registers read and in what order, and the line, the none line and each
-//! error line. `kernel/src/storage.rs` takes the steps; the `bismuth-nvme`
-//! library decodes every register. Nothing is written to the controller:
-//! no reset, no enable, no queues, no command.
+//! error line; then the reset that takes it from the firmware (CC.EN
+//! cleared, CSTS.RDY waited for against the reference clock, within
+//! CAP.TO) and its line and error lines. `kernel/src/storage.rs` takes the
+//! steps; the `bismuth-nvme` library decodes every register and gives the
+//! value CC is written with. CC is the only register written: no enable, no
+//! queues, no command.
 //!
 //! This file has no hardware code, so `xtask` also compiles it on the
 //! development machine (with `#[path]`) and runs the tests at the bottom.
@@ -15,11 +18,13 @@
 
 use bismuth_nvme::{Capabilities, Configuration, ControllerStatus, Version, register};
 use bismuth_pci::Bar;
+use bismuth_timers::{Rate, Rounding};
 
 use crate::acpi::Line;
-use crate::found::{self, ConfigError, Found, Kept, SizedBar};
+use crate::found::{self, ConfigError, Found, Kept, Mastering, SizedBar};
 use crate::pci::{self, Location};
 use crate::space::DeviceError;
+use crate::timing::{self, Counter, Tally, TimerError};
 
 /// Mass storage (01), non-volatile memory (08), NVM Express (02): the class
 /// code an NVMe controller has (PCI Local Bus Specification 3.0, appendix
@@ -95,6 +100,9 @@ pub fn block(sized: &SizedBar) -> Result<Block, NvmeError> {
 pub trait Controller {
     /// The register `offset` bytes into the block.
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError>;
+    /// Writes `value` to the register `offset` bytes into the block. Only
+    /// [`reset`] writes, and only CC.
+    fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError>;
 }
 
 /// The registers read, as read.
@@ -247,6 +255,285 @@ pub fn error_line(at: Location, error: &NvmeError) -> Line {
     line
 }
 
+/// The reference clock a wait is timed against: the one the timer was
+/// calibrated with (`controllers::Timekeeper` in the kernel).
+pub trait Clock {
+    /// Its rate.
+    fn rate(&self) -> Rate;
+    /// How its counter moves.
+    fn counter(&self) -> Counter;
+    /// Its counter as it reads now.
+    fn read(&self) -> u64;
+    /// Between two turns of a wait.
+    fn pause(&self);
+}
+
+/// CAP.TO's unit, 500 ms (NVM Express 1.4, 3.1.1, CAP, "Timeout (TO)").
+const TIMEOUT_UNIT_MS: u64 = 500;
+
+/// A reset done: CC and CSTS as found, whether CC was written, CC as read
+/// back (after the write, or as found), CSTS as the wait last read it, and
+/// how long the wait for ready to clear took, from its first reading of
+/// the clock (just after CC is read back, or with no write just after CSTS
+/// is first read) to the turn whose read saw it, rounded up to whole
+/// microseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reset {
+    pub was_cc: u32,
+    pub was_csts: u32,
+    pub wrote: bool,
+    pub cc: u32,
+    pub csts: u32,
+    pub waited_us: u64,
+}
+
+/// A way the reset fails. Each is a line of its own; the kernel carries on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetError {
+    /// A register read or write was refused: the offsets are the kernel's
+    /// own, so this is the kernel's fault.
+    Access(DeviceError),
+    /// The reference clock failed during a wait.
+    Clock(TimerError),
+    /// Enabled but not ready, and not ready within CAP.TO, `limit_ms`:
+    /// CC was not written, since clearing EN while RDY is 0 has undefined
+    /// results. `csts` as last read.
+    NeverReady { csts: u32, limit_ms: u64 },
+    /// CC read `read`, still enabled, after `wrote` was written.
+    NotTaken { wrote: u32, read: u32 },
+    /// Still ready `limit_ms`, CAP.TO, after the reset: `csts` as last
+    /// read.
+    StillReady { csts: u32, limit_ms: u64 },
+    /// Ready cleared, but CSTS, `csts`, has fatal status (CFS) set.
+    Fatal { csts: u32 },
+}
+
+impl From<DeviceError> for ResetError {
+    fn from(error: DeviceError) -> ResetError {
+        ResetError::Access(error)
+    }
+}
+
+impl From<TimerError> for ResetError {
+    fn from(error: TimerError) -> ResetError {
+        ResetError::Clock(error)
+    }
+}
+
+/// Resets the controller, whose CAP reads `capabilities`, and waits for it
+/// to be disabled, timed by `clock` (NVM Express 1.4, 3.1.5, CC, "Enable
+/// (EN)"; 3.1.6, CSTS, "Ready (RDY)"; 7.3.2, "Controller Level Reset"). CC
+/// and CSTS are read first. A controller with EN 1 and RDY 0 is still
+/// being enabled, and clearing EN then has undefined results, so it is
+/// waited for to be ready first. One with EN 1 is then reset: CC written
+/// once, as [`Configuration::disabling`] gives (EN and SHN cleared, every
+/// other bit as read), and read back, EN 0. One with EN 0 is not written:
+/// it is disabled, or with RDY 1 a reset begun before is still under way.
+/// Either way CSTS is then read until RDY is 0. Each wait is bounded by
+/// CAP.TO (the worst case for RDY to change either way), timed by the
+/// clock, and is a counted loop besides (`timing::wait`); it reads CSTS at
+/// least once, even when CAP.TO is 0. Fatal status (CFS) does not end a
+/// wait, since a reset is what clears it (10.5, "Controller Fatal Status
+/// Condition"), but still set once RDY is 0 it is an error. Only CC is
+/// written; AQA, ASQ and ACQ, which a Controller Reset leaves as they are,
+/// are not touched.
+pub fn reset(
+    controller: &mut impl Controller,
+    capabilities: u64,
+    clock: &impl Clock,
+) -> Result<Reset, ResetError> {
+    let limit_ms = u64::from(Capabilities::read(capabilities).timeout) * TIMEOUT_UNIT_MS;
+    let cc = controller.read(register::CC as u64)?;
+    let csts = controller.read(register::CSTS as u64)?;
+    let enabled = Configuration::enabled(cc);
+    if enabled && !ControllerStatus::read(csts).ready {
+        let (seen, last) = wait_for(controller, clock, limit_ms, true)?;
+        if seen.is_none() {
+            return Err(ResetError::NeverReady {
+                csts: last,
+                limit_ms,
+            });
+        }
+    }
+    let mut now = cc;
+    if enabled {
+        let value = Configuration::disabling(cc);
+        controller.write(register::CC as u64, value)?;
+        now = controller.read(register::CC as u64)?;
+        if Configuration::enabled(now) {
+            return Err(ResetError::NotTaken {
+                wrote: value,
+                read: now,
+            });
+        }
+    }
+    let (seen, last) = wait_for(controller, clock, limit_ms, false)?;
+    let Some(ticks) = seen else {
+        return Err(ResetError::StillReady {
+            csts: last,
+            limit_ms,
+        });
+    };
+    if ControllerStatus::read(last).fatal {
+        return Err(ResetError::Fatal { csts: last });
+    }
+    let waited_us = clock
+        .rate()
+        .to_nanoseconds(ticks, Rounding::Up)
+        .map_or(u64::MAX, |ns| ns.div_ceil(1000));
+    Ok(Reset {
+        was_cc: cc,
+        was_csts: csts,
+        wrote: enabled,
+        cc: now,
+        csts: last,
+        waited_us,
+    })
+}
+
+/// Reads CSTS, timed by `clock`, until RDY reads `ready` or `limit_ms`
+/// have gone by: the clock's ticks when it did (`None` if it did not), and
+/// CSTS as last read.
+fn wait_for(
+    controller: &mut impl Controller,
+    clock: &impl Clock,
+    limit_ms: u64,
+    ready: bool,
+) -> Result<(Option<u64>, u32), ResetError> {
+    let ns = limit_ms.saturating_mul(1_000_000);
+    let limit = clock.rate().to_ticks(ns, Rounding::Up).unwrap_or(u64::MAX);
+    let mut tally = Tally::new(clock.counter(), clock.read());
+    let mut last = 0;
+    let (ticks, seen) = timing::wait(
+        &mut tally,
+        limit,
+        timing::turn_limit(ns),
+        || clock.read(),
+        || match controller.read(register::CSTS as u64) {
+            Ok(csts) => {
+                last = csts;
+                (ControllerStatus::read(csts).ready == ready).then_some(Ok(()))
+            }
+            Err(error) => Some(Err(error)),
+        },
+        || clock.pause(),
+    )?;
+    match seen {
+        Some(Ok(())) => Ok((Some(ticks), last)),
+        Some(Err(error)) => Err(error.into()),
+        None => Ok((None, last)),
+    }
+}
+
+/// What taking the controller from the firmware came to: the reset, and
+/// bus mastering turned off after it, whatever the reset gave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Taken {
+    pub at: Location,
+    pub reset: Result<Reset, ResetError>,
+    pub master: Result<Mastering, ConfigError>,
+}
+
+/// `BISMUTH KERNEL NVME RESET <ssss:bb:dd.f> was-enabled=<0|1>
+/// was-ready=<0|1> wrote=<0|1> enabled=<0|1> ready=<0|1> fatal=<0|1>
+/// waited=<n>us was-master=<0|1> master=0 command=<value>` when both
+/// steps succeeded: CC.EN and CSTS.RDY as found, whether CC was written,
+/// CC.EN as read back and CSTS.RDY and CSTS.CFS as the wait last read
+/// them, the wait's time, bus mastering as found and as left, and the
+/// command register as read back. Otherwise `BISMUTH KERNEL NVME RESET
+/// ERROR: <ssss:bb:dd.f> `, what came of the reset (`disabled in <n>us`, or
+/// what went wrong), `; ` and what came of bus mastering.
+pub fn reset_line(taken: &Taken) -> Line {
+    if let (Ok(reset), Ok(master)) = (taken.reset, taken.master) {
+        let was = ControllerStatus::read(reset.was_csts);
+        let now = ControllerStatus::read(reset.csts);
+        let mut line = Line::new("BISMUTH KERNEL NVME RESET ");
+        pci::push_location(&mut line, taken.at)
+            .push(" was-enabled=")
+            .push_decimal(Configuration::enabled(reset.was_cc).into())
+            .push(" was-ready=")
+            .push_decimal(was.ready.into())
+            .push(" wrote=")
+            .push_decimal(reset.wrote.into())
+            .push(" enabled=")
+            .push_decimal(Configuration::enabled(reset.cc).into())
+            .push(" ready=")
+            .push_decimal(now.ready.into())
+            .push(" fatal=")
+            .push_decimal(now.fatal.into())
+            .push(" waited=")
+            .push_decimal(reset.waited_us)
+            .push("us was-master=")
+            .push_decimal(master.was_on.into())
+            .push(" master=0 command=")
+            .push_hex(master.command.into());
+        return line;
+    }
+    let mut line = Line::new("BISMUTH KERNEL NVME RESET ERROR: ");
+    pci::push_location(&mut line, taken.at).push(" ");
+    match taken.reset {
+        Ok(reset) => {
+            line.push("disabled in ")
+                .push_decimal(reset.waited_us)
+                .push("us");
+        }
+        Err(error) => push_reset_reason(&mut line, error),
+    }
+    line.push("; ");
+    match taken.master {
+        Ok(master) => {
+            line.push(if master.was_on {
+                "bus mastering turned off: command="
+            } else {
+                "bus mastering was off: command="
+            })
+            .push_hex(master.command.into());
+        }
+        Err(error) => {
+            line.push("turning bus mastering off: ");
+            found::push_reason(&mut line, &error);
+        }
+    }
+    line
+}
+
+/// What went wrong with the reset, in words.
+fn push_reset_reason(line: &mut Line, error: ResetError) {
+    match error {
+        ResetError::Access(error) => {
+            line.push("a register may not be read or written: ");
+            pci::push_device(line, error);
+        }
+        ResetError::Clock(error) => {
+            line.push("the clock failed: ");
+            timing::push_timer_reason(line, error);
+        }
+        ResetError::NeverReady { csts, limit_ms } => {
+            line.push("enabled but not ready within ")
+                .push_decimal(limit_ms)
+                .push(" ms, so not reset: csts=")
+                .push_hex(csts.into());
+        }
+        ResetError::NotTaken { wrote, read } => {
+            line.push("CC reads ")
+                .push_hex(read.into())
+                .push(" after ")
+                .push_hex(wrote.into())
+                .push(" was written: the reset did not take");
+        }
+        ResetError::StillReady { csts, limit_ms } => {
+            line.push("still ready ")
+                .push_decimal(limit_ms)
+                .push(" ms after the reset: csts=")
+                .push_hex(csts.into());
+        }
+        ResetError::Fatal { csts } => {
+            line.push("fatal status still set after the reset: csts=")
+                .push_hex(csts.into());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +562,10 @@ mod tests {
                 .get(at..at + 4)
                 .ok_or(DeviceError::Register(offset))?;
             Ok(u32::from_le_bytes(word.try_into().unwrap()))
+        }
+
+        fn write(&mut self, offset: u64, _: u32) -> Result<(), DeviceError> {
+            panic!("the registers were written at {offset:#x}")
         }
     }
 
@@ -540,6 +831,451 @@ mod tests {
             ),
         ] {
             assert_eq!(error_line(AT, &error).as_str(), format!("{start}{text}"));
+        }
+    }
+
+    /// QEMU's CAP: TO 0Fh, 7.5 s.
+    const QEMU_CAP: u64 = 0x0040_0820_0F01_07FF;
+    /// QEMU's CC as the firmware leaves it, and as the reset write gives it.
+    const ENABLED: u32 = 0x0046_0001;
+    const DISABLED: u32 = 0x0046_0000;
+
+    /// A controller's CC and CSTS: each read of CSTS takes the next value
+    /// of `script` once there is one, else gives `csts` again; a write of CC
+    /// is taken only with `takes`. Every access is recorded.
+    struct Resetting {
+        cc: u32,
+        csts: u32,
+        script: std::collections::VecDeque<u32>,
+        /// The script starts only once CC has been written.
+        after_write: bool,
+        takes: bool,
+        refuse_write: bool,
+        log: Vec<(char, u64, u32)>,
+    }
+
+    fn resetting(cc: u32, csts: u32, script: &[u32]) -> Resetting {
+        Resetting {
+            cc,
+            csts,
+            script: script.iter().copied().collect(),
+            after_write: true,
+            takes: true,
+            refuse_write: false,
+            log: Vec::new(),
+        }
+    }
+
+    impl Resetting {
+        fn writes(&self) -> Vec<(u64, u32)> {
+            self.log
+                .iter()
+                .filter(|(kind, _, _)| *kind == 'w')
+                .map(|&(_, at, value)| (at, value))
+                .collect()
+        }
+
+        fn status_reads(&self) -> usize {
+            self.log
+                .iter()
+                .filter(|&&(kind, at, _)| kind == 'r' && at == 0x1C)
+                .count()
+        }
+    }
+
+    impl Controller for Resetting {
+        fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+            let written = self.log.iter().any(|(kind, _, _)| *kind == 'w');
+            let value = match offset {
+                0x14 => self.cc,
+                0x1C => {
+                    if (written || !self.after_write)
+                        && let Some(next) = self.script.pop_front()
+                    {
+                        self.csts = next;
+                    }
+                    self.csts
+                }
+                _ => return Err(DeviceError::Register(offset)),
+            };
+            self.log.push(('r', offset, value));
+            Ok(value)
+        }
+
+        fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError> {
+            if self.refuse_write {
+                return Err(DeviceError::Register(offset));
+            }
+            assert_eq!(offset, 0x14, "only CC is written");
+            self.log.push(('w', offset, value));
+            if self.takes {
+                self.cc = value;
+            }
+            Ok(())
+        }
+    }
+
+    /// A 100 MHz clock, 64 bits up, that moves `step` ticks every read.
+    struct Ticking {
+        now: std::cell::Cell<u64>,
+        step: u64,
+        reads: std::cell::Cell<u64>,
+    }
+
+    fn ticking(step: u64) -> Ticking {
+        Ticking {
+            now: std::cell::Cell::new(1_000),
+            step,
+            reads: std::cell::Cell::new(0),
+        }
+    }
+
+    impl Clock for Ticking {
+        fn rate(&self) -> bismuth_timers::Rate {
+            bismuth_timers::Rate::hz(100_000_000).unwrap()
+        }
+
+        fn counter(&self) -> crate::timing::Counter {
+            crate::timing::Counter::Up64
+        }
+
+        fn read(&self) -> u64 {
+            self.reads.set(self.reads.get() + 1);
+            self.now.set(self.now.get() + self.step);
+            self.now.get()
+        }
+
+        fn pause(&self) {}
+    }
+
+    #[test]
+    fn a_controller_already_disabled_is_not_written() {
+        let mut fake = resetting(DISABLED, 0, &[]);
+        let clock = ticking(100);
+        let reset = super::reset(&mut fake, QEMU_CAP, &clock).expect("reset");
+        assert!(fake.writes().is_empty());
+        assert_eq!(
+            reset,
+            Reset {
+                was_cc: DISABLED,
+                was_csts: 0,
+                wrote: false,
+                cc: DISABLED,
+                csts: 0,
+                // One turn: one read of the clock, 100 ticks of 10 ns.
+                waited_us: 1,
+            }
+        );
+        // A reset the firmware began and did not see through (EN 0, RDY
+        // still 1) is waited for, not written again.
+        let mut fake = resetting(DISABLED, 1, &[1, 1, 0]);
+        fake.after_write = false;
+        let reset = super::reset(&mut fake, QEMU_CAP, &clock).expect("reset");
+        assert!(fake.writes().is_empty());
+        assert_eq!((reset.wrote, reset.was_csts, reset.csts), (false, 1, 0));
+    }
+
+    #[test]
+    fn the_reset_clears_enable_and_waits_for_ready_to_clear() {
+        // At once: the first read of CSTS after the write.
+        let mut fake = resetting(ENABLED, 1, &[0]);
+        let clock = ticking(100);
+        let reset = super::reset(&mut fake, QEMU_CAP, &clock).expect("reset");
+        assert_eq!(fake.writes(), [(0x14, DISABLED)]);
+        // CC and CSTS read, CC written and read back, CSTS read once.
+        assert_eq!(
+            fake.log,
+            [
+                ('r', 0x14, ENABLED),
+                ('r', 0x1C, 1),
+                ('w', 0x14, DISABLED),
+                ('r', 0x14, DISABLED),
+                ('r', 0x1C, 0),
+            ]
+        );
+        assert_eq!(
+            reset,
+            Reset {
+                was_cc: ENABLED,
+                was_csts: 1,
+                wrote: true,
+                cc: DISABLED,
+                csts: 0,
+                waited_us: 1,
+            }
+        );
+        // After several reads: 10 ms a read, ready clearing at the fourth.
+        let mut fake = resetting(ENABLED, 1, &[1, 1, 1, 0]);
+        let clock = ticking(1_000_000);
+        let reset = super::reset(&mut fake, QEMU_CAP, &clock).expect("reset");
+        assert_eq!(fake.status_reads(), 1 + 4);
+        assert_eq!(reset.waited_us, 40_000);
+        assert_eq!(reset.csts, 0);
+        // A shutdown notification left in CC is not sent again.
+        let mut fake = resetting(0x0046_4001, 1, &[0]);
+        super::reset(&mut fake, QEMU_CAP, &ticking(1)).expect("reset");
+        assert_eq!(fake.writes(), [(0x14, DISABLED)]);
+    }
+
+    #[test]
+    fn a_controller_still_ready_past_its_timeout_is_an_error() {
+        // 1 ms a read: 7,500 reads reach CAP.TO's 7.5 s.
+        let mut fake = resetting(ENABLED, 1, &[]);
+        let clock = ticking(100_000);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &clock),
+            Err(ResetError::StillReady {
+                csts: 1,
+                limit_ms: 7_500
+            })
+        );
+        assert_eq!(fake.writes(), [(0x14, DISABLED)]);
+        // The wait ends at the timeout, not before and not long after.
+        let polls = fake.status_reads() - 1;
+        assert!((7_500..=7_501).contains(&polls), "{polls}");
+        // To the tick: CAP.TO 1, 500 ms, is 50,000,000 ticks, read every
+        // 50, so the wait reads CSTS exactly 1,000,000 times.
+        let cap = QEMU_CAP & !(0xFF << 24) | 1 << 24;
+        let mut fake = resetting(ENABLED, 1, &[]);
+        assert_eq!(
+            super::reset(&mut fake, cap, &ticking(50)),
+            Err(ResetError::StillReady {
+                csts: 1,
+                limit_ms: 500
+            })
+        );
+        assert_eq!(fake.status_reads() - 1, 1_000_000);
+        // A timeout of 0: CSTS read once after the write.
+        let cap = QEMU_CAP & !(0xFF << 24);
+        let mut fake = resetting(ENABLED, 1, &[]);
+        assert_eq!(
+            super::reset(&mut fake, cap, &ticking(1)),
+            Err(ResetError::StillReady {
+                csts: 1,
+                limit_ms: 0
+            })
+        );
+        assert_eq!(fake.status_reads(), 2);
+        // A clock that stops ends the wait too, with the clock's words.
+        let mut fake = resetting(ENABLED, 1, &[]);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(0)),
+            Err(ResetError::Clock(TimerError::StoppedWaiting(
+                crate::timing::STALL_READS
+            )))
+        );
+    }
+
+    #[test]
+    fn fatal_status_after_the_reset_is_an_error() {
+        // Fatal status appears during the wait, and stays once ready clears.
+        let mut fake = resetting(ENABLED, 1, &[1, 3, 2]);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::Fatal { csts: 2 })
+        );
+        // Fatal status the firmware left, which the reset clears (NVM
+        // Express 1.4, 10.5: the host resets the controller): no error.
+        let mut fake = resetting(ENABLED, 3, &[3, 0]);
+        let reset = super::reset(&mut fake, QEMU_CAP, &ticking(100)).expect("reset");
+        assert_eq!((reset.was_csts, reset.csts), (3, 0));
+        // Fatal and still ready at the timeout: the timeout, with CSTS.
+        let mut fake = resetting(ENABLED, 3, &[]);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100_000)),
+            Err(ResetError::StillReady {
+                csts: 3,
+                limit_ms: 7_500
+            })
+        );
+        // Disabled by the firmware with fatal status set.
+        let mut fake = resetting(DISABLED, 2, &[]);
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::Fatal { csts: 2 })
+        );
+        assert!(fake.writes().is_empty());
+    }
+
+    #[test]
+    fn a_cc_that_does_not_take_the_write_is_an_error() {
+        let mut fake = resetting(ENABLED, 1, &[0]);
+        fake.takes = false;
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::NotTaken {
+                wrote: DISABLED,
+                read: ENABLED
+            })
+        );
+        // No wait for a reset that did not start.
+        assert_eq!(fake.status_reads(), 1);
+        // A refused write is the kernel's own fault.
+        let mut fake = resetting(ENABLED, 1, &[0]);
+        fake.refuse_write = true;
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100)),
+            Err(ResetError::Access(DeviceError::Register(0x14)))
+        );
+    }
+
+    #[test]
+    fn an_enabled_controller_not_yet_ready_is_reset_once_ready() {
+        // Clearing EN while RDY is 0 has undefined results (NVM Express
+        // 1.4, CC.EN), so ready is waited for first.
+        let mut fake = resetting(ENABLED, 0, &[0, 0, 1, 0]);
+        fake.after_write = false;
+        let clock = ticking(100);
+        let reset = super::reset(&mut fake, QEMU_CAP, &clock).expect("reset");
+        assert_eq!(fake.writes(), [(0x14, DISABLED)]);
+        let written = fake.log.iter().position(|(kind, _, _)| *kind == 'w');
+        assert_eq!(written, Some(4), "written once ready read 1");
+        assert_eq!((reset.was_csts, reset.csts, reset.wrote), (0, 0, true));
+        // Never ready: not written at all.
+        let mut fake = resetting(ENABLED, 0, &[]);
+        fake.after_write = false;
+        assert_eq!(
+            super::reset(&mut fake, QEMU_CAP, &ticking(100_000)),
+            Err(ResetError::NeverReady {
+                csts: 0,
+                limit_ms: 7_500
+            })
+        );
+        assert!(fake.writes().is_empty());
+    }
+
+    #[test]
+    fn the_reset_line_and_each_error_line() {
+        let done = Reset {
+            was_cc: ENABLED,
+            was_csts: 1,
+            wrote: true,
+            cc: 0,
+            csts: 0,
+            waited_us: 12,
+        };
+        let off = Ok(Mastering {
+            was_on: true,
+            command: 0x0003,
+        });
+        let taken = Taken {
+            at: AT,
+            reset: Ok(done),
+            master: off,
+        };
+        assert_eq!(
+            reset_line(&taken).as_str(),
+            "BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 \
+             enabled=0 ready=0 fatal=0 waited=12us was-master=1 master=0 command=0x3"
+        );
+        let start = "BISMUTH KERNEL NVME RESET ERROR: 0000:00:05.0 ";
+        for (reset, master, text) in [
+            (
+                Ok(done),
+                Err(ConfigError::StillMastering(0x7)),
+                "disabled in 12us; turning bus mastering off: bus mastering did not turn off: \
+                 the command register reads 0x7",
+            ),
+            (
+                Err(ResetError::StillReady {
+                    csts: 1,
+                    limit_ms: 7_500,
+                }),
+                off,
+                "still ready 7500 ms after the reset: csts=0x1; bus mastering turned off: \
+                 command=0x3",
+            ),
+            (
+                Err(ResetError::NeverReady {
+                    csts: 0,
+                    limit_ms: 7_500,
+                }),
+                Ok(Mastering {
+                    was_on: false,
+                    command: 0x0002,
+                }),
+                "enabled but not ready within 7500 ms, so not reset: csts=0x0; bus mastering \
+                 was off: command=0x2",
+            ),
+            (
+                Err(ResetError::Fatal { csts: 2 }),
+                off,
+                "fatal status still set after the reset: csts=0x2; bus mastering turned off: \
+                 command=0x3",
+            ),
+            (
+                Err(ResetError::NotTaken {
+                    wrote: DISABLED,
+                    read: ENABLED,
+                }),
+                off,
+                "CC reads 0x460001 after 0x460000 was written: the reset did not take; bus \
+                 mastering turned off: command=0x3",
+            ),
+            (
+                Err(ResetError::Access(DeviceError::Register(0x14))),
+                Err(ConfigError::Access(DeviceError::Register(0x4))),
+                "a register may not be read or written: the register may not be read at 0x14; \
+                 turning bus mastering off: the register may not be read at 0x4",
+            ),
+            (
+                Err(ResetError::Clock(TimerError::SpinLimit(7))),
+                off,
+                "the clock failed: a wait reached its bound of 7 turns; bus mastering turned \
+                 off: command=0x3",
+            ),
+        ] {
+            let taken = Taken {
+                at: AT,
+                reset,
+                master,
+            };
+            assert_eq!(reset_line(&taken).as_str(), format!("{start}{text}"));
+        }
+        // The longest lines fit the line type.
+        let widest = Location {
+            segment: 0xFFFF,
+            bus: 0xFF,
+            device: 0x1F,
+            function: 7,
+        };
+        for reset in [
+            Ok(Reset {
+                was_cc: u32::MAX,
+                was_csts: u32::MAX,
+                wrote: true,
+                cc: u32::MAX,
+                csts: u32::MAX,
+                waited_us: u64::MAX,
+            }),
+            Err(ResetError::NeverReady {
+                csts: u32::MAX,
+                limit_ms: 127_500,
+            }),
+            Err(ResetError::NotTaken {
+                wrote: u32::MAX,
+                read: u32::MAX,
+            }),
+            Err(ResetError::Clock(TimerError::Backwards {
+                from: u64::MAX,
+                to: u64::MAX,
+            })),
+        ] {
+            for master in [
+                Ok(Mastering {
+                    was_on: true,
+                    command: u16::MAX,
+                }),
+                Err(ConfigError::StillMastering(u16::MAX)),
+            ] {
+                let taken = Taken {
+                    at: widest,
+                    reset,
+                    master,
+                };
+                let text = reset_line(&taken);
+                assert!(text.as_str().len() < Line::CAPACITY, "{}", text.as_str());
+            }
         }
     }
 }

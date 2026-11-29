@@ -89,7 +89,13 @@ too, then its NVMe line: the none line on every machine but
 sized at the 16 KiB QEMU's monitor gives (`info pci`), its registers as
 the capture stored with the NVMe library has them
 (`nvme/tests/data/qemu-registers.md`), and its mapping's table frames
-held to the tracker's counts; then its screen's line, with the frame
+held to the tracker's counts, then its reset's line: found enabled and
+ready, CC written, disabled and not ready after, no fatal status, bus
+mastering found on and left off, and the wait's time held from above
+only to the controller's own bound, 7.5 s (CAP.TO), which the kernel
+enforces itself, so that a loaded host cannot fail it, and from below
+to 1 us, which a clock that moves at all gives (60 us measured); then its
+screen's line, with the frame
 buffer's place in the device area and its table frames worked out from
 what was mapped there before it (the NVMe controller's 16 KiB among it)
 and held to the tracker's counts as well; and every scenario that

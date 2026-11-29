@@ -5,8 +5,8 @@
 //! that a function's configuration space is reached again without mapping
 //! its bus a second time (the device area never gives addresses back, and a
 //! bus costs 1 MiB of it); where a function's registers lie in its bus's
-//! mapping; the sizing of an address register; and memory decoding turned
-//! on. `kernel/src/ecam.rs` gives it the mappings, the reads and the writes;
+//! mapping; the sizing of an address register; memory decoding turned on;
+//! and bus mastering turned off. `kernel/src/ecam.rs` gives it the mappings, the reads and the writes;
 //! the `bismuth-pci` library decodes the values.
 //!
 //! The record is bounded and needs no heap: [`MAX_FUNCTIONS`] functions and
@@ -217,7 +217,8 @@ pub trait Config {
     fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError>;
 }
 
-/// A way sizing an address register or turning on memory decoding fails.
+/// A way sizing an address register, turning on memory decoding or turning
+/// off bus mastering fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     /// A read or write was refused: the offsets are the kernel's own, so
@@ -258,6 +259,9 @@ pub enum ConfigError {
     /// Memory decoding did not turn on: the command register read this
     /// after it was written.
     DecodingOff(u16),
+    /// Bus mastering did not turn off: the command register read this
+    /// after it was written.
+    StillMastering(u16),
 }
 
 impl From<DeviceError> for ConfigError {
@@ -454,6 +458,40 @@ pub fn enable_memory(config: &mut impl Config) -> Result<Decoding, ConfigError> 
     Ok(Decoding::TurnedOn)
 }
 
+/// The command register once bus mastering is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mastering {
+    /// Whether bus mastering was on before.
+    pub was_on: bool,
+    /// The command register as it reads after.
+    pub command: u16,
+}
+
+/// Turns bus mastering off in the command register (bit 2, "Device
+/// Control"; NVM Express 1.4, 2.1.2, "Offset 04h: CMD - Command": cleared,
+/// the controller may issue no memory or I/O request), leaving every other
+/// bit as it is, and reads it back; if it was off already, nothing is
+/// written. Decoding is not touched, so the function's registers still
+/// answer.
+pub fn stop_bus_mastering(config: &mut impl Config) -> Result<Mastering, ConfigError> {
+    let command = Command(config.read(COMMAND)? as u16);
+    if !command.has(Command::BUS_MASTER) {
+        return Ok(Mastering {
+            was_on: false,
+            command: command.0,
+        });
+    }
+    config.write(COMMAND, command_dword(command.0 & !Command::BUS_MASTER))?;
+    let now = config.read(COMMAND)? as u16;
+    if Command(now).has(Command::BUS_MASTER) {
+        return Err(ConfigError::StillMastering(now));
+    }
+    Ok(Mastering {
+        was_on: true,
+        command: now,
+    })
+}
+
 /// Adds what went wrong to `line`.
 pub fn push_reason(line: &mut Line, error: &ConfigError) {
     match *error {
@@ -517,6 +555,10 @@ pub fn push_reason(line: &mut Line, error: &ConfigError) {
         }
         ConfigError::DecodingOff(now) => {
             line.push("memory decoding did not turn on: the command register reads ")
+                .push_hex(now.into());
+        }
+        ConfigError::StillMastering(now) => {
+            line.push("bus mastering did not turn off: the command register reads ")
                 .push_hex(now.into());
         }
     }
@@ -1278,5 +1320,67 @@ mod tests {
             line(ConfigError::DecodingOff(0x4)),
             "memory decoding did not turn on: the command register reads 0x4"
         );
+        assert_eq!(
+            line(ConfigError::StillMastering(0x7)),
+            "bus mastering did not turn off: the command register reads 0x7"
+        );
+    }
+
+    #[test]
+    fn bus_mastering_is_turned_off_and_nothing_else() {
+        // QEMU's controller as the firmware leaves it: I/O and memory
+        // decoding and bus mastering on, the status half's bits set.
+        let mut fake = Fake::new(0x0007, &[]);
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Ok(Mastering {
+                was_on: true,
+                command: 0x0003
+            })
+        );
+        // One write, the status half zero so none of its bits is cleared.
+        assert_eq!(fake.writes(), [(COMMAND_AT, 0x0003)]);
+        assert_eq!(fake.command, 0x2010_0003);
+        // Interrupt disable and the rest as they were.
+        let mut fake = Fake::new(0x0546, &[]);
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Ok(Mastering {
+                was_on: true,
+                command: 0x0542
+            })
+        );
+        assert_eq!(fake.writes(), [(COMMAND_AT, 0x0542)]);
+        // Already off: nothing written.
+        let mut fake = Fake::new(0x0003, &[]);
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Ok(Mastering {
+                was_on: false,
+                command: 0x0003
+            })
+        );
+        assert!(fake.writes().is_empty());
+        // A bit that does not clear.
+        let mut fake = Fake::new(0x0007, &[]);
+        fake.command_writable = 0x0000_0003;
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Err(ConfigError::StillMastering(0x0007))
+        );
+        // A refused read or write is the kernel's own fault.
+        let mut fake = Fake::new(0x0007, &[]);
+        fake.refuse = Some(('w', COMMAND_AT));
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+        );
+        let mut fake = Fake::new(0x0007, &[]);
+        fake.refuse = Some(('r', COMMAND_AT));
+        assert_eq!(
+            stop_bus_mastering(&mut fake),
+            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+        );
+        assert!(fake.writes().is_empty());
     }
 }
