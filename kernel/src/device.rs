@@ -6,7 +6,8 @@
 //! behaves as memory, such as a frame buffer, is lent once as bytes
 //! ([`lend_bytes`]) instead.
 //!
-//! Device mappings are never unmapped, and their addresses never reused
+//! Device mappings are never unmapped, and their addresses never reused;
+//! the physical pages each maps are recorded, and no page is mapped twice
 //! (`space::DeviceArea`).
 
 use bismuth_handoff::Region;
@@ -109,19 +110,25 @@ impl Registers {
 /// The device memory must behave as memory: every byte may be read and
 /// written in any size and order, and a read has no side effect and gives
 /// back what was last written (a frame buffer does; most registers do
-/// not). Nothing else may use that physical memory while the kernel runs:
-/// no other mapping of it, by the kernel or anything else (the firmware,
-/// whose boot services have ended, among them).
+/// not). Nothing outside the kernel may use that physical memory while the
+/// kernel runs (the firmware, whose boot services have ended, among them).
+/// Inside the kernel nothing else maps it, and that needs no promise: the
+/// map of physical memory does not reach it and no other device mapping
+/// covers its pages, since [`map`] refuses both (`space::plan`).
 pub unsafe fn lend_bytes(registers: Registers) -> Option<&'static mut [u8]> {
     let length = usize::try_from(registers.length).ok()?;
     // SAFETY: `map` mapped every page around the `length` bytes from
     // `address`, present, readable, writable and uncached, at addresses of
     // the device area that are handed out once and never unmapped or
-    // reused, so the bytes stay mapped, and are this mapping's alone, for
-    // as long as the kernel runs: `'static`. The mapping is less than the
-    // device area's 512 GiB, far below `isize::MAX`, and does not wrap.
-    // `registers` is consumed, so this is the only slice made from it, and
-    // by the contract the memory behaves as memory that nothing else uses.
+    // reused, so the bytes stay mapped for as long as the kernel runs:
+    // `'static`. They are this mapping's alone: the device area records
+    // every physical page it maps, and `map` refused this range if an
+    // earlier mapping covered any of its pages, and refuses any later one
+    // that would; the map of physical memory does not reach them either.
+    // The mapping is less than the device area's 512 GiB, far below
+    // `isize::MAX`, and does not wrap. `registers` is consumed, so this is
+    // the only slice made from it, and by the contract the memory behaves
+    // as memory that nothing outside the kernel uses.
     Some(unsafe { core::slice::from_raw_parts_mut(registers.address as *mut u8, length) })
 }
 
@@ -129,8 +136,12 @@ pub unsafe fn lend_bytes(registers: Registers) -> Option<&'static mut [u8]> {
 /// under the kernel's top-level table `root`, through `tables`: at the next
 /// addresses of `area`, rounded out to whole pages, readable and writable,
 /// never executable, uncached. Refused, before anything changes, as
-/// [`space::plan`] says; once accepted, the addresses are the mapping's for
-/// good, even if mapping then fails part way (`space::commit`).
+/// [`space::plan`] says, a range over a device mapped before among its
+/// refusals; once accepted, the addresses and the physical pages are the
+/// mapping's for good, even if mapping then fails part way
+/// (`space::commit`). Its table frames' tokens go to the kernel's record of
+/// table frames; a frame that record has no room for is refused as
+/// [`DeviceError::TablesFull`].
 ///
 /// No translation needs flushing: every entry written was not present, and
 /// the processor caches no translation from an entry that is not present,
@@ -147,7 +158,7 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     length: u64,
 ) -> Result<Registers, DeviceError> {
     let planned = space::plan(area, regions, reach, start, length)?;
-    space::commit(area, &planned);
+    space::commit(area, &planned)?;
     let mapped = bismuth_paging::map_with_caching(
         tables,
         root,
@@ -159,6 +170,9 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     );
     if let Some(at) = tables.refused {
         return Err(DeviceError::NotLent(at));
+    }
+    if tables.full {
+        return Err(DeviceError::TablesFull(crate::frames::TABLE_RUNS as u64));
     }
     match mapped {
         Ok(()) => {}

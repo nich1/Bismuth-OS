@@ -236,17 +236,13 @@ fn map(
 ) -> Result<(Console<'static>, Report), Refused> {
     let checked = screen::check(display).map_err(Refused::Screen)?;
     space::check_pat(cpu::pat()).map_err(Refused::Device)?;
-    let block = crate::block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let length = checked.layout.size() as u64;
@@ -291,14 +287,12 @@ fn map(
     // nothing. Its boot services have ended, so nothing of the firmware's
     // draws there any more. The map of physical memory does not reach it:
     // `device::map` refuses a range that overlaps memory the map covers
-    // or shares a 2 MiB block the map maps. What is not checked is that
-    // no earlier device mapping covers the same physical pages: the
-    // device area keeps only where its next free address is, not what it
-    // mapped. The one earlier mapping is the local interrupt
-    // controller's page, at the address the ACPI tables give (QEMU's
-    // `0xfee00000`, the frame buffer `0x80000000`); a firmware that put
-    // the frame buffer over it would give the bytes two users, which this
-    // relies on not happening.
+    // or shares a 2 MiB block the map maps. Nor does any other mapping of
+    // the kernel's: the device area records every physical page it has
+    // mapped, so `device::map` refused these pages if an earlier device
+    // mapping (the interrupt controllers, the HPET, the PCI buses walked)
+    // covered any of them, and refuses any later mapping that would cover
+    // one of them (`space::plan`, `DeviceError::Mapped`).
     let bytes = unsafe { device::lend_bytes(registers) }
         .ok_or(Refused::Device(DeviceError::NotAsMapped(address)))?;
     let surface = Surface::new(bytes, checked.layout)

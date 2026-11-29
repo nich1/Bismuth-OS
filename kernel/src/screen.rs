@@ -122,6 +122,18 @@ pub const MOST_BYTES: u64 = 512 << 20;
 /// and refuses a screen smaller than one cell. So a mode both too wide or
 /// too tall and wrong in a way the library refuses is refused as too wide
 /// or too tall.
+///
+/// Nothing here compares the frame buffer with the device's own memory,
+/// because nothing the kernel holds says how large that is: the hand-off
+/// gives the frame buffer's address and the size the firmware states,
+/// and the mode; the device's memory is the size of the display adapter's
+/// address register, which only writing to that register tells, and the
+/// walk of the PCI buses does not write. What is checked is what can be:
+/// the mode's bytes against the stated size (the library), against the
+/// kernel's own limits, and, when it is mapped, against memory the map
+/// covers and every device mapped before (`space::plan`), which by then
+/// are the interrupt controllers, the HPET and every PCI bus walked. Only
+/// the bytes the mode needs are mapped, never more of the stated size.
 pub fn check(display: &Display) -> Result<Checked, ScreenError> {
     let mode = ModeInformation::read(&display.mode).map_err(ScreenError::Mode)?;
     if mode.horizontal_resolution > MOST_WIDTH {

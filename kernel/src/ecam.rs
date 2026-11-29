@@ -145,18 +145,14 @@ pub fn map_device(
     start: u64,
     length: u64,
 ) -> Result<(device::Registers, u64), DeviceError> {
-    let block = crate::block(memory);
     let reach = physical.reach();
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let registers = device::map(
