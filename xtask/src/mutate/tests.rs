@@ -11,9 +11,9 @@ use super::mirror::{self, Mirror};
 use super::process::{self, Mode, Run, TestProgram};
 use super::scan::{Source, Tok, tokens};
 use super::{
-    Job, Mutation, Options, Place, Stopped, Target, Verdict, describe, duration_text, execute,
-    is_test_file, module_declarations, mutations_in, package_files, parse, plan_and_run, sample,
-    summary, target, workspace_packages,
+    CompiledIn, Job, Mutation, Options, Place, Stopped, Target, Verdict, describe, duration_text,
+    execute, is_test_file, module_declarations, mutations_in, package_files, parse, plan_and_run,
+    sample, summary, target, workspace_packages,
 };
 
 /// `text` with each change of `kind` made, one at a time.
@@ -569,7 +569,7 @@ fn the_options_are_read() {
         }
     );
     let lines = parse(&["--file", "a.rs", "--lines", "3-9"]).expect("read");
-    assert_eq!(lines.lines, Some((3, 9)));
+    assert_eq!(lines.lines, [(3, 9)]);
     // Tests run to their end unless asked otherwise.
     assert_eq!(lines.mode, Mode::ToTheEnd);
 }
@@ -695,13 +695,25 @@ fn a_package_is_its_non_test_modules() {
     ] {
         assert!(!files.contains(&test_only.to_string()), "{test_only}");
     }
+    let compiled_in = |file: &str, module: &str| {
+        tested.contains(&CompiledIn {
+            file: file.into(),
+            module: module.into(),
+            declared_in: "xtask/src/main.rs".into(),
+        })
+    };
     assert!(
-        tested.contains(&(
-            "kernel/src/physical.rs".to_string(),
-            "kernel_physical".to_string()
-        )),
+        compiled_in("kernel/src/physical.rs", "kernel_physical"),
         "{tested:?}"
     );
+    // Also when not under `#[cfg(test)]`, as for the boot test.
+    assert!(
+        compiled_in("kernel/src/screen.rs", "kernel_screen"),
+        "{tested:?}"
+    );
+    // Which packages build on the development machine.
+    assert!(find("xtask").host && find("bismuth-display").host);
+    assert!(!find("bismuth-kernel").host && !find("bismuth-boot").host);
 }
 
 #[test]
@@ -768,6 +780,248 @@ fn a_file_or_package_chooses_its_tests() {
         target(&root, &options, &visible).map(|target| target.tests),
         Ok(vec!["--package".to_string(), "xtask".to_string()])
     );
+}
+
+#[test]
+fn a_file_xtask_compiles_in_is_tested_there_and_one_built_nowhere_is_refused() {
+    // Read from the real `xtask/src/main.rs`.
+    let root = crate::root();
+    let visible = crate::map_rows::repository_files(&root).expect("lists");
+    let choose = |file: &str, test: Option<&str>| {
+        let options = Options {
+            file: Some(root.join(file).display().to_string()),
+            test: test.map(process::words),
+            ..Options::default()
+        };
+        target(&root, &options, &visible).map(|target| target.tests.join(" "))
+    };
+    for (file, tests) in [
+        ("kernel/src/found.rs", "--package xtask kernel_found"),
+        ("kernel/src/physical.rs", "--package xtask kernel_physical"),
+        // Compiled in outside `#[cfg(test)]` too, for the boot test.
+        ("kernel/src/screen.rs", "--package xtask kernel_screen"),
+        // Under a module name that is not `kernel_` and its file's name.
+        ("boot/src/leave.rs", "--package xtask leave"),
+        ("boot/src/report.rs", "--package xtask boot_report"),
+        // A library keeps its package's own tests.
+        ("display/src/console.rs", "--package bismuth-display"),
+    ] {
+        assert_eq!(choose(file, None), Ok(tests.to_string()), "{file}");
+    }
+    // Also with `--package xtask` given.
+    let options = Options {
+        package: Some("xtask".into()),
+        file: Some(root.join("kernel/src/found.rs").display().to_string()),
+        ..Options::default()
+    };
+    assert_eq!(
+        target(&root, &options, &visible).map(|target| target.tests.join(" ")),
+        Ok("--package xtask kernel_found".to_string())
+    );
+    // And says why.
+    let why = |file: &str, test: Option<Vec<String>>| {
+        let options = Options {
+            file: Some(root.join(file).display().to_string()),
+            test,
+            ..Options::default()
+        };
+        target(&root, &options, &visible).map(|target| target.why)
+    };
+    assert_eq!(
+        why("boot/src/leave.rs", None),
+        Ok(
+            "xtask compiles boot/src/leave.rs in as its module leave (a #[path] module in \
+            xtask/src/main.rs), so its tests are that module's"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        why("display/src/console.rs", None),
+        Ok(
+            "display/src/console.rs is in bismuth-display, so its tests are the package's own"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        why(
+            "display/src/console.rs",
+            Some(vec!["--package".into(), "xtask".into()])
+        ),
+        Ok("given with --test".to_string())
+    );
+    // A kernel file no host test builds is refused, not run with tests that
+    // cannot build it.
+    let error = choose("kernel/src/storage.rs", None).expect_err("refused");
+    assert!(
+        error.contains("no host test builds this file")
+            && error.contains("only the boot test (`cargo xtask test`) exercises it"),
+        "{error}"
+    );
+    // An explicit `--test` still wins.
+    assert_eq!(
+        choose(
+            "kernel/src/storage.rs",
+            Some("--package xtask kernel_found")
+        ),
+        Ok("--package xtask kernel_found".to_string())
+    );
+    assert_eq!(
+        choose("kernel/src/found.rs", Some("--package xtask")),
+        Ok("--package xtask".to_string())
+    );
+}
+
+#[test]
+fn several_line_ranges_are_accepted() {
+    let ranges = |args: &[&str]| {
+        let mut all = vec!["--file", "a.rs"];
+        all.extend(args);
+        parse(&all).map(|options| options.lines)
+    };
+    // One, several, the flag repeated (and sorted).
+    assert_eq!(ranges(&["--lines", "3-9"]), Ok(vec![(3, 9)]));
+    assert_eq!(ranges(&["--lines", "7-7"]), Ok(vec![(7, 7)]));
+    assert_eq!(
+        ranges(&["--lines", "300-345,500-560"]),
+        Ok(vec![(300, 345), (500, 560)])
+    );
+    assert_eq!(
+        ranges(&["--lines", "500-560", "--lines", "300-345"]),
+        Ok(vec![(300, 345), (500, 560)])
+    );
+    // Overlapping, inside one another, adjacent, the same twice: merged.
+    assert_eq!(ranges(&["--lines", "1-10,5-20"]), Ok(vec![(1, 20)]));
+    assert_eq!(ranges(&["--lines", "1-30,5-20"]), Ok(vec![(1, 30)]));
+    assert_eq!(ranges(&["--lines", "11-20,1-10"]), Ok(vec![(1, 20)]));
+    assert_eq!(
+        ranges(&["--lines", "3-9", "--lines", "3-9"]),
+        Ok(vec![(3, 9)])
+    );
+    // A gap of one line keeps them apart.
+    assert_eq!(
+        ranges(&["--lines", "1-10,12-20"]),
+        Ok(vec![(1, 10), (12, 20)])
+    );
+    // None given: the whole file.
+    assert_eq!(ranges(&[]), Ok(vec![]));
+    // Reversed, from line 0, malformed.
+    for (value, message) in [
+        (
+            "5-2",
+            "--lines 5-2: give a first line from 1 up to the last",
+        ),
+        (
+            "1-3,9-4",
+            "--lines 9-4: give a first line from 1 up to the last",
+        ),
+        (
+            "0-3",
+            "--lines 0-3: give a first line from 1 up to the last",
+        ),
+    ] {
+        assert_eq!(
+            ranges(&["--lines", value]),
+            Err(message.to_string()),
+            "{value}"
+        );
+    }
+    for (value, part) in [
+        ("5", "5"),
+        ("a-b", "a-b"),
+        ("3-", "3-"),
+        ("-4", "-4"),
+        ("3-9,", ""),
+        ("3-9;10-12", "3-9;10-12"),
+        ("1-2-3", "1-2-3"),
+    ] {
+        assert_eq!(
+            ranges(&["--lines", value]),
+            Err(format!(
+                "--lines takes <a>-<b>, or several separated by commas, not {part:?}"
+            )),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn a_line_range_past_the_end_of_the_file_is_refused() {
+    let root = crate::root();
+    let visible = crate::map_rows::repository_files(&root).expect("lists");
+    let choose = |lines: Vec<(usize, usize)>| {
+        let options = Options {
+            file: Some(root.join("timers/src/rate.rs").display().to_string()),
+            lines,
+            ..Options::default()
+        };
+        target(&root, &options, &visible).map(|_| ())
+    };
+    let rate = std::fs::read_to_string(root.join("timers/src/rate.rs"))
+        .expect("reads")
+        .lines()
+        .count();
+    assert_eq!(choose(vec![(1, 2), (rate, rate)]), Ok(()));
+    assert_eq!(
+        choose(vec![(1, 2), (rate, rate + 1)]),
+        Err(format!(
+            "--lines {rate}-{} goes past the end of timers/src/rate.rs, which has {rate} lines",
+            rate + 1
+        ))
+    );
+}
+
+#[test]
+fn the_tests_and_the_lines_left_out_are_said_first() {
+    // The fixture's mutations are on lines 6, 6, 10, 16, 21, 26 and 26.
+    let fixture = crate::root().join("xtask/tests/data/mutate-fixture");
+    let target = Target {
+        files: vec!["src/lib.rs".into()],
+        tests: vec!["--package".into(), "fixture".into()],
+        why: "the reason".into(),
+    };
+    let (_scratch, place) = copy_place("mutate-list-lines");
+    let list = |lines: Vec<(usize, usize)>| {
+        let options = Options {
+            list: true,
+            lines,
+            ..Options::default()
+        };
+        let visible = mirror::all_files(&fixture).expect("lists");
+        let mut said = Vec::new();
+        plan_and_run(&fixture, &options, &target, visible, &place, &mut |line| {
+            said.push(line.to_string())
+        })
+        .expect("lists");
+        said
+    };
+    assert_eq!(
+        list(vec![(9, 11), (20, 22)]),
+        [
+            "mutate: tests: `cargo test --package fixture`: the reason",
+            "mutate: 2 mutations in src/lib.rs (1 file)",
+            "mutate: --lines 9-11,20-22: 5 more mutations of the file lie outside these lines \
+             and are left out, so the run is partial",
+            "[1] src/lib.rs:10 compare: `a < b` -> `a <= b`",
+            "[2] src/lib.rs:21 not: `while !ready {}` -> `while ready {}`",
+        ]
+    );
+    assert_eq!(
+        list(vec![(1, 9), (11, 30)])[2],
+        "mutate: --lines 1-9,11-30: 1 more mutation of the file lies outside these lines and is \
+         left out, so the run is partial"
+    );
+    assert_eq!(
+        list(vec![(1, 30)])[2],
+        "mutate: --lines 1-30: no other mutation of the file lies outside these lines"
+    );
+    // Without --lines there is no such line.
+    let said = list(vec![]);
+    assert_eq!(
+        said[0],
+        "mutate: tests: `cargo test --package fixture`: the reason"
+    );
+    assert!(said[1].starts_with("mutate: 7 mutations"), "{said:?}");
+    assert!(said[2].starts_with("[1] "), "{said:?}");
 }
 // The test runner.
 
@@ -1439,6 +1693,7 @@ fn the_fixture_runs_end_to_end() {
     let target = Target {
         files: vec!["src/lib.rs".into()],
         tests: vec![],
+        why: String::new(),
     };
     let visible = mirror::all_files(&fixture).expect("lists");
     let mut said = Vec::new();
@@ -1684,6 +1939,7 @@ fn a_second_run_is_refused_while_the_first_holds_the_lock() {
     let target = Target {
         files: vec!["src/lib.rs".into()],
         tests: vec![],
+        why: String::new(),
     };
     let visible = mirror::all_files(&fixture).expect("lists");
     let result = plan_and_run(
