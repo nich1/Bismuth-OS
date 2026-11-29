@@ -119,7 +119,8 @@ has used for this machine); a firmware that moves its window fails that
 line, and only that line, in each scenario that walks.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
-panicked, refused its entry state or the hand-off structure, found the
+panicked, refused its entry state or the hand-off structure, found a
+record it keeps for the whole run lent before (no scenario does), found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
 the local interrupt controller, failed its leak test, could not set up

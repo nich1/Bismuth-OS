@@ -116,6 +116,14 @@ mod kernel_nvme;
 use kernel_found as found;
 #[cfg(test)]
 use kernel_pci as pci;
+// And for its place for a record kept for as long as it runs, lent once,
+// which the device area and the record of table frames find as
+// `crate::lend`.
+#[cfg(test)]
+#[path = "../../kernel/src/lend.rs"]
+mod kernel_lend;
+#[cfg(test)]
+use kernel_lend as lend;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -769,9 +777,10 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against 16,848 measured in the
-/// debug kernel the boot test runs (16,864 in the `fault-read-hole`
-/// kernel), so a change that makes the proof
+/// use, as its line reports them: 24 KiB, against 12,944 measured in the
+/// debug kernel the boot test runs (12,960 in the `fault-read-hole`
+/// kernel; 16,848 and 16,864 before the kernel's long-lived records moved
+/// out of `kernel_main`'s frame), so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
@@ -948,9 +957,10 @@ fn default_screen_line() -> String {
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
 /// The most bytes of its stack the kernel's walk of the PCI buses may use,
-/// as its line reports them: 32 KiB, against 21,272 measured in the debug
-/// kernel the boot test runs (21,288 in the `fault-read-hole` kernel), so a
-/// change that makes the walk
+/// as its line reports them: 32 KiB, against 17,368 measured in the debug
+/// kernel the boot test runs (17,384 in the `fault-read-hole` kernel;
+/// 21,272 and 21,288 before the kernel's long-lived records moved out of
+/// `kernel_main`'s frame), so a change that makes the walk
 /// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
@@ -1113,9 +1123,10 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 15,360 to 15,392 measured in the debug kernel
-/// (15,376 in the `fault-read-hole` kernel, 15,392 in the
-/// `fault-interrupts-on` one, 15,360 in the rest).
+/// proof's figure is: 11,456 to 11,488 measured in the debug kernel
+/// (11,472 in the `fault-read-hole` kernel, 11,488 in the
+/// `fault-interrupts-on` one, 11,456 in the rest; 15,360 to 15,392 before
+/// the kernel's long-lived records moved out of `kernel_main`'s frame).
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
