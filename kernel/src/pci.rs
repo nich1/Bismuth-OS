@@ -600,8 +600,7 @@ pub fn event_line(event: &Event<'_>) -> Line {
 /// `BISMUTH KERNEL PCI WALK entries=<n> buses=<n> functions=<n>
 /// skipped=<n> hosts=<n> frames=<n> in-use=<n> stack=<bytes>`: what the
 /// walk found and took ([`Walked`]), the frames the tracker has in use
-/// after it, and how deep below the stack's top the search for the MCFG
-/// and the walk took the stack.
+/// after it, and how deep below the stack's top the walk took the stack.
 pub fn walked_line(walked: &Walked, in_use: u64, stack: u64) -> Line {
     let mut line = Line::new("BISMUTH KERNEL PCI WALK entries=");
     line.push_decimal(walked.entries)

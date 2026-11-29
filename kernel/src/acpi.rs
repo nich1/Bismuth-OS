@@ -386,10 +386,12 @@ pub struct Tables<'a> {
 /// so is a list with no MADT. Any other listed table that may not be read
 /// (a header outside ACPI memory or stating a length shorter than a header,
 /// an HPET table or MCFG whose stated length runs out of ACPI memory) is
-/// handed to `skipped` and passed over: the kernel does without it, and an
-/// unreadable header may hide only a table it does without or a MADT, whose
-/// absence is then the error. The bodies of the tables not kept are not
-/// read, so their checksums are not checked.
+/// handed to `skipped` and passed over: the kernel does without it. An
+/// unreadable header may hide a MADT too; it is passed over the same way,
+/// and the first MADT listed after it whose header can be read is the one
+/// read. Only when no listed MADT has a header that can be read is the
+/// error [`AcpiError::NoMadt`], with the count of tables skipped. The bodies
+/// of the tables not kept are not read, so their checksums are not checked.
 pub fn read_tables<'m, M: Memory>(
     handoff: &Handoff,
     memory: &'m M,

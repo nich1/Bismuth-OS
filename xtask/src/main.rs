@@ -751,8 +751,8 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against about 10 KiB measured in
-/// the debug kernel the boot test runs, so a change that makes the proof
+/// use, as its line reports them: 24 KiB, against 12,896 to 12,912 measured
+/// in the debug kernel the boot test runs, so a change that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
@@ -928,10 +928,10 @@ fn default_screen_line() -> String {
 /// The kernel's line when the boot stage found no display.
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
-/// The most bytes of its stack the kernel's search for the MCFG and walk
-/// of the PCI buses may use, as its line reports them: 32 KiB, against
-/// 15,880 measured in the debug kernel the boot test runs, so a change that
-/// makes the walk much deeper fails here while half the stack is unused.
+/// The most bytes of its stack the kernel's walk of the PCI buses may use,
+/// as its line reports them: 32 KiB, against 16,856 to 16,872 measured in
+/// the debug kernel the boot test runs, so a change that makes the walk
+/// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
 /// The functions QEMU's q35 machine has as the boot test runs it, as the
@@ -1057,7 +1057,7 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 10,656 to 10,688 measured in the debug kernel.
+/// proof's figure is: 11,408 to 11,440 measured in the debug kernel.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its

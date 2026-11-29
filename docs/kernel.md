@@ -320,7 +320,11 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-12,144 bytes (12,160 with 5 GiB; 11,888 with the timer and the walk but
+12,896 bytes, with 256 MiB and with 5 GiB alike, and 12,912 in the
+`fault-read-hole` kernel (12,144, and 12,160 with 5 GiB, before the ACPI
+reading came to keep the MCFG and skip the tables it cannot read, which grew
+`kernel_main`'s frame by 752 bytes, as the `TIMER` figure shows
+too; 11,888 with the timer and the walk but
 not the screen, whose step, merged in after them, grew `kernel_main`'s
 frame by 256 bytes, as the `TIMER` and `PCI WALK` figures show too;
 11,696 with the timer and not the PCI walk, 11,712 with
@@ -418,10 +422,13 @@ that may not be read (out of ACPI memory, past the reach, in a block the
 map leaves out) or that states a length shorter than a header (zero, for
 example), and an HPET table or MCFG whose stated length runs out of ACPI
 memory. On real firmware some listed tables lie in reserved memory, which
-the kernel may not read; it needs none of them. A table whose header
-cannot be read cannot be told apart, so it may have been the MADT: then
-the reading ends with no MADT, and the error line says how many tables
-were skipped. A skipped HPET table or MCFG is as if none were listed (the
+the kernel may not read; nothing ensures the MADT is not among them ("A
+known limit", below). A table whose header cannot be read cannot be told
+apart, so it may be the MADT; it is skipped like any other, and the first
+MADT listed after it whose header can be read is the one read. Only when
+the list has no MADT whose header can be read does the reading end with
+no MADT, and the error line says how many tables were skipped. A skipped
+HPET table or MCFG is as if none were listed (the
 next one listed of the same signature is read instead): the clock falls
 back to the interval timer and the PCI buses are not walked. Only the
 kept tables are read past their header, so a failing checksum is found
@@ -522,8 +529,11 @@ that take it away on purpose see the error.
 **A known limit.** On real firmware the tables can lie in memory the map
 leaves out or does not cover, such as reserved memory, or in memory of
 another kind. A table the kernel does without is then skipped with its
-line; the root pointer, the table of tables or the MADT there is a clean
-error line naming it and its address. Giving such memory a mapping of its
+line; the root pointer or the table of tables there is a clean error line
+naming it and its address. So is a MADT whose header can be read but whose
+whole table cannot; a MADT whose header cannot be read is skipped, and if
+no later one can be read, the error line says the list has no MADT it
+could read and how many tables were skipped. Giving such memory a mapping of its
 own, or accepting other kinds, is a later task.
 
 ## Free memory
@@ -591,7 +601,8 @@ kernel because that function never returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes). When an interrupt handler needs to
+figure (11,280 to 11,424 bytes when it was added; 12,896 now, "The map
+of physical memory"). When an interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
 
@@ -1359,7 +1370,9 @@ arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
 calibration's several measurements (`calibrate_and_tick` keeps them for
 `timing::settle`), and to 10,400 once the PCI walk joined the kernel,
 and to 10,656 once the screen did (`kernel_main`'s frame, which the
-figure includes, 256 bytes larger).
+figure includes, 256 bytes larger), and to 11,408 once the ACPI reading
+came to keep the MCFG and skip the tables it cannot read (the same
+frame, 752 bytes larger).
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1505,8 +1518,10 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 10,656 to 10,688 bytes from the stack's top
-over the boot test's scenarios (10,400 to 10,432 before the screen's
+on the `TIMER` line, from 11,408 to 11,440 bytes from the stack's top
+over the boot test's scenarios (10,656 to 10,688 before the ACPI reading
+came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
+752 bytes; 10,400 to 10,432 before the screen's
 step joined the kernel; 9,632 to 9,664 before the PCI walk's
 step joined the kernel, whose lines grew the kernel's line type from 160
 to 256 bytes; 6,720 before the register tests; 8,928 to 9,056 while the
@@ -1738,14 +1753,14 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15880`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=16856`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
 table frames the buses took, the frames the tracker has in use after the
 walk, and how deep below the stack's top the walk took the stack,
-measured as for the proof of the map (until the ACPI reading kept the
-MCFG, the figures below included a search for it). On QEMU's
+measured as for the proof of the map. The walk does not search for the
+MCFG: the ACPI reading keeps it, and the walk is handed it. On QEMU's
 default machine the walk finds what its monitor lists (`info pci`): the
 host bridge (`0000:00:00.0`, `8086:29c0`), the display adapter
 (`00:01.0`, `1234:1111`), and the LPC bridge (`00:1f.0`, `8086:2918`)
@@ -1776,7 +1791,11 @@ on every scenario the boot test walks in, 15,464 in the
 old code with the pages' lookups taken out, the lookup's reader with
 them); with the timer's step before the walk it was 15,624, and 15,640
 in the `fault-read-hole` kernel; with the screen's step in the kernel
-too, 15,880, and 15,896 in the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+too, 15,880, and 15,896 in the `fault-read-hole` kernel (all of these
+with the walk searching the ACPI tables for the MCFG itself); since the
+ACPI reading keeps the MCFG for the walk and skips the tables it cannot
+read, 16,856, and 16,872 in the `fault-read-hole` kernel: 976 bytes
+more, 752 of them `kernel_main`'s larger frame. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
@@ -2087,7 +2106,8 @@ acceleration, with the debug kernel the boot test runs:
   instrumentation saw 22,280, and the first version of this section
   gave 19,096). The proof's figure on the `PHYSICAL MAP` line, 11,776
   then, was the same as before the screen; with the timer and the PCI
-  walk merged in it is 12,144 ("The map of physical memory").
+  walk merged in it was 12,144, and it is 12,896 since the ACPI reading
+  came to keep the MCFG and skip the tables it cannot read ("The map of physical memory").
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
   full so that it scrolled, went to 3,120 bytes below the top of the
   double fault's stack (`fault-stack-overflow`) and of the non-maskable

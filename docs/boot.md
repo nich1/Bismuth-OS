@@ -130,7 +130,7 @@ The boot stage then does eight things:
    prints `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000`,
    checks the map of physical memory from its own side and prints
    `BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB
-   frame=65093 stack=12144` (QEMU with 256 MiB), reads the ACPI tables
+   frame=65093 stack=12896` (QEMU with 256 MiB), reads the ACPI tables
    through the map and prints `BISMUTH KERNEL ACPI processors=1 more=0
    lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1
    x2nmis=0 listed=6 read=6 skipped=0` (`docs/kernel.md`, "The ACPI
@@ -157,14 +157,14 @@ The boot stage then does eight things:
    pit=10015238ns`, calibrates its timer, lets it tick and prints
    `BISMUTH KERNEL TIMER clock=hpet lapic=62500431 measured=3 wide=1
    agreed=1 divide=16 asked=100 count=625004 ticks=10 elapsed=100080us
-   stack=10656` (`docs/kernel.md`, "The interrupt controllers" and
+   stack=11408` (`docs/kernel.md`, "The interrupt controllers" and
    "Calibrating the timer"), finds the MCFG
    among the ACPI tables, prints `BISMUTH KERNEL PCI ECAM segment=0000
    base=0xe0000000 buses=00-ff`, walks the PCI buses, printing one line
    per function such as `BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086
    device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040
    bar5=m32:0x81010000`, and prints `BISMUTH KERNEL PCI WALK entries=1
-   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15880`
+   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=16856`
    (`docs/kernel.md`, "The PCI buses"), maps the frame buffer, clears the
    screen, draws the lines it printed so far and from then on draws every
    line there too, and prints `BISMUTH KERNEL SCREEN width=1280
@@ -888,7 +888,7 @@ MAP base=0xffff800000000000`, then `BISMUTH KERNEL PHYSICAL MAP
 blocks=... tables=... reach=...MiB frame=... stack=...` with the same
 blocks, tables and reach as the boot stage's line, counted by the kernel
 from its own side, a page below 256 MiB, and from 1 to 24576 bytes of
-stack used by the proof (12144 measured). So the usable memory the kernel
+stack used by the proof (12896 measured). So the usable memory the kernel
 reports is tied to what QEMU was given. A boot that gets as far as the
 kernel's normal end also expects, after that line, `BISMUTH KERNEL ACPI
 processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000
@@ -946,7 +946,9 @@ depends on the host: 91,502 to 184,034 µs seen over the same boots, not
 a bound), and from 1 to 16,384 bytes
 of stack (8,928 to 9,056 seen with one measurement, 9,632 to 9,664
 with several, 10,400 to 10,432 since the PCI walk joined the kernel,
-10,656 to 10,688 since the screen did);
+10,656 to 10,688 since the screen did, 11,408 to 11,440 since the ACPI
+reading came to keep the MCFG and skip the tables it cannot read, which
+grew `kernel_main`'s frame);
 then the walk of the PCI buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
 QEMU's one MCFG entry; one line for each of the five functions QEMU's
@@ -970,7 +972,7 @@ functions=5 skipped=0 hosts=0 frames=0 in-use=... stack=...`, no
 function skipped and no other host bridge, with in use exactly the
 `LEAK TEST` line's (the I/O controller's and the HPET's pages, then bus
 0, fit in the table the `DEVICE` line's mapping made) and from 1 to
-32768 bytes of stack (15880 measured); then `BISMUTH KERNEL SCREEN
+32768 bytes of stack (16856 measured); then `BISMUTH KERNEL SCREEN
 width=... height=... format=bgr scale=1 cells=160x50 fb=0x80000000
 at=0xffff808000103000 frames=2 in-use=... replayed=... lost=0` with the
 display line's resolution, the scale and cells `kernel/src/screen.rs`
