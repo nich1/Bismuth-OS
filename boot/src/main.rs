@@ -118,8 +118,15 @@ pub unsafe extern "efiapi" fn efi_main(
         move_listed_table(found)
     };
     #[cfg(feature = "unreadable-tables")]
-    // SAFETY: as for `damage-madt-copy`: the new table of tables is written
-    // over the first listed table (QEMU's FACP), which nothing reads after.
+    // SAFETY: boot services are running and `found` is the address the
+    // firmware's configuration table gave. The new table of tables is
+    // written over the first listed table (QEMU's FACP), and the root
+    // pointer is made to name it: the kernel reads that memory afterwards
+    // as the table of tables, which is what the feature is for, and
+    // nothing in the boot stage or the kernel reads it as a FACP. That the
+    // firmware reads neither it nor the root pointer again before the
+    // kernel runs is not established; under QEMU the boot is normal. A
+    // test feature only, never in a normal build.
     unsafe {
         unreadable_tables(found)
     };
@@ -526,7 +533,10 @@ unsafe fn damage_madt_copy(root: u64) {
 ///
 /// # Safety
 ///
-/// As for [`damage_madt_copy`].
+/// As for [`table_of_tables`], and nothing may read the first listed table
+/// as what it was afterwards: its memory becomes the table of tables the
+/// root pointer names, which the kernel then reads. Nothing but the kernel
+/// may read the root pointer afterwards either.
 #[cfg(feature = "unreadable-tables")]
 unsafe fn unreadable_tables(root: u64) {
     use bismuth_acpi::Header;
