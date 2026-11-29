@@ -381,9 +381,12 @@ impl acpi::Memory for AcpiMemory<'_> {
 
 /// The kernel's free memory: the frame tracker, whose bitmap and the copy
 /// of the hand-off's regions lie in one block of usable memory reached
-/// through the map (`frames::plan` says where), marked in use for good.
+/// through the map (`frames::plan` says where), marked in use for good;
+/// and the record of the frames the kernel's own address tables took,
+/// whose tokens it keeps for good.
 struct Memory {
-    tracker: bismuth_frames::Tracker<'static>,
+    tracker: frames::Frames<'static>,
+    tables: frames::TableFrames,
     regions: frames::Copied<'static>,
     plan: frames::Plan,
 }
@@ -470,12 +473,6 @@ fn leak_test(memory: &mut Memory, physical: &physical::Physical, serial: &serial
     }
 }
 
-/// The tracker's block, which no table is ever lent from.
-fn block(memory: &Memory) -> core::ops::Range<u64> {
-    let end = memory.plan.block + memory.plan.block_pages * bismuth_handoff::PAGE_SIZE;
-    memory.plan.block..end
-}
-
 /// Prints a line `space` built and a newline.
 fn print_line(serial: &serial::Com1, line: &acpi::Line) {
     serial.write_str(line.as_str());
@@ -529,19 +526,22 @@ fn switch(
     space::check_needed(&points)?;
     let before = lookups(physical, old, &points)?;
     space::check_before(&points, &before)?;
-    let block = block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only to take the kernel's top-level
-    // table and write it, before it is in use.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
+    // Used to take the kernel's top-level table, whose token the record of
+    // table frames keeps, and write it before it is in use.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
-    let root = tables.allocate_frame().ok_or(SpaceError::NoFrame)?;
+    let root = match tables.allocate_frame() {
+        Some(root) => root,
+        None if tables.full => return Err(SpaceError::TablesFull(frames::TABLE_RUNS as u64)),
+        None => return Err(SpaceError::NoFrame),
+    };
     // Frames come out of the tracker as the last user left them: the
     // whole table is written, the two kept entries and zeros.
     for (index, entry) in (0u64..).zip(tables.table(root).iter_mut()) {
@@ -668,17 +668,13 @@ fn map_checked(
     start: u64,
     length: u64,
 ) -> Result<(device::Registers, u64), space::DeviceError> {
-    let block = block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let registers = device::map(
@@ -823,11 +819,13 @@ fn start_timer(
 /// Plans the frame tracker from the hand-off's regions, lends the block
 /// the plan places, copies the regions into it and builds the tracker in
 /// the rest. With `frames-no-room`, every usable region is cut to 4 pages
-/// first, for the boot test.
+/// first, for the boot test. Runs at most once: a second call is refused
+/// before anything is lent.
 fn track_frames(
     read: &bismuth_handoff::Handoff,
     physical: &physical::Physical,
 ) -> Result<Memory, frames::FramesError> {
+    let setup = frames::setup().ok_or(frames::FramesError::Again)?;
     let cut = cfg!(feature = "frames-no-room");
     let regions = || {
         read.regions()
@@ -842,13 +840,18 @@ fn track_frames(
     };
     // SAFETY: `regions` are the hand-off's (with `frames-no-room`, cut
     // shorter, so still only usable memory), and the map was proved before
-    // the ACPI reading. This runs once, from `free_memory`, which
-    // `kernel_main` calls once. The block is the start of a range the plan gives the
-    // tracker, which does not exist yet, so nothing has been handed out from
-    // it; nothing else in the kernel touches usable memory (the proof's
-    // write test put back what it found and is over). From here the block is
-    // the tracker's bitmap and the copy of the regions, its frames in use
-    // in the tracker, so it is never lent again: `LeakMemory` refuses it.
+    // the ACPI reading. This is reached at most once: `frames::setup` gave
+    // `setup`, which it gives once for as long as the kernel runs (an
+    // atomic flag), so no second slice of the block is ever made here. The
+    // block is the start of a range the plan gives the tracker, which does
+    // not exist yet, so nothing has been handed out from it; nothing else
+    // in the kernel touches usable memory (the proof's write test put back
+    // what it found and is over). From here the block is the tracker's
+    // bitmap and the copy of the regions, its frames in use in the tracker
+    // and allocated with no token, so nothing lends them again: the
+    // kernel's lenders lend a frame only for its token (`LeakMemory`,
+    // which also refuses any frame in the block) or for a table frame
+    // whose token the record of table frames keeps (`physical::OwnTables`).
     // It is never given back, and the map is permanent, so `'static`.
     let block: &'static mut [u64] =
         unsafe { physical.usable_words(regions(), plan.block, plan.block_words()) }
@@ -857,16 +860,18 @@ fn track_frames(
         .split_at_mut_checked(plan.region_words() as usize)
         .ok_or(frames::FramesError::NotLent(plan.block))?;
     let copied = frames::Copied::store(regions(), copy)?;
-    let tracker = frames::build(&plan, copied.regions(), bitmap)?;
+    let tracker = frames::build(setup, &plan, copied.regions(), bitmap)?;
     Ok(Memory {
         tracker,
+        tables: frames::TableFrames::new(),
         regions: copied,
         plan,
     })
 }
 
 /// The frames the leak test writes, lent one at a time through the map,
-/// only inside what the tracker covers and never in the block.
+/// each only for its token, and only inside what the tracker covers and
+/// never in the block.
 struct LeakMemory<'a> {
     physical: &'a physical::Physical,
     regions: frames::Copied<'static>,
@@ -874,7 +879,11 @@ struct LeakMemory<'a> {
 }
 
 impl frames::FrameMemory for LeakMemory<'_> {
-    fn frame(&mut self, address: u64) -> Option<&mut [u64; frames::FRAME_WORDS]> {
+    fn frame<'f>(
+        &'f mut self,
+        frame: &'f mut frames::Frame,
+    ) -> Option<&'f mut [u64; frames::FRAME_WORDS]> {
+        let address = frame.address();
         let page = bismuth_handoff::PAGE_SIZE;
         let covered = self.plan.base..self.plan.base + self.plan.covered * page;
         let block = self.plan.block..self.plan.block + self.plan.block_pages * page;
@@ -882,14 +891,21 @@ impl frames::FrameMemory for LeakMemory<'_> {
             return None;
         }
         // SAFETY: the regions are the kernel's copy of the hand-off's and
-        // the map is proved. The leak test asks only for frames the tracker
-        // has just handed it and that it has not freed yet: the address
-        // came from `allocate`, or is a link it wrote itself into such a
-        // frame. Inside what the tracker covers and outside the block, so
-        // not the bitmap or the copy; `usable_words` checks it is usable.
-        // Nothing else in the kernel touches it, and the slice lives only
-        // while `self` is borrowed: the test is done with it before it asks
-        // for the next.
+        // the map is proved. `frame` is the frame's only token: the kernel
+        // has one tracker (`frames::setup` lets one be built), and a token
+        // is made only when it hands the frame out (`Frames::allocate`) and
+        // is consumed when the frame is freed. The leak test's chain makes
+        // a token again only for a frame whose token it took and has not
+        // given back: the address is read from a frame's memory, but it is
+        // followed only if the chain's own record and the order it took
+        // the frames in say so; so nothing else lends this frame.
+        // The block's frames were never given a token, and the table
+        // frames' tokens are in the record of table frames for good. Should
+        // a token be wrong all the same, the check above keeps the loan
+        // inside what the tracker covers and out of the block, so never
+        // frame 0 or the bitmap. The slice lives only as long as the token
+        // is borrowed here; `usable_words` checks the frame is usable memory
+        // inside the reach.
         let words: &mut [u64] = unsafe {
             self.physical
                 .usable_words(self.regions.regions(), address, 512)
