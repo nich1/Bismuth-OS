@@ -9,27 +9,40 @@
 //! configuration space again ([`config`]; `docs/kernel.md`, "Reaching a
 //! device").
 
+use crate::acpi::Optional;
 use crate::found::{self, Kept};
+use crate::lend::LendOnce;
 use crate::pci::{self, Event, Location, Mapped, PciError};
 use crate::physical::{self, Physical};
 use crate::space::{self, DeviceArea, DeviceError};
 use crate::{Memory, device, serial};
 
-/// Reads the MCFG the ACPI reading kept (`found`: its address and bytes),
-/// prints a line per entry, walks the buses, printing a line per function
-/// found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames the
-/// tracker has in use after it, keeping in `kept` the functions found and
-/// followed and every bus's mapping, up to its bounds (past them,
-/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG prints
-/// [`pci::NO_MCFG`], and one the reader refuses [`pci::no_mcfg_line`]: the
-/// kernel does without the buses, keeps nothing in `kept`, and prints the
-/// walk's line with nothing walked. On a failure of the walk prints its
-/// error line and stops.
+/// What the walk keeps for the drivers, in static memory rather than in
+/// `kernel_main`'s frame: about 3.1 KiB, whose empty slots are all zero
+/// bytes, so it costs no bytes of the kernel's file.
+static KEPT: LendOnce<Kept<device::Registers>> = LendOnce::new(Kept::new());
+
+/// The record the walk keeps, the first time it is asked for; `None` every
+/// time after.
+pub fn kept() -> Option<&'static mut Kept<device::Registers>> {
+    KEPT.take()
+}
+
+/// Takes the MCFG the ACPI reading kept (`found`, already accepted by its
+/// reader), prints a line per entry, walks the buses, printing a line per
+/// function found, and prints `BISMUTH KERNEL PCI WALK ...` with the frames
+/// the tracker has in use after it, keeping in `kept` the functions found
+/// and followed and every bus's mapping, up to its bounds (past them,
+/// `BISMUTH KERNEL PCI NOT KEPT ...` follows). No MCFG listed prints
+/// [`pci::NO_MCFG`], and every one listed refused [`pci::no_mcfg_line`]
+/// with the last one's reason: the kernel does without the buses, keeps
+/// nothing in `kept`, and prints the walk's line with nothing walked. On a
+/// failure of the walk prints its error line and stops.
 pub fn walk_buses(
     memory: &mut Memory,
     root: u64,
     area: &mut DeviceArea,
-    found: Option<(u64, &[u8])>,
+    found: &Optional<bismuth_pci::Mcfg>,
     physical: &Physical,
     kept: &mut Kept<device::Registers>,
     serial: &serial::Com1,
@@ -40,18 +53,17 @@ pub fn walk_buses(
         crate::print_line(serial, &pci::error_line(&error));
         crate::stop_failed()
     };
-    let mcfg = found.map(|(at, bytes)| (at, bismuth_pci::Mcfg::read(bytes)));
-    let walked = match mcfg {
-        None => {
+    let walked = match found {
+        Optional::Unlisted => {
             serial.write_str(pci::NO_MCFG);
             serial.write_str("\n");
             pci::Walked::default()
         }
-        Some((at, Err(error))) => {
-            crate::print_line(serial, &pci::no_mcfg_line(at, error));
+        Optional::Refused(error) => {
+            crate::print_line(serial, &pci::no_mcfg_line(error));
             pci::Walked::default()
         }
-        Some((_, Ok(mcfg))) => {
+        Optional::Accepted(mcfg) => {
             for entry in mcfg.allocations() {
                 crate::print_line(serial, &pci::entry_line(&entry));
             }
@@ -63,7 +75,7 @@ pub fn walk_buses(
                 physical,
                 buses,
             };
-            pci::walk(&mcfg, &mut space, |event| {
+            pci::walk(mcfg, &mut space, |event| {
                 crate::print_line(serial, &pci::event_line(&event));
                 if let Event::Function(function) = event {
                     functions.add(function);
@@ -145,18 +157,14 @@ pub fn map_device(
     start: u64,
     length: u64,
 ) -> Result<(device::Registers, u64), DeviceError> {
-    let block = crate::block(memory);
     let reach = physical.reach();
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let registers = device::map(
@@ -225,7 +233,13 @@ pub unsafe fn config<'a>(kept: &'a Kept<device::Registers>, at: Location) -> Opt
 impl found::Config for Config<'_> {
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
         let offset = found::offset_in_bus(self.at, offset)?;
-        // SAFETY: the bus is one mapped whole by the walk; the offset lies
+        // SAFETY: the bus is one mapped whole by the walk, and that mapping
+        // is its only one: the kernel's one device area refused any other
+        // over its pages. Nothing else drives this function through it:
+        // `config` is the one way to a `Config`, and its one caller is
+        // `storage::reach` (the record holding the mapping being lent
+        // once does not show that by itself, since `config` only borrows
+        // it). The offset lies
         // inside the function's own 4 KiB, and `read_u32` refuses one not
         // aligned or outside the bus. A dword read of configuration space
         // is one configuration read (PCI Express Base Specification, ECAM),

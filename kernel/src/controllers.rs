@@ -339,8 +339,8 @@ pub struct Reference {
     pub timers: u8,
     /// The HPET's comparison with the interval timer, if there was one.
     pub check: Option<ClockCheck>,
-    /// Why the HPET's table was refused, if it was, so that the interval
-    /// timer is used instead.
+    /// Why the HPET table the ACPI reading kept is not used (its base), if
+    /// it is not, so that the interval timer is used instead.
     pub fallback: Option<TimerError>,
 }
 
@@ -501,8 +501,9 @@ impl Source {
 /// mapped with `map`, its timers' interrupts turned off, its period
 /// checked and its counter started if the firmware left it halted, then
 /// checked against the interval timer if that moves; or, with no HPET
-/// table or a malformed one (said in `fallback`), the interval timer's
-/// channel 2, set counting. Either must then be seen to move.
+/// table the ACPI reading accepted, or one whose base is zero or unaligned
+/// (said in `fallback`), the interval timer's channel 2, set counting.
+/// Either must then be seen to move.
 ///
 /// # Safety
 ///
@@ -513,10 +514,10 @@ impl Source {
 /// belong to nothing else (they drive only the speaker), and nothing else
 /// may drive the HPET. Interrupts must be off.
 pub unsafe fn reference(
-    hpet_table: Option<&[u8]>,
+    hpet_table: Option<&hpet::Description>,
     map: &mut MapDevice,
 ) -> Result<Reference, Failure> {
-    let (base, fallback) = match hpet_table.map(timing::hpet_table) {
+    let (base, fallback) = match hpet_table.map(timing::hpet_base) {
         Some(Ok(base)) => (Some(base), None),
         Some(Err(error)) => (None, Some(error)),
         None => (None, None),

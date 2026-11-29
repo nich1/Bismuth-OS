@@ -33,6 +33,7 @@ mod fault;
 mod found;
 mod frames;
 mod handoff;
+mod lend;
 mod load;
 mod mirror;
 mod nvme;
@@ -84,6 +85,16 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // reading the hand-off among the rest, is reported by its own handlers.
     takeover::run();
     let serial = serial::Com1::init();
+    // The records kept for as long as the kernel runs, each lent once from
+    // its static (`docs/kernel.md`, "Records that live for the whole run"),
+    // so that this frame holds only references to them.
+    let table_frames = first_loan(
+        frames::table_frames(),
+        "the record of table frames",
+        &serial,
+    );
+    let devices = first_loan(space::device_area(), "the device area", &serial);
+    let kept = first_loan(ecam::kept(), "the record of what the walk keeps", &serial);
     let read = entry::check_handoff(handoff).and_then(|()| {
         // SAFETY: the entry checks passed and the address is the window
         // the entry contract names, which the boot stage mapped and wrote.
@@ -173,19 +184,21 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         read: &read,
         physical: &physical,
     };
-    let mut skipped = 0u64;
+    let mut skips = acpi::SkipLines::new();
+    // How deep the reading takes the stack, for the line.
+    cpu::mark_stack();
     let result = acpi::read_tables(&read, &memory, &mut |skip| {
-        if skipped < acpi::SKIPS_SHOWN {
-            print_line(&serial, &acpi::skip_line(&skip));
+        if let Some(line) = skips.line(&skip) {
+            print_line(&serial, &line);
         }
-        skipped = skipped.saturating_add(1);
     });
-    if let Some(line) = acpi::more_skipped_line(skipped) {
+    let stack = cpu::stack_used();
+    if let Some(line) = skips.more() {
         print_line(&serial, &line);
     }
     let tables = match result {
         Ok(tables) => {
-            serial.write_str(acpi::summary_line(&tables.summary).as_str());
+            serial.write_str(acpi::summary_line(&tables.summary, stack).as_str());
             tables
         }
         Err(error) => {
@@ -197,18 +210,17 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     serial.write_str("\n");
     // The free memory, kept here for as long as the kernel runs: this
     // function never returns. Later steps borrow it to allocate.
-    let mut memory = free_memory(&read, &physical, &serial);
+    let mut memory = free_memory(&read, &physical, table_frames, &serial);
     // The kernel's own top-level table, from the tracker, and the switch
     // to it: from here on nothing of the firmware's is mapped. It needs the
     // tracker, so it comes after it; the deliberate faults come after it,
     // so they show the fault path works on the kernel's own table.
     let root = own_tables(&mut memory, &physical, &serial);
     // The first device mapping, under the kernel's own table.
-    let mut devices = space::DeviceArea::new();
     let lapic = map_lapic(
         &mut memory,
         root,
-        &mut devices,
+        devices,
         &physical,
         tables.summary.local,
         &serial,
@@ -224,7 +236,7 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     let clock = start_timer(
         &mut memory,
         root,
-        &mut devices,
+        devices,
         &physical,
         &lapic,
         &tables,
@@ -234,38 +246,29 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
     // ticked: the buses walked are mapped into the device area after the
     // interrupt controllers' and the HPET's pages, and their table frames
     // counted.
-    // What the walk found and the buses' mappings, kept for the drivers
-    // for as long as the kernel runs: this function never returns.
-    let mut kept = found::Kept::new();
+    // What the walk found and the buses' mappings go into `kept`, for the
+    // drivers, for as long as the kernel runs.
     ecam::walk_buses(
         &mut memory,
         root,
-        &mut devices,
-        tables.mcfg,
+        devices,
+        &tables.mcfg,
         &physical,
-        &mut kept,
+        kept,
         &serial,
     );
     // The first NVMe controller the walk kept: its register block sized,
     // mapped after the buses' pages, decoding on, its registers read, then
     // reset, timed by the clock, and its bus mastering turned off. Any
     // failure is a line and the kernel goes on.
-    storage::read_controller(
-        &mut memory,
-        root,
-        &mut devices,
-        &physical,
-        &kept,
-        &clock,
-        &serial,
-    );
+    storage::read_controller(&mut memory, root, devices, &physical, kept, &clock, &serial);
     // The screen, if the boot stage found one, last before the deliberate
     // faults: the lines printed so far are replayed onto it from the early
     // text, and from here every line is drawn there too, the fault reports
     // among them. Its frame buffer is mapped into the device area after
     // the controllers', the HPET's and the PCI buses' pages. Any refusal is
     // a line and the kernel goes on with the serial port only.
-    mirror::start(&mut memory, root, &mut devices, &physical, &read, &serial);
+    mirror::start(&mut memory, root, devices, &physical, &read, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,
@@ -278,6 +281,12 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         },
         device: lapic.address(),
     });
+    // Lines enough to scroll the screen, for the boot test's capture.
+    if cfg!(feature = "screen-scroll") {
+        for number in 1..=screen::SCROLL_LINES {
+            screen::scroll_line(number, &mut |text| serial.write_str(text));
+        }
+    }
     serial.write_str(KERNEL_MESSAGE);
     #[cfg(feature = "qemu-exit")]
     port::qemu_exit(port::KERNEL_SUCCESS);
@@ -392,17 +401,67 @@ impl acpi::Memory for AcpiMemory<'_> {
 
 /// The kernel's free memory: the frame tracker, whose bitmap and the copy
 /// of the hand-off's regions lie in one block of usable memory reached
-/// through the map (`frames::plan` says where), marked in use for good.
+/// through the map (`frames::plan` says where), marked in use for good;
+/// and the record of the frames the kernel's own address tables took,
+/// whose tokens it keeps for good, lent from its static.
 struct Memory {
-    tracker: bismuth_frames::Tracker<'static>,
+    tracker: frames::Frames<'static>,
+    tables: TablesLoan,
     regions: frames::Copied<'static>,
     plan: frames::Plan,
+}
+
+/// The record of table frames as [`Memory`] holds it: the loan from its
+/// static, in a field that is not itself a reference, so that the steps
+/// that lend tables borrow it (`&mut memory.tables`) as they did when the
+/// record was a value inside `Memory`. The screen's step
+/// (`mirror::map`) borrows it so too, and was left as it is while another
+/// change rewrote that file; that change is in, so the field can now be
+/// the plain reference and those borrows `memory.tables`, a later change.
+struct TablesLoan(&'static mut frames::TableFrames);
+
+impl core::ops::Deref for TablesLoan {
+    type Target = frames::TableFrames;
+
+    fn deref(&self) -> &frames::TableFrames {
+        self.0
+    }
+}
+
+impl core::ops::DerefMut for TablesLoan {
+    fn deref_mut(&mut self) -> &mut frames::TableFrames {
+        self.0
+    }
 }
 
 /// The start of the line printed when the kernel cannot track its memory.
 const FRAMES_ERROR: &str = "BISMUTH KERNEL FRAMES ERROR: ";
 /// The start of the line printed when the leak test fails.
 const LEAK_ERROR: &str = "BISMUTH KERNEL LEAK TEST ERROR: ";
+
+/// The start of the line printed when a record the kernel keeps for good
+/// is asked for a second time.
+const RECORD_ERROR: &str = "BISMUTH KERNEL RECORD ERROR: ";
+
+/// `record`, the first loan of a record kept for as long as the kernel
+/// runs; if it is `None`, the record was lent before, which the kernel never
+/// does: prints `BISMUTH KERNEL RECORD ERROR: <name> was lent before` and
+/// stops.
+fn first_loan<T>(
+    record: Option<&'static mut T>,
+    name: &str,
+    serial: &serial::Com1,
+) -> &'static mut T {
+    match record {
+        Some(record) => record,
+        None => {
+            serial.write_str(RECORD_ERROR);
+            serial.write_str(name);
+            serial.write_str(" was lent before\n");
+            stop_failed()
+        }
+    }
+}
 
 /// Prints `start`, the reason and its number, and stops.
 fn fail(serial: &serial::Com1, start: &str, (text, value): (&str, Option<frames::Value>)) -> ! {
@@ -423,14 +482,16 @@ fn fail(serial: &serial::Com1, start: &str, (text, value): (&str, Option<frames:
     stop_failed()
 }
 
-/// Sets up the frame tracker and prints `BISMUTH KERNEL FRAMES ...`; on a
-/// failure prints its error line and stops.
+/// Sets up the frame tracker, with `tables` its record of table frames, and
+/// prints `BISMUTH KERNEL FRAMES ...`; on a failure prints its error line
+/// and stops.
 fn free_memory(
     read: &bismuth_handoff::Handoff,
     physical: &physical::Physical,
+    tables: &'static mut frames::TableFrames,
     serial: &serial::Com1,
 ) -> Memory {
-    let memory = match track_frames(read, physical) {
+    let memory = match track_frames(read, physical, tables) {
         Ok(memory) => memory,
         Err(error) => fail(serial, FRAMES_ERROR, frames::reason(error)),
     };
@@ -481,16 +542,21 @@ fn leak_test(memory: &mut Memory, physical: &physical::Physical, serial: &serial
     }
 }
 
-/// The tracker's block, which no table is ever lent from.
-fn block(memory: &Memory) -> core::ops::Range<u64> {
-    let end = memory.plan.block + memory.plan.block_pages * bismuth_handoff::PAGE_SIZE;
-    memory.plan.block..end
-}
-
 /// Prints a line `space` built and a newline.
 fn print_line(serial: &serial::Com1, line: &acpi::Line) {
     serial.write_str(line.as_str());
     serial.write_str("\n");
+}
+
+/// Prints the clock's fallback line if HPET tables were listed and the
+/// reading refused every one, with the last one's reason. A function of its
+/// own, never inlined, so that its line is not in `start_timer`'s frame,
+/// which the `TIMER` line's stack figure counts.
+#[inline(never)]
+fn refused_hpet(serial: &serial::Com1, hpet: &acpi::Optional<bismuth_timers::hpet::Description>) {
+    if let acpi::Optional::Refused(error) = hpet {
+        print_line(serial, &timing::refused_hpet_line(error));
+    }
 }
 
 /// Builds the kernel's own top-level table, switches to it and checks it,
@@ -540,19 +606,22 @@ fn switch(
     space::check_needed(&points)?;
     let before = lookups(physical, old, &points)?;
     space::check_before(&points, &before)?;
-    let block = block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only to take the kernel's top-level
-    // table and write it, before it is in use.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
+    // Used to take the kernel's top-level table, whose token the record of
+    // table frames keeps, and write it before it is in use.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
-    let root = tables.allocate_frame().ok_or(SpaceError::NoFrame)?;
+    let root = match tables.allocate_frame() {
+        Some(root) => root,
+        None if tables.full => return Err(SpaceError::TablesFull(frames::TABLE_RUNS as u64)),
+        None => return Err(SpaceError::NoFrame),
+    };
     // Frames come out of the tracker as the last user left them: the
     // whole table is written, the two kept entries and zeros.
     for (index, entry) in (0u64..).zip(tables.table(root).iter_mut()) {
@@ -679,17 +748,13 @@ fn map_checked(
     start: u64,
     length: u64,
 ) -> Result<(device::Registers, u64), space::DeviceError> {
-    let block = block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let registers = device::map(
@@ -789,15 +854,16 @@ fn start_timer(
             Err(failure) => fail(failure),
         }
     }
-    // SAFETY: the bytes are the firmware's HPET table as the ACPI reading
-    // found it, so its base, once checked, is the HPET's; `map` is
-    // `map_checked`, as above; nothing else in the kernel drives the HPET
-    // or the interval timer's channel 2 and port 61h; interrupts are off.
-    let mut reference =
-        match unsafe { controllers::reference(tables.hpet.map(|(_, bytes)| bytes), &mut map) } {
-            Ok(reference) => reference,
-            Err(failure) => fail(failure),
-        };
+    refused_hpet(serial, &tables.hpet);
+    // SAFETY: the table is the firmware's HPET table as the ACPI reading
+    // found and its reader accepted it, so its base, once checked, is the
+    // HPET's; `map` is `map_checked`, as above; nothing else in the kernel
+    // drives the HPET or the interval timer's channel 2 and port 61h;
+    // interrupts are off.
+    let mut reference = match unsafe { controllers::reference(tables.hpet.accepted(), &mut map) } {
+        Ok(reference) => reference,
+        Err(failure) => fail(failure),
+    };
     if let Some(reason) = reference.fallback {
         print_line(serial, &timing::fallback_line(reason));
     }
@@ -836,11 +902,15 @@ fn start_timer(
 /// Plans the frame tracker from the hand-off's regions, lends the block
 /// the plan places, copies the regions into it and builds the tracker in
 /// the rest. With `frames-no-room`, every usable region is cut to 4 pages
-/// first, for the boot test.
+/// first, for the boot test. Runs at most once: a second call is refused
+/// before anything is lent. `tables`, the record of table frames, goes
+/// into the result.
 fn track_frames(
     read: &bismuth_handoff::Handoff,
     physical: &physical::Physical,
+    tables: &'static mut frames::TableFrames,
 ) -> Result<Memory, frames::FramesError> {
+    let setup = frames::setup().ok_or(frames::FramesError::Again)?;
     let cut = cfg!(feature = "frames-no-room");
     let regions = || {
         read.regions()
@@ -855,13 +925,18 @@ fn track_frames(
     };
     // SAFETY: `regions` are the hand-off's (with `frames-no-room`, cut
     // shorter, so still only usable memory), and the map was proved before
-    // the ACPI reading. This runs once, from `free_memory`, which
-    // `kernel_main` calls once. The block is the start of a range the plan gives the
-    // tracker, which does not exist yet, so nothing has been handed out from
-    // it; nothing else in the kernel touches usable memory (the proof's
-    // write test put back what it found and is over). From here the block is
-    // the tracker's bitmap and the copy of the regions, its frames in use
-    // in the tracker, so it is never lent again: `LeakMemory` refuses it.
+    // the ACPI reading. This is reached at most once: `frames::setup` gave
+    // `setup`, which it gives once for as long as the kernel runs (an
+    // atomic flag), so no second slice of the block is ever made here. The
+    // block is the start of a range the plan gives the tracker, which does
+    // not exist yet, so nothing has been handed out from it; nothing else
+    // in the kernel touches usable memory (the proof's write test put back
+    // what it found and is over). From here the block is the tracker's
+    // bitmap and the copy of the regions, its frames in use in the tracker
+    // and allocated with no token, so nothing lends them again: the
+    // kernel's lenders lend a frame only for its token (`LeakMemory`,
+    // which also refuses any frame in the block) or for a table frame
+    // whose token the record of table frames keeps (`physical::OwnTables`).
     // It is never given back, and the map is permanent, so `'static`.
     let block: &'static mut [u64] =
         unsafe { physical.usable_words(regions(), plan.block, plan.block_words()) }
@@ -870,16 +945,18 @@ fn track_frames(
         .split_at_mut_checked(plan.region_words() as usize)
         .ok_or(frames::FramesError::NotLent(plan.block))?;
     let copied = frames::Copied::store(regions(), copy)?;
-    let tracker = frames::build(&plan, copied.regions(), bitmap)?;
+    let tracker = frames::build(setup, &plan, copied.regions(), bitmap)?;
     Ok(Memory {
         tracker,
+        tables: TablesLoan(tables),
         regions: copied,
         plan,
     })
 }
 
 /// The frames the leak test writes, lent one at a time through the map,
-/// only inside what the tracker covers and never in the block.
+/// each only for its token, and only inside what the tracker covers and
+/// never in the block.
 struct LeakMemory<'a> {
     physical: &'a physical::Physical,
     regions: frames::Copied<'static>,
@@ -887,22 +964,31 @@ struct LeakMemory<'a> {
 }
 
 impl frames::FrameMemory for LeakMemory<'_> {
-    fn frame(&mut self, address: u64) -> Option<&mut [u64; frames::FRAME_WORDS]> {
-        let page = bismuth_handoff::PAGE_SIZE;
-        let covered = self.plan.base..self.plan.base + self.plan.covered * page;
-        let block = self.plan.block..self.plan.block + self.plan.block_pages * page;
-        if !covered.contains(&address) || block.contains(&address) {
+    fn frame<'f>(
+        &'f mut self,
+        frame: &'f mut frames::Frame,
+    ) -> Option<&'f mut [u64; frames::FRAME_WORDS]> {
+        let address = frame.address();
+        if !frames::lendable(&self.plan, address) {
             return None;
         }
         // SAFETY: the regions are the kernel's copy of the hand-off's and
-        // the map is proved. The leak test asks only for frames the tracker
-        // has just handed it and that it has not freed yet: the address
-        // came from `allocate`, or is a link it wrote itself into such a
-        // frame. Inside what the tracker covers and outside the block, so
-        // not the bitmap or the copy; `usable_words` checks it is usable.
-        // Nothing else in the kernel touches it, and the slice lives only
-        // while `self` is borrowed: the test is done with it before it asks
-        // for the next.
+        // the map is proved. `frame` is the frame's only token: the kernel
+        // has one tracker (`frames::setup` lets one be built), and a token
+        // is made only when it hands the frame out (`Frames::allocate`) and
+        // is consumed when the frame is freed. The leak test's chain makes
+        // a token again only for a frame whose token it took and has not
+        // given back: the address is read from a frame's memory, but it is
+        // followed only if the chain's own record and the order it took
+        // the frames in say so; so nothing else lends this frame.
+        // The block's frames were never given a token, and the table
+        // frames' tokens are in the record of table frames for good. Should
+        // a token be wrong all the same, the check above
+        // (`frames::lendable`, tested at each edge) keeps the loan inside
+        // what the tracker covers and out of the block, so never frame 0 or
+        // the bitmap. The slice lives only as long as the token
+        // is borrowed here; `usable_words` checks the frame is usable memory
+        // inside the reach.
         let words: &mut [u64] = unsafe {
             self.physical
                 .usable_words(self.regions.regions(), address, 512)

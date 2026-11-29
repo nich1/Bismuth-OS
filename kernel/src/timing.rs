@@ -489,8 +489,6 @@ pub fn io_masked(low: u32) -> bool {
 /// Why the timer could not be calibrated or did not tick as asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimerError {
-    /// The HPET table was refused by the reader.
-    HpetTable(bismuth_timers::Error),
     /// The HPET's base, this address, is zero or not 4 KiB-aligned.
     HpetBase(u64),
     /// The HPET's capabilities register, this value, states a period of
@@ -562,12 +560,11 @@ pub fn check_hpet_base(base: u64) -> Result<(), TimerError> {
     Ok(())
 }
 
-/// The HPET's base from its ACPI table `bytes`: the table as the
-/// `bismuth-timers` reader checks it, then its base as
-/// [`check_hpet_base`] does. A refusal is a malformed table, for which the
-/// kernel falls back to the interval timer.
-pub fn hpet_table(bytes: &[u8]) -> Result<u64, TimerError> {
-    let table = hpet::Description::read(bytes).map_err(TimerError::HpetTable)?;
+/// The HPET's base from its ACPI table `table`, which the ACPI reading
+/// kept once the `bismuth-timers` reader accepted it, checked as
+/// [`check_hpet_base`] does. A refusal is a table the kernel cannot use,
+/// for which it falls back to the interval timer.
+pub fn hpet_base(table: &hpet::Description) -> Result<u64, TimerError> {
     check_hpet_base(table.base())?;
     Ok(table.base())
 }
@@ -1281,11 +1278,26 @@ pub fn clock_line(report: &ClockReport) -> Line {
     line
 }
 
+/// The start of the line that says the kernel uses the interval timer
+/// though an HPET table was listed.
+const FALLBACK: &str = "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ";
+
 /// `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ` and why the
-/// HPET's table was refused.
+/// HPET table the reading kept cannot be used (its base).
 pub fn fallback_line(error: TimerError) -> Line {
-    let mut line = Line::new("BISMUTH KERNEL CLOCK FALLBACK to the interval timer: ");
+    let mut line = Line::new(FALLBACK);
     push_timer_reason(&mut line, error);
+    line
+}
+
+/// The same line when the HPET tables listed were all refused while the
+/// ACPI tables were read, with the last one's reason as the ACPI lines
+/// word it (`acpi::Optional::Refused`). Its reason is not a [`TimerError`],
+/// so that error stays as small as it was: it is the error type of every
+/// step of the calibration.
+pub fn refused_hpet_line(error: &crate::acpi::AcpiError) -> Line {
+    let mut line = Line::new(FALLBACK);
+    crate::acpi::push_reason(&mut line, error);
     line
 }
 
@@ -1443,9 +1455,6 @@ pub fn timer_error_line(error: TimerError) -> Line {
 /// What went wrong with the clock or the timer, in words.
 pub fn push_timer_reason(line: &mut Line, error: TimerError) {
     match error {
-        TimerError::HpetTable(_) => {
-            line.push("the HPET table is refused");
-        }
         TimerError::HpetBase(base) => {
             line.push("the HPET's base is zero or unaligned: ")
                 .push_hex(base);
@@ -1758,40 +1767,34 @@ mod tests {
 
     #[test]
     fn a_malformed_hpet_table_is_refused_with_its_reason() {
-        assert_eq!(hpet_table(&hpet_bytes(56, 0, 0xFED0_0000)), Ok(0xFED0_0000));
-        // Too short, in I/O space, unaligned, zero, a bad checksum.
+        let base = |bytes: Vec<u8>| {
+            let table = hpet::Description::read(&bytes).expect("accepted by the reader");
+            hpet_base(&table)
+        };
+        assert_eq!(base(hpet_bytes(56, 0, 0xFED0_0000)), Ok(0xFED0_0000));
+        // The reader refuses the table too short or in I/O space while the
+        // ACPI tables are read (`kernel/src/acpi.rs`); what it accepts can
+        // still have a base unaligned or zero.
         assert_eq!(
-            hpet_table(&hpet_bytes(52, 0, 0xFED0_0000)),
-            Err(TimerError::HpetTable(bismuth_timers::Error::Truncated))
-        );
-        assert_eq!(
-            hpet_table(&hpet_bytes(56, 1, 0xFED0_0000)),
-            Err(TimerError::HpetTable(
-                bismuth_timers::Error::BaseNotInMemory
-            ))
-        );
-        assert_eq!(
-            hpet_table(&hpet_bytes(56, 0, 0xFED0_0400)),
+            base(hpet_bytes(56, 0, 0xFED0_0400)),
             Err(TimerError::HpetBase(0xFED0_0400))
         );
-        assert_eq!(
-            hpet_table(&hpet_bytes(56, 0, 0)),
-            Err(TimerError::HpetBase(0))
-        );
-        let mut damaged = hpet_bytes(56, 0, 0xFED0_0000);
-        damaged[50] ^= 1;
-        assert!(matches!(
-            hpet_table(&damaged),
-            Err(TimerError::HpetTable(bismuth_timers::Error::Table(_)))
-        ));
+        assert_eq!(base(hpet_bytes(56, 0, 0)), Err(TimerError::HpetBase(0)));
         assert_eq!(
             fallback_line(TimerError::HpetBase(0xFED0_0400)).as_str(),
             "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET's base is zero or \
              unaligned: 0xfed00400"
         );
+        // Every listed table refused: the last one's reason, as the ACPI
+        // lines word it.
+        let refused = crate::acpi::AcpiError::Hpet {
+            at: 0xF77_7000,
+            error: bismuth_timers::Error::Table(bismuth_acpi::Error::BadChecksum),
+        };
         assert_eq!(
-            fallback_line(TimerError::HpetTable(bismuth_timers::Error::Truncated)).as_str(),
-            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table is refused"
+            refused_hpet_line(&refused).as_str(),
+            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at 0xf777000 \
+             fails its checksum"
         );
     }
 

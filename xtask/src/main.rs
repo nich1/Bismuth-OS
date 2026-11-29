@@ -98,6 +98,11 @@ mod kernel_screen;
 mod kernel_pci;
 #[cfg(test)]
 use kernel_space as space;
+// The kernel's own tables take their frames' tokens from what it gives the
+// frame tracker, which they find as `crate::frames`, as in the kernel; and
+// that finds its record of ranges in `crate::space`.
+#[cfg(test)]
+use kernel_frames as frames;
 // And for what the walk keeps for drivers and the sizing of an address
 // register, which find the walk as `crate::pci`, and for the NVMe
 // controller's line, which finds those as `crate::found`.
@@ -111,6 +116,14 @@ mod kernel_nvme;
 use kernel_found as found;
 #[cfg(test)]
 use kernel_pci as pci;
+// And for its place for a record kept for as long as it runs, lent once,
+// which the device area and the record of table frames find as
+// `crate::lend`.
+#[cfg(test)]
+#[path = "../../kernel/src/lend.rs"]
+mod kernel_lend;
+#[cfg(test)]
+use kernel_lend as lend;
 // The NVMe controller's reset finds the counted waits as `crate::timing`.
 #[cfg(test)]
 use kernel_timing as timing;
@@ -767,8 +780,14 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against 16,160 to 16,176 measured
-/// in the debug kernel the boot test runs, so a change that makes the proof
+/// use, as its line reports them: 24 KiB, against 13,136 measured in the
+/// debug kernel the boot test runs (13,152 in the `fault-read-hole`
+/// kernel, 13,232 in the `screen-scroll` one; 16,848, 16,864 and 16,960
+/// before the kernel's long-lived records moved out of `kernel_main`'s
+/// frame, then 12,944, 12,960 and 13,056 until the ACPI reading kept its
+/// tables already read, then 13,040, 13,056 and 13,152 until `kernel_main`
+/// kept the reference clock for the NVMe controller's reset), so a change
+/// that makes the proof
 /// much deeper fails here while 40 KiB of the stack are still unused.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
@@ -945,8 +964,12 @@ fn default_screen_line() -> String {
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
 /// The most bytes of its stack the kernel's walk of the PCI buses may use,
-/// as its line reports them: 32 KiB, against 20,616 to 20,632 measured in
-/// the debug kernel the boot test runs, so a change that makes the walk
+/// as its line reports them: 32 KiB, against 17,464 measured in the debug
+/// kernel the boot test runs (17,480 in the `fault-read-hole` kernel,
+/// 17,560 in the `screen-scroll` one; 21,272, 21,288 and 21,384 before
+/// the kernel's long-lived records moved out of `kernel_main`'s frame,
+/// then 17,368, 17,384 and 17,480 until `kernel_main` kept the reference
+/// clock for the NVMe controller's reset), so a change that makes the walk
 /// much deeper fails here while half the stack is unused.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
@@ -1124,7 +1147,14 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 14,688 to 14,720 measured in the debug kernel.
+/// proof's figure is: 11,648 to 11,744 measured in the debug kernel
+/// (11,664 in the `fault-read-hole` kernel, 11,680 in the
+/// `fault-interrupts-on` one, 11,744 in the `screen-scroll` one, 11,648
+/// in the rest; 15,360 to 15,472 before the kernel's long-lived records
+/// moved out of `kernel_main`'s frame, then 11,456 to 11,568 until the
+/// ACPI reading kept its tables already read, then 11,536 to 11,648 until
+/// `kernel_main` kept the reference clock for the NVMe controller's
+/// reset).
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -1296,14 +1326,24 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
 /// reads them); and the legacy controllers. QEMU's MADT is revision 3, below
 /// the one where "online capable" means something, so `more` is 0. It has
 /// no x2APIC NMI entries. Its XSDT lists six tables, five without the HPET,
-/// every one read.
+/// every one read. Then how deep the reading took the stack.
 fn acpi_line(processors: u32) -> String {
     format!(
         "BISMUTH KERNEL ACPI processors={processors} more=0 lapic=0xfee00000 ioapics=1 \
          ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
-         read=[=acpi_tables] skipped=0"
+         read=[=acpi_tables] skipped=0 stack=[1..={ACPI_STACK_LIMIT}]"
     )
 }
+
+/// The most bytes of its stack the kernel's reading of the ACPI tables may
+/// use, as its line reports them: 24 KiB, against 13,304 to 13,400
+/// measured in the debug kernel the boot test runs (13,320 in the
+/// `fault-read-hole` kernel, 13,400 in the `screen-scroll` one, 13,304 in
+/// the rest; 4 KiB of it the bitmap of x2APIC IDs the processor count
+/// checks; 13,208 to 13,320 until `kernel_main` kept the reference clock
+/// for the NVMe controller's reset), so a change that makes the reading much deeper fails here
+/// while 40 KiB of the stack are still unused.
+const ACPI_STACK_LIMIT: u64 = 24 * 1024;
 
 /// `scenario` with the kernel's ACPI line for `processors` processors just
 /// before its last line.
@@ -2297,14 +2337,27 @@ fn acpi_error_scenarios(
 /// table with a line of its own, counts it on its ACPI line and ends
 /// normally.
 fn listed_table_skipped_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    one_skip_scenario(
+        "listed-table-skipped",
+        kernel,
+        boot,
+        "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does \
+         not cover",
+    )
+}
+
+/// The real kernel file `kernel` started by the boot image `boot`, whose
+/// tables make the kernel skip one listed table with the line `skip`: a
+/// normal boot that counts the table as skipped on its ACPI line.
+fn one_skip_scenario(
+    name: &'static str,
+    kernel: &[u8],
+    boot: PathBuf,
+    skip: &str,
+) -> Result<Scenario> {
     let mut scenario = with_frames(
         with_acpi(
-            started(
-                "listed-table-skipped",
-                kernel,
-                KERNEL_MARKER,
-                KERNEL_SUCCESS_EXIT,
-            )?,
+            started(name, kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
             1,
         ),
         &SMALL,
@@ -2314,14 +2367,52 @@ fn listed_table_skipped_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenari
         "read=[=acpi_tables] skipped=0",
         "read=[=acpi_tables-1] skipped=1",
     );
-    scenario.lines.insert(
-        at,
-        "BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does \
-         not cover"
-            .to_string(),
-    );
+    scenario.lines.insert(at, skip.to_string());
     scenario.boot = Some(boot);
     Ok(scenario)
+}
+
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `damage-mcfg`, whose MCFG fails its checksum: the kernel skips it
+/// (QEMU's XSDT lists it fourth, entry 3), finds no other, says it does
+/// without the buses and why, walks none, finds no NVMe controller and
+/// ends normally, its screen mapped where the buses' MiB would have been.
+fn mcfg_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = one_skip_scenario(
+        "mcfg-refused",
+        kernel,
+        boot,
+        "BISMUTH KERNEL ACPI SKIPPED entry 3: the MCFG at [hex] fails its checksum",
+    )?;
+    let walk = line_starting(&scenario, "BISMUTH KERNEL PCI ECAM ")?;
+    let end = line_starting(&scenario, "BISMUTH KERNEL PCI WALK ")? + 1;
+    scenario.lines.splice(
+        walk..end,
+        [
+            "BISMUTH KERNEL PCI NO MCFG: the MCFG at [hex] fails its checksum".to_string(),
+            format!(
+                "BISMUTH KERNEL PCI WALK entries=0 buses=0 functions=0 skipped=0 hosts=0 \
+                 frames=0 in-use=[=inuse+{TABLE_FRAMES_TAKEN}] stack=[1..={WALK_STACK_LIMIT}]"
+            ),
+        ],
+    );
+    let screen = line_starting(&scenario, "BISMUTH KERNEL SCREEN ")?;
+    scenario.lines[screen] = screen_line(device_area_before_screen(true, 0), TABLE_FRAMES_TAKEN);
+    Ok(scenario)
+}
+
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `damage-madt-copy`, whose table of tables lists a damaged copy of
+/// the MADT first (over QEMU's FACP) and the good MADT after it: the kernel
+/// skips the copy and reads the good one, and the boot is otherwise a
+/// normal one.
+fn madt_copy_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    one_skip_scenario(
+        "madt-copy-refused",
+        kernel,
+        boot,
+        "BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at [hex] fails its checksum",
+    )
 }
 
 /// The real kernel file `kernel` on a machine with two processors and room
@@ -2411,6 +2502,23 @@ fn screen_scenario(waiting: &[u8]) -> Result<Scenario> {
         &SMALL,
     );
     scenario.capture = Some(KERNEL_MARKER);
+    Ok(scenario)
+}
+
+/// The kernel file built with `screen-scroll`, and so `wait-at-end`,
+/// `scrolling`: the `screen` scenario with the kernel's scroll lines
+/// (`kernel_screen::scroll_line`) before its last line, enough for its
+/// screen to scroll many times before the test captures and compares it.
+fn screen_scroll_scenario(scrolling: &[u8]) -> Result<Scenario> {
+    let mut scenario = screen_scenario(scrolling)?;
+    scenario.name = "screen-scroll";
+    let at = line_starting(&scenario, KERNEL_MARKER)?;
+    let lines = (1..=kernel_screen::SCROLL_LINES).map(|number| {
+        let mut line = String::new();
+        kernel_screen::scroll_line(number, &mut |text| line.push_str(text));
+        line.trim_end_matches('\n').to_string()
+    });
+    scenario.lines.splice(at..at, lines);
     Ok(scenario)
 }
 
@@ -2697,6 +2805,8 @@ const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
 const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
 const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
 const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
+const DAMAGED_MCFG_BOOT: &str = "target/boot-damaged-mcfg/BOOTX64.EFI";
+const DAMAGED_MADT_COPY_BOOT: &str = "target/boot-damaged-madt-copy/BOOTX64.EFI";
 
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
@@ -2760,6 +2870,13 @@ fn test() -> Result<()> {
         &build_boot(&["qemu-exit", "move-listed-table"])?,
         &moved_table,
     )?;
+    let damaged_mcfg = root().join(DAMAGED_MCFG_BOOT);
+    copy_file(&build_boot(&["qemu-exit", "damage-mcfg"])?, &damaged_mcfg)?;
+    let damaged_madt_copy = root().join(DAMAGED_MADT_COPY_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "damage-madt-copy"])?,
+        &damaged_madt_copy,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -2786,6 +2903,8 @@ fn test() -> Result<()> {
     ));
     all.push(processors_scenario(&kernel)?);
     all.push(listed_table_skipped_scenario(&kernel, moved_table)?);
+    all.push(mcfg_refused_scenario(&kernel, damaged_mcfg)?);
+    all.push(madt_copy_refused_scenario(&kernel, damaged_madt_copy)?);
     all.push(no_hpet_scenario(&kernel)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
@@ -2795,6 +2914,10 @@ fn test() -> Result<()> {
     let waiting = fs::read(&waiting)
         .map_err(|error| format!("could not read the wait-at-end kernel file: {error}"))?;
     all.push(screen_scenario(&waiting)?);
+    let scrolling = build_kernel(&["qemu-exit", "screen-scroll"])?;
+    let scrolling = fs::read(&scrolling)
+        .map_err(|error| format!("could not read the screen-scroll kernel file: {error}"))?;
+    all.push(screen_scroll_scenario(&scrolling)?);
     let shown_fault = DELIBERATE_FAULTS
         .iter()
         .find(|fault| fault.feature == "fault-invalid-opcode")
@@ -2889,8 +3012,8 @@ const SCREEN_CAPTURES: &str = "target/screen";
 
 /// Says why the picture of the screen a scenario captured, `picture` (or
 /// why there is none), is not the kernel's lines in `serial` as the
-/// `display` library renders them in QEMU's mode at the kernel's scale and
-/// colours, pixel for pixel; or `None` if it is. On a difference the
+/// `display` library's reading console renders them in QEMU's mode at the
+/// kernel's scale and colours, pixel for pixel (`screen::render`); or `None` if it is. On a difference the
 /// expected picture is written beside the captured one.
 fn screen_failure(scenario: &Scenario, serial: &str, picture: Result<Vec<u8>>) -> Option<String> {
     let compared = picture.and_then(|bytes| {
@@ -3703,8 +3826,8 @@ mod tests {
         fault_scenario, get_u64, locate_qemu, moved_map_scenario, no_display_scenario,
         no_room_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
         processors_scenario, ramfb_scenario, remap_config, run_steps, scenarios,
-        screen_fault_scenario, screen_scenario, set_u64, split_kernel, started_on, with_acpi,
-        with_frames,
+        screen_fault_scenario, screen_scenario, screen_scroll_scenario, set_u64, split_kernel,
+        started_on, with_acpi, with_frames,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -4289,7 +4412,7 @@ mod tests {
                 scenario.lines[13],
                 "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
                  ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
-                 read=[=acpi_tables] skipped=0"
+                 read=[=acpi_tables] skipped=0 stack=[1..=24576]"
             );
             // The boot stage's usable pages less the 160 held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
@@ -4651,14 +4774,91 @@ mod tests {
         assert!(super::line_matches(
             &skipped.lines[14],
             "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
-             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1"
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1 \
+             stack=16328"
         ));
         assert!(!super::line_matches(
             &skipped.lines[14],
             "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
-             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0"
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 \
+             stack=16328"
         ));
         assert_eq!(skipped.lines[15..], normal.lines[14..]);
+        // A damaged MADT listed first: the same, with its own skip line.
+        let boot = PathBuf::from("damaged-madt-copy.efi");
+        let copy = super::madt_copy_refused_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (copy.name, copy.boot.clone(), copy.exit_code),
+            ("madt-copy-refused", Some(boot), 65)
+        );
+        assert_eq!(copy.lines[..13], normal.lines[..13]);
+        assert!(super::line_matches(
+            &copy.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at 0xf779000 fails its checksum"
+        ));
+        assert_eq!(copy.lines[14..], skipped.lines[14..]);
+    }
+
+    #[test]
+    fn the_acpi_line_holds_the_readings_stack_to_its_bound() {
+        let line = super::acpi_line(1);
+        let printed = "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+                       ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 \
+                       stack=16328";
+        assert!(super::line_matches(&line, printed));
+        assert!(super::line_matches(
+            &line,
+            &printed.replace("16328", "24576")
+        ));
+        assert!(!super::line_matches(
+            &line,
+            &printed.replace("16328", "24577")
+        ));
+        assert!(!super::line_matches(&line, &printed.replace("16328", "0")));
+        // Without the figure, as before, it fails.
+        assert!(!super::line_matches(
+            &line,
+            printed.trim_end_matches(" stack=16328")
+        ));
+    }
+
+    #[test]
+    fn the_refused_mcfg_scenario_walks_nothing_and_says_why() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boot = PathBuf::from("damaged-mcfg.efi");
+        let refused = super::mcfg_refused_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (refused.name, refused.boot.clone(), refused.exit_code),
+            ("mcfg-refused", Some(boot), 65)
+        );
+        assert!(super::line_matches(
+            &refused.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 3: the MCFG at 0xf776000 fails its checksum"
+        ));
+        let walk = super::line_starting(&refused, "BISMUTH KERNEL PCI ").expect("walk");
+        assert_eq!(
+            refused.lines[walk],
+            "BISMUTH KERNEL PCI NO MCFG: the MCFG at [hex] fails its checksum"
+        );
+        assert_eq!(
+            refused.lines[walk + 1],
+            "BISMUTH KERNEL PCI WALK entries=0 buses=0 functions=0 skipped=0 hosts=0 frames=0 \
+             in-use=[=inuse+4] stack=[1..=32768]"
+        );
+        assert_eq!(refused.lines[walk + 2], super::NO_NVME);
+        // Its screen comes a MiB sooner in the device area than a normal
+        // boot's, after the buses' MiB that is not mapped.
+        let screen = super::line_starting(&refused, "BISMUTH KERNEL SCREEN ").expect("screen");
+        assert_eq!(
+            refused.lines[screen],
+            super::screen_line(super::device_area_before_screen(true, 0), 4)
+        );
+        assert_ne!(refused.lines[screen], super::default_screen_line());
+        assert_eq!(refused.lines.last(), normal.lines.last());
+        // Every line but the skip, the ACPI line, the walk's and the
+        // screen's is a normal boot's.
+        assert_eq!(refused.lines.len(), normal.lines.len() + 1 - 5);
     }
 
     #[test]
@@ -5030,6 +5230,19 @@ mod tests {
         let plain = fault_scenario(fault, &kernel).expect("scenario");
         assert_eq!(shown.lines, plain.lines);
         assert_eq!(shown.fault.map(|f| f.start), plain.fault.map(|f| f.start));
+        // The scrolling one: the normal lines with forty scroll lines
+        // just before the last.
+        let scrolling = screen_scroll_scenario(&kernel).expect("scenario");
+        assert_eq!(scrolling.name, "screen-scroll");
+        assert_eq!(scrolling.capture, Some(KERNEL_MARKER));
+        assert_eq!(scrolling.exit_code, 0);
+        let count = normal.lines.len();
+        assert_eq!(scrolling.lines.len(), count + 40);
+        assert_eq!(scrolling.lines[..count - 1], normal.lines[..count - 1]);
+        assert_eq!(scrolling.lines.last(), normal.lines.last());
+        assert!(scrolling.lines[count - 1].starts_with("BISMUTH KERNEL SCROLL line=1 bcd"));
+        assert!(scrolling.lines[count + 38].starts_with("BISMUTH KERNEL SCROLL line=40 "));
+        assert_eq!(scrolling.lines[count + 38].len(), 200);
     }
 
     #[test]

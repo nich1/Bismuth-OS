@@ -76,3 +76,8 @@ frames-no-room = []
 # test can capture the screen and then end QEMU itself. Only the boot test
 # turns this on, for kernel files of their own.
 wait-at-end = ["qemu-exit"]
+# With `wait-at-end`: print forty more lines before the last one, some of
+# them longer than a row, so that the screen scrolls before the boot test
+# captures it (`screen::scroll_line`). Only the boot test turns this on,
+# for a kernel file of its own.
+screen-scroll = ["wait-at-end"]

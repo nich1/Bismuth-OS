@@ -31,12 +31,23 @@ move-acpi-root = []
 unlisted-acpi-root = []
 # Flip one byte of the firmware's MADT before leaving the firmware, so the
 # boot test can check that the kernel refuses its checksum. Only the boot
-# test turns this on; it and the next alone need the ACPI reader here.
+# test turns this on; it and the next three alone need the ACPI reader
+# here.
 damage-madt = ["dep:bismuth-acpi"]
 # Point the table of tables' first entry at 640 KiB, in the legacy hole the
 # memory map does not list, so the boot test can check that the kernel
 # skips that table and carries on. Only the boot test turns this on.
 move-listed-table = ["dep:bismuth-acpi"]
+# Flip one byte of the firmware's MCFG the same way, so the boot test can
+# check that the kernel skips it, does without the PCI buses and carries
+# on. Only the boot test turns this on.
+damage-mcfg = ["dep:bismuth-acpi"]
+# Write a copy of the firmware's MADT, with one byte flipped, over the
+# table its table of tables lists first (QEMU's FACP, which the kernel does
+# not read), so that a damaged MADT is listed before the good one and the
+# boot test can check that the kernel skips it and uses the good one. Only
+# the boot test turns this on.
+damage-madt-copy = ["dep:bismuth-acpi"]
 
 [dependencies]
 # Part of this repository, not a third-party package.

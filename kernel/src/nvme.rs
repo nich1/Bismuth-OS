@@ -908,6 +908,23 @@ mod tests {
                 "its register block may not be mapped: the range shares a 2 MiB block the \
                  map maps at 0xc0000000",
             ),
+            // The record's refusals: a block over a device mapped before,
+            // such as a bus the walk mapped, and the records full.
+            (
+                NvmeError::Map(DeviceError::Mapped(0xE000_0000)),
+                "its register block may not be mapped: the range overlaps a device mapped \
+                 before at 0xe0000000",
+            ),
+            (
+                NvmeError::Map(DeviceError::RecordFull(32)),
+                "its register block may not be mapped: the record of device mappings is \
+                 full, ranges: 32",
+            ),
+            (
+                NvmeError::Map(DeviceError::TablesFull(16)),
+                "its register block may not be mapped: the record of the kernel's table \
+                 frames is full, runs: 16",
+            ),
             (
                 NvmeError::Frames {
                     planned: 0,
