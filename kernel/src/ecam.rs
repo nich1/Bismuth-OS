@@ -53,8 +53,8 @@ pub fn walk_buses(
                 physical,
                 bus: None,
             };
-            pci::walk(&mcfg, &mut space, |function| {
-                crate::print_line(serial, &pci::function_line(function));
+            pci::walk(&mcfg, &mut space, |event| {
+                crate::print_line(serial, &pci::event_line(&event));
             })
             .unwrap_or_else(|error| fail(error))
         }
@@ -81,6 +81,40 @@ impl pci::Space for Ecam<'_> {
     }
 
     fn map_bus(&mut self, start: u64) -> Result<Mapped, DeviceError> {
+        // Two steps of their own, never inlined, so that the table builder's
+        // reader and the lookup's, 4 KiB of buffer each, are never on the
+        // stack together.
+        let (registers, frames) = self.map_whole(start)?;
+        let planned = *registers.planned();
+        self.check_pages(&planned)?;
+        self.bus = Some(registers);
+        Ok(Mapped {
+            virtual_start: planned.virtual_start,
+            frames,
+        })
+    }
+
+    fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
+        let registers = self.bus.as_ref().ok_or(DeviceError::Register(offset))?;
+        // SAFETY: the registers are one bus of configuration space, mapped
+        // whole, and `pci` reads only the 64-byte header of a function, a
+        // dword at a time at a multiple of 4 (PCI Express Base
+        // Specification, ECAM: a dword read of configuration space is one
+        // configuration read). Reading the header changes nothing on the
+        // device: its status bits are cleared by writing them, not by
+        // reading (PCI Local Bus Specification, "Device Status"). A read of
+        // an absent function returns all ones; on PCI Express it may also
+        // set error status bits for the unsupported request, which nothing
+        // reads yet. Nothing else in the kernel drives these devices.
+        unsafe { registers.read_u32(offset) }
+    }
+}
+
+impl Ecam<'_> {
+    /// Maps the bus from physical address `start` with `device::map`, and
+    /// gives its registers and the table frames the mapping took.
+    #[inline(never)]
+    fn map_whole(&mut self, start: u64) -> Result<(device::Registers, u64), DeviceError> {
         let block = crate::block(self.memory);
         let reach = self.physical.reach();
         // SAFETY: the regions are the kernel's copy and the map was proved;
@@ -104,11 +138,15 @@ impl pci::Space for Ecam<'_> {
             start,
             pci::BUS_BYTES,
         )?;
-        let frames = tables.taken;
-        let planned = *registers.planned();
-        // Every page looked up again from the kernel's table, as for the
-        // local interrupt controller: its own physical page, readable,
-        // writable, not executable, uncached.
+        Ok((registers, tables.taken))
+    }
+
+    /// Looks every page of the mapping `planned` describes up again from
+    /// the kernel's table, as for the local interrupt controller: each must
+    /// lead to its own physical page, readable, writable, not executable,
+    /// uncached.
+    #[inline(never)]
+    fn check_pages(&self, planned: &space::Planned) -> Result<(), DeviceError> {
         // SAFETY: only for `translate_caching` from `root`, the top-level
         // table in CR3, whose tables are the kernel's and the boot stage's,
         // in memory the map covers.
@@ -119,27 +157,8 @@ impl pci::Space for Ecam<'_> {
             if reader.outside.is_some() {
                 return Err(DeviceError::NotAsMapped(at));
             }
-            space::check_mapped(&planned, offset, found)?;
+            space::check_mapped(planned, offset, found)?;
         }
-        self.bus = Some(registers);
-        Ok(Mapped {
-            virtual_start: planned.virtual_start,
-            frames,
-        })
-    }
-
-    fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
-        let registers = self.bus.as_ref().ok_or(DeviceError::Register(offset))?;
-        // SAFETY: the registers are one bus of configuration space, mapped
-        // whole, and `pci` reads only the 64-byte header of a function, a
-        // dword at a time at a multiple of 4 (PCI Express Base
-        // Specification, ECAM: a dword read of configuration space is one
-        // configuration read). Reading the header changes nothing on the
-        // device: its status bits are cleared by writing them, not by
-        // reading (PCI Local Bus Specification, "Device Status"). A read of
-        // an absent function returns all ones; on PCI Express it may also
-        // set error status bits for the unsupported request, which nothing
-        // reads yet. Nothing else in the kernel drives these devices.
-        unsafe { registers.read_u32(offset) }
+        Ok(())
     }
 }

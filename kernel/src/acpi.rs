@@ -360,8 +360,9 @@ pub struct Line {
 
 impl Line {
     /// The most bytes a line holds, more than the longest the kernel makes:
-    /// a PCI function's line with six address registers takes 212
-    /// (`kernel/src/pci.rs`).
+    /// a PCI function's line with six prefetchable memory registers of a
+    /// reserved width takes 224, the most any line of the walk can
+    /// (`kernel/src/pci.rs`, `the_longest_line_the_walk_makes_fits`).
     pub const CAPACITY: usize = 256;
 
     /// A line that starts with `start`.

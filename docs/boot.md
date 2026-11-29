@@ -145,7 +145,8 @@ The boot stage then does eight things:
    per function such as `BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086
    device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040
    bar5=m32:0x81010000`, and prints `BISMUTH KERNEL PCI WALK entries=1
-   buses=1 functions=5 frames=0 in-use=9 stack=19080` (`docs/kernel.md`,
+   buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15448`
+   (`docs/kernel.md`,
    "The PCI buses"), then `BISMUTH KERNEL OK` on the serial port, and
    stops.
 
@@ -732,9 +733,10 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
    of memory, or 5 GiB for the three scenarios that say so, and one
    processor, or two with room for four (`-smp 2,maxcpus=4`) for the one
-   that says so, and the machine's own devices, or more for the two that
-   say so (the NVMe controller's disk, an empty 1 MiB image, is written
-   to target/boot-scenarios/pci-devices.img first). No window is
+   that says so, and the machine's own devices, or more for the three that
+   say so (each NVMe controller's disk, an empty 1 MiB image, is written
+   first to target/boot-scenarios/pci-devices.img or
+   target/boot-scenarios/pci-host-bridge.img). No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
 4. The boot stage prints its lines. If anything failed, it then writes to
@@ -829,8 +831,11 @@ fewer during, and in use the same as the `DEVICE` line (`docs/kernel.md`,
 then the walk of the PCI buses (`docs/kernel.md`, "The PCI buses"):
 `BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`,
 QEMU's one MCFG entry; one line for each of the five functions QEMU's
-monitor lists for the machine (`info pci`), exactly, IDs, class, header
-type and address registers:
+monitor lists for the machine (`info pci`): where each is, its IDs,
+class, header type and which address registers it has, of what kind,
+exactly, and the addresses in them as any (`[hex]`), since the firmware
+chooses them (`docs/testing.md`, "What the expected lines depend on").
+As one boot printed them:
 
 ```text
 BISMUTH KERNEL PCI 0000:00:00.0 vendor=0x8086 device=0x29c0 class=0x060000 header=0x00
@@ -842,9 +847,10 @@ BISMUTH KERNEL PCI 0000:00:1f.3 vendor=0x8086 device=0x2930 class=0x0c0500 heade
 
 (the host bridge, the display adapter, and the LPC bridge with its SATA
 and SMBus functions), then `BISMUTH KERNEL PCI WALK entries=1 buses=1
-functions=5 frames=0 in-use=... stack=...` with in use exactly the
+functions=5 skipped=0 hosts=0 frames=0 in-use=... stack=...`, no
+function skipped and no other host bridge, with in use exactly the
 `LEAK TEST` line's (bus 0 fits in the table the `DEVICE` line's
-mapping made) and from 1 to 32768 bytes of stack (19080 measured).
+mapping made) and from 1 to 32768 bytes of stack (15448 measured).
 
 | Disk | Expected lines | Exit code |
 |---|---|---|
@@ -866,8 +872,9 @@ mapping made) and from 1 to 32768 bytes of stack (19080 measured).
 | The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with two processors and room for four (`-smp 2,maxcpus=4`) | Started, then the ACPI line with `processors=2`: QEMU lists the two missing processors too, not enabled, and its MADT is revision 3, so `more=0`; then `BISMUTH KERNEL OK` | 65 |
-| The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:0xc000004000` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:0xc000000000` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 frames=0`; then `BISMUTH KERNEL OK` | 65 |
-| The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, with a second host bridge in slot 9 rooting bus 0x80 (`-device pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9`), a PCI Express root port on that bus and an NVMe controller over an empty 1 MiB image behind it, `pci-host-bridge` | Started, then the walk's lines: the machine's five and `0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00`, followed by `BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; the buses it roots are not walked`, and `buses=1 functions=6 skipped=0 hosts=1 frames=0`: QEMU's monitor lists the root port on bus 128 and the controller on bus 129, which the kernel cannot find without the ACPI namespace (`docs/kernel.md`, "Other host bridges"); then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to give no ACPI root pointer | Started, then `BISMUTH KERNEL ACPI ERROR: the hand-off gives no root pointer`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 2 GiB | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 reaches past the map of physical memory`, and never `BISMUTH KERNEL OK` | 67 |
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |

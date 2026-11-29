@@ -42,9 +42,10 @@ no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, two with devices added to the machine (an
+processors and room for four, three with devices added to the machine (an
 NVMe and a USB controller; a USB controller behind a bridge behind a
-root port), five where the kernel cannot read the ACPI
+root port; a second host bridge with a root port and an NVMe controller
+on the buses it roots), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
@@ -64,6 +65,24 @@ tested", lists them with their lines, and `docs/kernel.md` describes the
 fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
 on the development machine and a 5 GiB one about 4 s; the code host's
 machines have not been timed.
+
+**What the expected lines depend on.** Most expected lines hold what
+the boot test controls: the kernel file, the memory, the processors and
+the devices it adds. Two things it does not control shape the PCI lines.
+Which functions the machine has, where they are, their IDs, classes,
+header types and which address registers each has, of what kind, come
+from QEMU's machine type, `q35`, and its version (the boot test was
+written against QEMU 11.1.0); those are expected exactly, and a QEMU
+that changes its machine's devices fails them. The addresses in the
+address registers are placed by the firmware, so another firmware build,
+or another processor address width that makes it place 64-bit windows
+elsewhere, moves them; those are expected as any address (`[hex]`), in
+every function line of every scenario. None of the registers listed is
+at an address the machine fixes. The MCFG entry's base and buses on the
+`ECAM` line are what the firmware wrote into the table and are still
+expected exactly (`0xe0000000`, buses 00 to ff, which QEMU's firmware
+has used for this machine); a firmware that moves its window fails that
+line, and only that line, in each scenario that walks.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
