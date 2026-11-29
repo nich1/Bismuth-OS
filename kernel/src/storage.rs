@@ -44,7 +44,11 @@ fn reach(
     controller: &found::Found,
 ) -> Result<Reached, NvmeError> {
     // SAFETY: the function is one the walk found, of the NVMe class, and
-    // nothing else in the kernel drives it. The writes made through it are
+    // nothing else in the kernel drives it: this is the one call of
+    // `ecam::config` in the kernel, its bus's mapping is kept only in
+    // `kept`, the walk's record, lent once to `kernel_main`, and the
+    // kernel's one device area refuses a second mapping of the bus or of
+    // the register block mapped below. The writes made through it are
     // the sizing of its first address register, with decoding off while
     // the register holds all ones, the register put back and decoding
     // turned back on only once it reads as found (`found::size_bar`), and

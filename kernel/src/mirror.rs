@@ -6,8 +6,11 @@
 //! come, so it is all on the serial port before any of it is drawn. Until
 //! the screen is ready the lines are kept in a small buffer
 //! (`screen::Early`); [`start`] maps the frame buffer, clears it, draws
-//! what was kept and from then on draws every line on a console. Without a
-//! screen it does nothing more.
+//! what was kept and from then on draws every line on a console. The
+//! console keeps its text in a grid of cells in ordinary memory, lent to
+//! it once from a static of its own ([`lend_grid`]), and draws from that:
+//! nothing the kernel builds reads the frame buffer (`docs/kernel.md`,
+//! "The screen"). Without a screen it does nothing more.
 //!
 //! The line and the console live in one static behind a flag that is
 //! taken, never waited for: text that arrives while the flag is held (a
@@ -71,6 +74,40 @@ static SHARED: Shared = Shared {
         state: State::Early(Early::new()),
     }),
 };
+
+/// The console's grid of cells, [`screen::GRID_CELLS`] bytes, behind a
+/// flag of the same kind as the mirror's, except that it is never given
+/// back: the cells are lent once, for good, to the one console, which
+/// then lives in the mirror's state and is used only under the mirror's
+/// flag. All zero until then, so it takes no room in the kernel file.
+struct Grid {
+    lent: AtomicBool,
+    cells: UnsafeCell<[u8; screen::GRID_CELLS]>,
+}
+
+// SAFETY: `cells` is only reached through `lend_grid`, which first takes
+// `lent` with an atomic swap and gives nothing if it was already taken;
+// nothing ever clears `lent`. So at most one reference to the cells is
+// ever made, whatever runs, an interrupt or exception handler on this
+// processor included, and on more processors the swap still lets only
+// one of them through.
+unsafe impl Sync for Grid {}
+
+static GRID: Grid = Grid {
+    lent: AtomicBool::new(false),
+    cells: UnsafeCell::new([0; screen::GRID_CELLS]),
+};
+
+/// The grid's cells the first time they are asked for, `None` after.
+fn lend_grid() -> Option<&'static mut [u8]> {
+    if GRID.lent.swap(true, Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: the swap took the flag, which nothing gives back, so this is
+    // the only reference to the cells there will ever be (see the `Sync`
+    // impl), and the static lives as long as the kernel: `'static` holds.
+    Some(unsafe { &mut *GRID.cells.get() })
+}
 
 /// Runs `work` on the line and the state if the flag can be taken at once;
 /// otherwise does nothing.
@@ -157,6 +194,7 @@ pub fn start(
         Ok((console, mut report)) => {
             (report.replayed, report.lost) = show(console);
             screen::line(&report, &mut out);
+            screen::grid_line(&report, &mut out);
         }
         Err(refused) => {
             off();
@@ -198,17 +236,13 @@ fn map(
 ) -> Result<(Console<'static>, Report), Refused> {
     let checked = screen::check(display).map_err(Refused::Screen)?;
     space::check_pat(cpu::pat()).map_err(Refused::Device)?;
-    let block = crate::block(memory);
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let length = checked.layout.size() as u64;
@@ -253,20 +287,20 @@ fn map(
     // nothing. Its boot services have ended, so nothing of the firmware's
     // draws there any more. The map of physical memory does not reach it:
     // `device::map` refuses a range that overlaps memory the map covers
-    // or shares a 2 MiB block the map maps. What is not checked is that
-    // no earlier device mapping covers the same physical pages: the
-    // device area keeps only where its next free address is, not what it
-    // mapped. The one earlier mapping is the local interrupt
-    // controller's page, at the address the ACPI tables give (QEMU's
-    // `0xfee00000`, the frame buffer `0x80000000`); a firmware that put
-    // the frame buffer over it would give the bytes two users, which this
-    // relies on not happening.
+    // or shares a 2 MiB block the map maps. Nor does any other mapping of
+    // the kernel's: the device area records every physical page it has
+    // mapped, so `device::map` refused these pages if an earlier device
+    // mapping (the interrupt controllers, the HPET, the PCI buses walked)
+    // covered any of them, and refuses any later mapping that would cover
+    // one of them (`space::plan`, `DeviceError::Mapped`).
     let bytes = unsafe { device::lend_bytes(registers) }
         .ok_or(Refused::Device(DeviceError::NotAsMapped(address)))?;
     let surface = Surface::new(bytes, checked.layout)
         .map_err(|error| Refused::Screen(ScreenError::Mode(error)))?;
+    let cells = lend_grid().ok_or(Refused::Screen(ScreenError::GridLent))?;
     let console = Console::new(
         surface,
+        cells,
         checked.scale,
         screen::FOREGROUND,
         screen::BACKGROUND,

@@ -30,6 +30,7 @@ use bismuth_handoff::{PAGE_SIZE, Region};
 use bismuth_paging::{Caching, LARGE_PAGE_SIZE, Permissions};
 
 use crate::acpi::Line;
+use crate::lend::LendOnce;
 
 /// What one top-level entry maps: 512 GiB.
 pub const TOP_SPAN: u64 = 1 << 39;
@@ -86,6 +87,9 @@ pub enum SpaceError {
     Outside(u64),
     /// The frame tracker had no frame for the table.
     NoFrame,
+    /// The record of the kernel's table frames, this many runs, had no
+    /// room for the table's frame.
+    TablesFull(u64),
     /// The frame for the table, at this physical address, could not be
     /// lent.
     NotLent(u64),
@@ -140,6 +144,10 @@ pub fn reason(error: SpaceError) -> (&'static str, Option<Value>) {
             Some(Address(at)),
         ),
         SpaceError::NoFrame => ("no free frame for the top-level table", None),
+        SpaceError::TablesFull(runs) => (
+            "the record of the kernel's table frames is full, runs:",
+            Some(Count(runs)),
+        ),
         SpaceError::NotLent(at) => ("the table's frame may not be written at", Some(Address(at))),
         SpaceError::NotInCr3(at) => ("CR3 does not hold the kernel's table at", Some(Address(at))),
         SpaceError::Changed(at) => ("after the switch the lookup differs at", Some(Address(at))),
@@ -403,19 +411,197 @@ pub fn switch_error_line(error: SpaceError) -> Line {
     error_line("BISMUTH KERNEL ADDRESS SPACE ERROR: ", reason(error))
 }
 
-/// The part of the device area not handed out yet: from `next` to
-/// [`DEVICE_END`]. Addresses go upward and are never handed out twice;
-/// nothing is ever unmapped.
+/// A record of ranges of addresses, each from its start up to its end, in
+/// a table of at most `N` entries and no heap: sorted, never overlapping,
+/// and a range added next to one already there joins it, so a run of
+/// neighbouring ranges takes one entry however long it is. Nothing is ever
+/// taken out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ranges<const N: usize> {
+    entries: [(u64, u64); N],
+    count: usize,
+}
+
+/// Why [`Ranges::add`] refused a range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The range is empty or ends before it starts.
+    Empty,
+    /// The range holds this address, which the record already holds.
+    Overlap(u64),
+    /// The range touches none already there, and every entry is in use.
+    Full,
+}
+
+impl<const N: usize> Ranges<N> {
+    /// An empty record.
+    pub const fn new() -> Self {
+        Ranges {
+            entries: [(0, 0); N],
+            count: 0,
+        }
+    }
+
+    /// The entries in use, in address order.
+    fn used(&self) -> &[(u64, u64)] {
+        self.entries.get(..self.count).unwrap_or_default()
+    }
+
+    /// How many entries are in use.
+    #[cfg(test)]
+    pub fn entries(&self) -> usize {
+        self.count
+    }
+
+    /// The first address from `start` up to `end` that the record holds,
+    /// if there is one.
+    pub fn overlap(&self, start: u64, end: u64) -> Option<u64> {
+        self.used()
+            .iter()
+            .find(|&&(first, last)| first < end && start < last)
+            .map(|&(first, _)| first.max(start))
+    }
+
+    /// Whether the record holds `address`.
+    pub fn holds(&self, address: u64) -> bool {
+        self.used()
+            .iter()
+            .any(|&(first, last)| first <= address && address < last)
+    }
+
+    /// Why the range from `start` up to `end` could not be added, if it
+    /// could not: empty, overlapping, or touching no entry with none free.
+    /// Changes nothing.
+    pub fn check(&self, start: u64, end: u64) -> Result<(), Refusal> {
+        if end <= start {
+            return Err(Refusal::Empty);
+        }
+        if let Some(at) = self.overlap(start, end) {
+            return Err(Refusal::Overlap(at));
+        }
+        let touches = self
+            .used()
+            .iter()
+            .any(|&(first, last)| last == start || first == end);
+        if !touches && self.count >= N {
+            return Err(Refusal::Full);
+        }
+        Ok(())
+    }
+
+    /// Adds the range from `start` up to `end`, joined with the entries it
+    /// touches, or refuses it as [`Ranges::check`] does, changing nothing.
+    pub fn add(&mut self, start: u64, end: u64) -> Result<(), Refusal> {
+        self.check(start, end)?;
+        let count = self.count;
+        // Where it goes: after every entry that starts below it, so between
+        // the entry before (`at - 1`), which ends at or before `start`, and
+        // the one at `at`, which starts at or after `end`.
+        let at = self
+            .used()
+            .iter()
+            .take_while(|&&(first, _)| first < start)
+            .count();
+        let joins_before = at
+            .checked_sub(1)
+            .and_then(|i| self.entries.get(i))
+            .is_some_and(|&(_, last)| last == start);
+        let joins_after = self.used().get(at).is_some_and(|&(first, _)| first == end);
+        // `check` found no overlap and, when it joins nothing, a free
+        // entry, so every slice below exists; a missing one changes nothing.
+        match (joins_before, joins_after) {
+            (true, true) => {
+                // It fills the gap between two entries: they become one,
+                // and the entries after move down one.
+                if let Some(both) = self.entries.get_mut(at - 1..count) {
+                    if let [before, after, ..] = both {
+                        before.1 = after.1;
+                    }
+                    if let Some(rest) = both.get_mut(1..) {
+                        rest.rotate_left(1);
+                    }
+                    self.count = count - 1;
+                }
+            }
+            (true, false) => {
+                if let Some(before) = self.entries.get_mut(at - 1) {
+                    before.1 = end;
+                }
+            }
+            (false, true) => {
+                if let Some(after) = self.entries.get_mut(at) {
+                    after.0 = start;
+                }
+            }
+            (false, false) => {
+                // A new entry: the ones from `at` move up one.
+                if let Some(tail) = self.entries.get_mut(at..=count) {
+                    tail.rotate_right(1);
+                    if let Some(first) = tail.first_mut() {
+                        *first = (start, end);
+                    }
+                    self.count = count + 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many separate physical ranges the device area records: QEMU's
+/// machine maps five (the local and I/O interrupt controllers, the HPET,
+/// the buses walked, which lie side by side and join, and the frame
+/// buffer).
+pub const MAPPINGS: usize = 32;
+
+/// The part of the device area not handed out yet: from `next` to
+/// [`DEVICE_END`], and the physical ranges mapped into the rest so far,
+/// whole pages, so that no device is mapped twice. Addresses go upward and
+/// are never handed out twice; nothing is ever unmapped. Not `Copy` or
+/// `Clone`: a copy would be a second record, and what was mapped through
+/// one would be missing from the other. Outside the tests there is one,
+/// the kernel's, lent once by [`device_area`]: nothing else makes one.
+#[derive(Debug, PartialEq, Eq)]
 pub struct DeviceArea {
     next: u64,
+    mapped: Ranges<MAPPINGS>,
 }
 
 impl DeviceArea {
-    /// The whole area, nothing handed out.
-    pub const fn new() -> DeviceArea {
-        DeviceArea { next: DEVICE_BASE }
+    /// The whole area, nothing handed out or mapped: what the kernel's one
+    /// starts as. Private, so that outside the tests no other is made.
+    const fn empty() -> DeviceArea {
+        DeviceArea {
+            next: DEVICE_BASE,
+            mapped: Ranges::new(),
+        }
     }
+
+    /// A device area of a test's own, which maps nothing real.
+    #[cfg(test)]
+    pub const fn new() -> DeviceArea {
+        DeviceArea::empty()
+    }
+
+    /// How many separate physical ranges are recorded as mapped.
+    #[cfg(test)]
+    pub fn ranges(&self) -> usize {
+        self.mapped.entries()
+    }
+}
+
+/// The kernel's device area, in static memory rather than in
+/// `kernel_main`'s frame. Its first word is [`DEVICE_BASE`], so its 528
+/// bytes (536 with the flag) are in the kernel's file, not zeroed when it
+/// is loaded.
+static DEVICE_AREA: LendOnce<DeviceArea> = LendOnce::new(DeviceArea::empty());
+
+/// The kernel's device area, the first time it is asked for; `None` every
+/// time after. With the constructor private, this loan is the one device
+/// area there is outside the tests, so every device mapping is recorded in
+/// it, and a page it records is mapped once.
+pub fn device_area() -> Option<&'static mut DeviceArea> {
+    DEVICE_AREA.take()
 }
 
 /// A device range [`plan`] accepted.
@@ -446,9 +632,18 @@ pub enum DeviceError {
     /// The range shares the 2 MiB block holding this address with memory
     /// the map covers, so the map already reaches it, write-back.
     InMap(u64),
+    /// The range overlaps a device mapped before at this physical address:
+    /// mapping it would make a second view of the same device.
+    Mapped(u64),
+    /// The record of what is mapped is full, this many separate ranges, and
+    /// the range joins none of them.
+    RecordFull(u64),
     /// The range, this many pages, does not fit what is left of the device
     /// area.
     NoRoom(u64),
+    /// The record of the kernel's table frames is full, this many runs,
+    /// and the frame for a table joins none of them.
+    TablesFull(u64),
     /// The frame tracker had no frame for a table.
     NoFrame,
     /// A table, at this physical address, could not be lent.
@@ -484,9 +679,21 @@ pub fn device_reason(error: DeviceError) -> (&'static str, Option<Value>) {
             "the range shares a 2 MiB block the map maps at",
             Some(Address(at)),
         ),
+        DeviceError::Mapped(at) => (
+            "the range overlaps a device mapped before at",
+            Some(Address(at)),
+        ),
+        DeviceError::RecordFull(ranges) => (
+            "the record of device mappings is full, ranges:",
+            Some(Count(ranges)),
+        ),
         DeviceError::NoRoom(pages) => (
             "the range does not fit what is left of the device area, pages:",
             Some(Count(pages)),
+        ),
+        DeviceError::TablesFull(runs) => (
+            "the record of the kernel's table frames is full, runs:",
+            Some(Count(runs)),
         ),
         DeviceError::NoFrame => ("no free frame for a table", None),
         DeviceError::NotLent(at) => ("a table may not be written at", Some(Address(at))),
@@ -537,8 +744,12 @@ pub fn register_at(address: u64, length: u64, offset: u64) -> Result<u64, Device
 /// map's `reach` with such a region, which the map maps whole
 /// (`docs/boot.md`, "The map of physical memory"), so a second mapping,
 /// uncached, would give those bytes two memory types, which the SDM
-/// advises against ("Memory Cache Control", "Programming the PAT"); and
-/// one that does not fit.
+/// advises against ("Memory Cache Control", "Programming the PAT"); one
+/// whose pages overlap a device range mapped before, which would make a
+/// second view of that device ([`DeviceError::Mapped`]); one the record of
+/// mapped ranges has no room for ([`DeviceError::RecordFull`]: it joins no
+/// range recorded and all [`MAPPINGS`] entries are in use); and one that
+/// does not fit.
 pub fn plan(
     area: &DeviceArea,
     regions: impl Iterator<Item = Region> + Clone,
@@ -578,6 +789,7 @@ pub fn plan(
             return Err(DeviceError::InMap(block.max(first)));
         }
     }
+    recorded(&area.mapped, first, end)?;
     let pages = (end - first) / PAGE_SIZE;
     if end - first > DEVICE_END - area.next {
         return Err(DeviceError::NoRoom(pages));
@@ -590,11 +802,45 @@ pub fn plan(
     })
 }
 
-/// Hands `planned`'s addresses out of `area` for good, whether or not the
-/// mapping then succeeds, so a page mapped before a failure is never
-/// handed out again.
-pub fn commit(area: &mut DeviceArea, planned: &Planned) {
+/// The record's refusal of the pages from `first` up to `end`, as a
+/// device error.
+fn recorded<const N: usize>(mapped: &Ranges<N>, first: u64, end: u64) -> Result<(), DeviceError> {
+    mapped
+        .check(first, end)
+        .map_err(|refusal| record_error::<N>(refusal, first))
+}
+
+/// A refusal of the record's as a device error, for the range from
+/// `first`.
+fn record_error<const N: usize>(refusal: Refusal, first: u64) -> DeviceError {
+    match refusal {
+        // `plan` refused an empty range first.
+        Refusal::Empty => DeviceError::Empty(first),
+        Refusal::Overlap(at) => DeviceError::Mapped(at),
+        Refusal::Full => DeviceError::RecordFull(N as u64),
+    }
+}
+
+/// Hands `planned`'s addresses out of `area` for good and records its
+/// physical pages as mapped, whether or not the mapping then succeeds, so
+/// a page mapped before a failure is never handed out or mapped again.
+/// Refuses, changing nothing, a plan that no longer fits `area`: one made
+/// before another was committed, whose addresses were handed out since
+/// ([`DeviceError::NoRoom`]) or whose pages were recorded since (as
+/// [`plan`] refuses them).
+pub fn commit(area: &mut DeviceArea, planned: &Planned) -> Result<(), DeviceError> {
+    if planned.virtual_start != area.next || planned.length > DEVICE_END - area.next {
+        return Err(DeviceError::NoRoom(planned.length / PAGE_SIZE));
+    }
+    let end = planned
+        .physical_start
+        .checked_add(planned.length)
+        .ok_or(DeviceError::Wraps(planned.physical_start))?;
+    area.mapped
+        .add(planned.physical_start, end)
+        .map_err(|refusal| record_error::<MAPPINGS>(refusal, planned.physical_start))?;
     area.next = planned.virtual_start + planned.length;
+    Ok(())
 }
 
 /// What a device mapping's pages must look up to: readable and writable,
@@ -980,6 +1226,14 @@ mod tests {
     }
 
     #[test]
+    fn the_kernels_device_area_is_lent_once_and_whole() {
+        let area = device_area().expect("the first request");
+        assert_eq!(*area, DeviceArea::new());
+        assert_eq!((area.next, area.ranges()), (DEVICE_BASE, 0));
+        assert!(device_area().is_none());
+    }
+
+    #[test]
     fn a_device_range_is_rounded_out_to_pages_and_handed_out_upward() {
         let mut area = DeviceArea::new();
         assert_eq!(area.next, DEVICE_BASE);
@@ -996,7 +1250,7 @@ mod tests {
         );
         // Planning changes nothing.
         assert_eq!(area.next, DEVICE_BASE);
-        commit(&mut area, &lapic);
+        commit(&mut area, &lapic).unwrap();
         assert_eq!(area.next, DEVICE_BASE + 4096);
         // A range across a page boundary, not starting on one: two pages,
         // the address of the first byte asked for.
@@ -1010,7 +1264,7 @@ mod tests {
                 address: DEVICE_BASE + 4096 + 0xFF0,
             }
         );
-        commit(&mut area, &across);
+        commit(&mut area, &across).unwrap();
         assert_eq!(area.next, DEVICE_BASE + 3 * 4096);
         // One byte, and exactly one page.
         assert_eq!(plan_of(&area, 0x1_0000_0FFF, 1).unwrap().length, 4096);
@@ -1029,6 +1283,11 @@ mod tests {
         assert_eq!(
             plan_of(&area, 0xFEE0_0000, 0),
             Err(DeviceError::Empty(0xFEE0_0000))
+        );
+        // Not on a page: rounded out, it would be a page, but it is empty.
+        assert_eq!(
+            plan_of(&area, 0xFEE0_0010, 0),
+            Err(DeviceError::Empty(0xFEE0_0010))
         );
         assert_eq!(
             plan_of(&area, u64::MAX - 7, 16),
@@ -1115,6 +1374,10 @@ mod tests {
         assert!(plan(&area, listed.into_iter(), 4 * MIB, 0x3F_F000, 0x1001).is_ok());
         // The block from 2 MiB holds no covered memory.
         assert!(plan(&area, listed.into_iter(), 6 * MIB, 0x20_0000, 0x1F_F000).is_ok());
+        // Covered memory starting exactly where the next block starts
+        // leaves the block before it alone.
+        let next_block = [region(0x40_0000, 1, Kind::Usable)];
+        assert!(plan(&area, next_block.into_iter(), 6 * MIB, 0x3F_F000, 0x1000).is_ok());
     }
 
     #[test]
@@ -1132,9 +1395,204 @@ mod tests {
         assert!(plan_of(&area, 1 << 40, 4096).is_ok());
         assert_eq!(plan_of(&area, 1 << 40, 4097), Err(DeviceError::NoRoom(2)));
         let last = plan_of(&area, 1 << 40, 4096).unwrap();
-        commit(&mut area, &last);
+        commit(&mut area, &last).unwrap();
         assert_eq!(area.next, DEVICE_END);
-        assert_eq!(plan_of(&area, 1 << 40, 1), Err(DeviceError::NoRoom(1)));
+        assert_eq!(plan_of(&area, 2 << 40, 1), Err(DeviceError::NoRoom(1)));
+    }
+
+    #[test]
+    fn a_range_mapped_before_is_not_mapped_again() {
+        let mut area = DeviceArea::new();
+        let lapic = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
+        commit(&mut area, &lapic).unwrap();
+        assert_eq!(area.ranges(), 1);
+        // The same page again, a byte of it, and ranges that run into it
+        // from below and out of it upward: the first page they share.
+        for (start, length, at) in [
+            (0xFEE0_0000, 4096, 0xFEE0_0000),
+            (0xFEE0_0FFF, 1, 0xFEE0_0000),
+            (0xFED0_0000, 0x10_0001, 0xFEE0_0000),
+            (0xFEE0_0800, 0x1000, 0xFEE0_0000),
+        ] {
+            assert_eq!(
+                plan_of(&area, start, length),
+                Err(DeviceError::Mapped(at)),
+                "{start:#x} {length:#x}"
+            );
+        }
+        // The pages just below and just above are free to map, and each
+        // joins the record's one range.
+        let below = plan_of(&area, 0xFEDF_F000, 4096).unwrap();
+        commit(&mut area, &below).unwrap();
+        let above = plan_of(&area, 0xFEE0_1000, 1).unwrap();
+        commit(&mut area, &above).unwrap();
+        assert_eq!(area.ranges(), 1);
+        assert_eq!(
+            plan_of(&area, 0xFEDF_F000, 3 * 4096),
+            Err(DeviceError::Mapped(0xFEDF_F000))
+        );
+        // A refusal for overlapping comes after the map's own: memory the
+        // map covers is reported as such.
+        assert_eq!(
+            plan_of(&area, 0x10_0000, 4096),
+            Err(DeviceError::Covered(0x10_0000))
+        );
+    }
+
+    #[test]
+    fn a_frame_buffer_over_a_device_mapped_before_is_refused() {
+        // QEMU's machine, in the order the kernel maps: the local and I/O
+        // interrupt controllers, the HPET and bus 0 of the configuration
+        // space, then a frame buffer whose stated range covers the I/O
+        // interrupt controller.
+        let mut area = DeviceArea::new();
+        for (start, length) in [
+            (0xFEE0_0000, 4096),
+            (0xFEC0_0000, 0x20),
+            (0xFED0_0000, 0x400),
+            (0xE000_0000, 1 << 20),
+        ] {
+            let planned = plan_of(&area, start, length).unwrap();
+            commit(&mut area, &planned).unwrap();
+        }
+        assert_eq!(area.ranges(), 4);
+        assert_eq!(
+            plan_of(&area, 0xFEB0_0000, 4 << 20),
+            Err(DeviceError::Mapped(0xFEC0_0000))
+        );
+        // Over the configuration space's bus 0, from below it.
+        assert_eq!(
+            plan_of(&area, 0xDFF0_0000, 2 << 20),
+            Err(DeviceError::Mapped(0xE000_0000))
+        );
+        // QEMU's own, at 2 GiB, touches none of them.
+        assert!(plan_of(&area, 0x8000_0000, 4_096_000).is_ok());
+    }
+
+    #[test]
+    fn a_full_record_refuses_a_range_it_cannot_join() {
+        let mut area = DeviceArea::new();
+        // Every other bus of a segment's configuration space: none joins
+        // the one before, so each takes an entry.
+        for bus in 0..MAPPINGS as u64 {
+            let planned = plan_of(&area, 0xE000_0000 + bus * (2 << 20), 1 << 20).unwrap();
+            commit(&mut area, &planned).unwrap();
+        }
+        assert_eq!(area.ranges(), MAPPINGS);
+        let next = 0xE000_0000 + MAPPINGS as u64 * (2 << 20);
+        assert_eq!(
+            plan_of(&area, next, 1 << 20),
+            Err(DeviceError::RecordFull(MAPPINGS as u64))
+        );
+        // 32 entries, as `docs/kernel.md` says.
+        assert_eq!(
+            device_error_line(DeviceError::RecordFull(MAPPINGS as u64)).as_str(),
+            "BISMUTH KERNEL DEVICE ERROR: the record of device mappings is full, ranges: 32"
+        );
+        // A bus between two recorded ones joins both, and one just past
+        // the last joins it: neither needs an entry.
+        let between = plan_of(&area, 0xE010_0000, 1 << 20).unwrap();
+        commit(&mut area, &between).unwrap();
+        assert_eq!(area.ranges(), MAPPINGS - 1);
+        let after = plan_of(&area, next - (1 << 20), 1 << 20).unwrap();
+        commit(&mut area, &after).unwrap();
+        assert_eq!(area.ranges(), MAPPINGS - 1);
+        // Now there is an entry free again.
+        assert!(plan_of(&area, next + (1 << 20), 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn a_plan_made_before_another_was_committed_is_refused() {
+        let mut area = DeviceArea::new();
+        let first = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
+        let same = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
+        let other = plan_of(&area, 0xFEC0_0000, 4096).unwrap();
+        commit(&mut area, &first).unwrap();
+        // `DeviceArea` is not `Clone`: what it holds, copied by field.
+        let recorded = (area.next, area.mapped.clone());
+        // Its addresses were handed out since.
+        assert_eq!(commit(&mut area, &other), Err(DeviceError::NoRoom(1)));
+        // Its pages were recorded since, though its addresses are free.
+        let moved = Planned {
+            virtual_start: area.next,
+            address: area.next,
+            ..same
+        };
+        assert_eq!(
+            commit(&mut area, &moved),
+            Err(DeviceError::Mapped(0xFEE0_0000))
+        );
+        // Longer than what is left, or wrapping: refused too.
+        let long = Planned {
+            length: DEVICE_END - area.next + 4096,
+            ..moved
+        };
+        assert_eq!(
+            commit(&mut area, &long),
+            Err(DeviceError::NoRoom(long.length / 4096))
+        );
+        let wrapping = Planned {
+            physical_start: u64::MAX - 0xFFF,
+            ..moved
+        };
+        assert_eq!(
+            commit(&mut area, &wrapping),
+            Err(DeviceError::Wraps(u64::MAX - 0xFFF))
+        );
+        // None of them changed anything.
+        assert_eq!((area.next, area.mapped), recorded);
+    }
+
+    #[test]
+    fn ranges_join_their_neighbours_and_refuse_overlaps() {
+        let mut ranges = Ranges::<3>::new();
+        assert_eq!(ranges.add(0x10, 0x10), Err(Refusal::Empty));
+        assert_eq!(ranges.add(0x10, 0x8), Err(Refusal::Empty));
+        ranges.add(0x40, 0x50).unwrap();
+        ranges.add(0x10, 0x20).unwrap();
+        ranges.add(0x70, 0x80).unwrap();
+        assert_eq!(ranges.used(), [(0x10, 0x20), (0x40, 0x50), (0x70, 0x80)]);
+        // Full: a range touching none is refused, one touching one joins.
+        assert_eq!(ranges.add(0x30, 0x38), Err(Refusal::Full));
+        assert_eq!(ranges.check(0x30, 0x38), Err(Refusal::Full));
+        ranges.add(0x50, 0x58).unwrap();
+        ranges.add(0x68, 0x70).unwrap();
+        ranges.add(0x8, 0x10).unwrap();
+        assert_eq!(ranges.used(), [(0x8, 0x20), (0x40, 0x58), (0x68, 0x80)]);
+        // Filling a gap joins both sides into one entry.
+        ranges.add(0x58, 0x68).unwrap();
+        assert_eq!(ranges.used(), [(0x8, 0x20), (0x40, 0x80)]);
+        ranges.add(0x20, 0x40).unwrap();
+        assert_eq!(ranges.used(), [(0x8, 0x80)]);
+        assert_eq!(ranges.entries(), 1);
+        // Overlaps, from inside, below, above and across: the first
+        // address recorded.
+        for (start, end, at) in [
+            (0x10, 0x18, 0x10),
+            (0x0, 0x9, 0x8),
+            (0x7F, 0x90, 0x7F),
+            (0x0, 0x100, 0x8),
+        ] {
+            assert_eq!(
+                ranges.add(start, end),
+                Err(Refusal::Overlap(at)),
+                "{start:#x}"
+            );
+            assert_eq!(ranges.overlap(start, end), Some(at), "{start:#x}");
+        }
+        assert_eq!(ranges.overlap(0x80, 0x90), None);
+        assert_eq!(ranges.overlap(0x0, 0x8), None);
+        assert!(ranges.holds(0x8) && ranges.holds(0x7F));
+        assert!(!ranges.holds(0x7) && !ranges.holds(0x80));
+        // Refusals changed nothing.
+        assert_eq!(ranges.used(), [(0x8, 0x80)]);
+        // New entries go in address order, wherever they fall.
+        ranges.add(0x200, 0x210).unwrap();
+        ranges.add(0x100, 0x110).unwrap();
+        assert_eq!(ranges.used(), [(0x8, 0x80), (0x100, 0x110), (0x200, 0x210)]);
+        assert_eq!(ranges.check(0x110, 0x200), Ok(()));
+        ranges.add(0x110, 0x200).unwrap();
+        assert_eq!(ranges.used(), [(0x8, 0x80), (0x100, 0x210)]);
     }
 
     #[test]
@@ -1286,6 +1744,18 @@ mod tests {
             device_error_line(DeviceError::NoFrame).as_str(),
             "BISMUTH KERNEL DEVICE ERROR: no free frame for a table"
         );
+        assert_eq!(
+            device_error_line(DeviceError::Mapped(0xFEC0_0000)).as_str(),
+            "BISMUTH KERNEL DEVICE ERROR: the range overlaps a device mapped before at 0xfec00000"
+        );
+        assert_eq!(
+            device_error_line(DeviceError::RecordFull(32)).as_str(),
+            "BISMUTH KERNEL DEVICE ERROR: the record of device mappings is full, ranges: 32"
+        );
+        assert_eq!(
+            device_error_line(DeviceError::TablesFull(16)).as_str(),
+            "BISMUTH KERNEL DEVICE ERROR: the record of the kernel's table frames is full, runs: 16"
+        );
         // Neither error line can be taken for the processor tables' line.
         assert!(
             !switch_error_line(SpaceError::NoFrame)
@@ -1303,6 +1773,7 @@ mod tests {
             SpaceError::Before(0),
             SpaceError::Outside(0),
             SpaceError::NoFrame,
+            SpaceError::TablesFull(0),
             SpaceError::NotLent(0),
             SpaceError::NotInCr3(0),
             SpaceError::Changed(0),
@@ -1320,7 +1791,10 @@ mod tests {
             DeviceError::TooHigh(0),
             DeviceError::Covered(0),
             DeviceError::InMap(0),
+            DeviceError::Mapped(0),
+            DeviceError::RecordFull(0),
             DeviceError::NoRoom(0),
+            DeviceError::TablesFull(0),
             DeviceError::NoFrame,
             DeviceError::NotLent(0),
             DeviceError::Refused(0),

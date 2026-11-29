@@ -11,10 +11,22 @@
 
 use crate::acpi::Optional;
 use crate::found::{self, Kept};
+use crate::lend::LendOnce;
 use crate::pci::{self, Event, Location, Mapped, PciError};
 use crate::physical::{self, Physical};
 use crate::space::{self, DeviceArea, DeviceError};
 use crate::{Memory, device, serial};
+
+/// What the walk keeps for the drivers, in static memory rather than in
+/// `kernel_main`'s frame: about 3.1 KiB, whose empty slots are all zero
+/// bytes, so it costs no bytes of the kernel's file.
+static KEPT: LendOnce<Kept<device::Registers>> = LendOnce::new(Kept::new());
+
+/// The record the walk keeps, the first time it is asked for; `None` every
+/// time after.
+pub fn kept() -> Option<&'static mut Kept<device::Registers>> {
+    KEPT.take()
+}
 
 /// Takes the MCFG the ACPI reading kept (`found`, already accepted by its
 /// reader), prints a line per entry, walks the buses, printing a line per
@@ -145,18 +157,14 @@ pub fn map_device(
     start: u64,
     length: u64,
 ) -> Result<(device::Registers, u64), DeviceError> {
-    let block = crate::block(memory);
     let reach = physical.reach();
-    // SAFETY: the regions are the kernel's copy and the map was proved;
-    // `block` is the tracker's. Used only by `device::map` to map into
-    // `root`, the kernel's own top-level table, under the device area's
-    // entry.
+    // SAFETY: the regions are the kernel's copy and the map was proved.
     let mut tables = unsafe {
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
+            &mut memory.tables,
             memory.regions.regions(),
-            block,
         )
     };
     let registers = device::map(
@@ -225,7 +233,13 @@ pub unsafe fn config<'a>(kept: &'a Kept<device::Registers>, at: Location) -> Opt
 impl found::Config for Config<'_> {
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
         let offset = found::offset_in_bus(self.at, offset)?;
-        // SAFETY: the bus is one mapped whole by the walk; the offset lies
+        // SAFETY: the bus is one mapped whole by the walk, and that mapping
+        // is its only one: the kernel's one device area refused any other
+        // over its pages. Nothing else drives this function through it:
+        // `config` is the one way to a `Config`, and its one caller is
+        // `storage::reach` (the record holding the mapping being lent
+        // once does not show that by itself, since `config` only borrows
+        // it). The offset lies
         // inside the function's own 4 KiB, and `read_u32` refuses one not
         // aligned or outside the bus. A dword read of configuration space
         // is one configuration read (PCI Express Base Specification, ECAM),

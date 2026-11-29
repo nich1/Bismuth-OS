@@ -9,6 +9,12 @@
 //! through `get_mut` on a range inside one line's visible pixels, so no
 //! write can reach past the slice, into a line's padding, or into the bytes
 //! after [`Layout::size`].
+//!
+//! The methods that read pixels back, `Surface::pixel`,
+//! `Surface::scroll_up` and `Surface::into_bytes`, exist only in the
+//! library's own tests and with its `read-back` feature, which the boot
+//! test's rendering on the development machine turns on and the kernel does
+//! not: built for the kernel, a surface can only be written.
 
 use crate::font::{CELL_HEIGHT, CELL_WIDTH, Glyph};
 use crate::{BYTES_PER_PIXEL, Colour, Error, Layout};
@@ -70,12 +76,14 @@ impl<'a> Surface<'a> {
     }
 
     /// The bytes, given back.
+    #[cfg(any(test, feature = "read-back"))]
     pub fn into_bytes(self) -> &'a mut [u8] {
         self.bytes
     }
 
     /// The raw 32-bit pixel at a visible position, or `None` off the
     /// surface.
+    #[cfg(any(test, feature = "read-back"))]
     pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
         if x >= self.width() || y >= self.height() {
             return None;
@@ -127,7 +135,10 @@ impl<'a> Surface<'a> {
     /// The cost is one read and one write of every moved pixel, line by
     /// line from the top, so a line is always read before anything is
     /// written over it, and one write of every filled pixel. The padding
-    /// at the end of each line is neither read nor written.
+    /// at the end of each line is neither read nor written. The console
+    /// does not use it: it scrolls its own grid of cells and draws from
+    /// that, so that nothing reads the frame buffer.
+    #[cfg(any(test, feature = "read-back"))]
     pub fn scroll_up(&mut self, area: Rect, lines: u32, colour: Colour) {
         let clip = self.clip(area);
         let kept = clip.y1.saturating_sub(clip.y0).saturating_sub(lines);
@@ -156,24 +167,34 @@ impl<'a> Surface<'a> {
         foreground: Colour,
         background: Colour,
     ) {
-        let ink = self.layout.encode(foreground);
-        let paper = self.layout.encode(background);
+        let ink = self.layout.encode(foreground).to_le_bytes();
+        let paper = self.layout.encode(background).to_le_bytes();
         let scale = u64::from(scale);
         let height = u64::from(self.height());
+        let left = u64::from(x);
         // Every coordinate below is at most 2^32 + 16 * 2^32, so no sum or
         // product in `u64` can wrap.
+        let right = left.saturating_add(u64::from(CELL_WIDTH).saturating_mul(scale));
         for row in 0..CELL_HEIGHT {
             let bits = glyph.row(row);
             let top = u64::from(y).saturating_add(u64::from(row).saturating_mul(scale));
             for line in top..top.saturating_add(scale).min(height) {
-                for column in 0..CELL_WIDTH {
-                    let left = u64::from(x).saturating_add(u64::from(column).saturating_mul(scale));
-                    let value = if bits & (0x80 >> column) != 0 {
+                // One slice for the glyph's whole line, clipped to the
+                // width: its pixels are the glyph's columns from the left,
+                // `scale` pixels each.
+                let mut column = 0u32;
+                let mut within = 0u64;
+                for pixel in self.line_part(line, left, right).as_chunks_mut::<4>().0 {
+                    *pixel = if bits & (0x80 >> column) != 0 {
                         ink
                     } else {
                         paper
                     };
-                    self.span(line, left, left.saturating_add(scale), value);
+                    within = within.saturating_add(1);
+                    if within == scale {
+                        within = 0;
+                        column = column.saturating_add(1);
+                    }
                 }
             }
         }
@@ -230,6 +251,7 @@ impl<'a> Surface<'a> {
 
     /// Copies columns `x0..x1` of visible line `from` to line `to`, which
     /// is above it.
+    #[cfg(any(test, feature = "read-back"))]
     fn copy_line_part(&mut self, from: u32, to: u32, x0: u32, x1: u32) {
         let (Some(source), Some(target), Some(length)) = (
             self.offset(x0, from),

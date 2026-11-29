@@ -320,8 +320,17 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-16,160 bytes, with 256 MiB and with 5 GiB alike, and 16,176 in the
-`fault-read-hole` kernel, since the ACPI reading keeps its tables already read (16,064 and 16,080 before), and since `kernel_main` holds what the
+13,040 bytes, with 256 MiB and with 5 GiB alike, and 13,056 in the
+`fault-read-hole` kernel, a build of its own, since the ACPI reading
+keeps its tables already read; before that 12,944, and 12,960 in the
+`fault-read-hole` kernel, since the device area, the
+record of the kernel's table frames and what the PCI walk keeps moved
+out of that frame into statics ("Records that live for the whole run");
+before that 16,848, and 16,864 in the `fault-read-hole` kernel, since
+the device area's record of what it mapped and the record of the
+kernel's table frames, 520 and 264 bytes, joined that frame; before that
+16,064, and 16,080 in
+the `fault-read-hole` kernel, since `kernel_main` holds what the
 PCI walk keeps for the drivers, about 3.1 KiB ("Reaching a device");
 before that 12,896 with 256 MiB and with 5 GiB alike, and 12,912 in the
 `fault-read-hole` kernel (12,144, and 12,160 with 5 GiB, before the ACPI
@@ -491,7 +500,7 @@ lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
 pic=<0 or 1> x2nmis=<n> listed=<n> read=<n> skipped=<n> stack=<bytes>`,
 under QEMU with one processor:
 
-`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=16328`
+`BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 stack=13208`
 
 - `processors`: local APIC entries (type 0) that are enabled, and x2APIC
   entries (type 9) that are enabled and whose ID no local APIC entry
@@ -534,12 +543,16 @@ under QEMU with one processor:
 - `stack`: how deep below its top the reading took the kernel's stack,
   measured as for the proof of the map and the walk of the PCI buses (the
   stack marked just before, scanned just after), so `kernel_main`'s own
-  frame is in it: 16,328 to 16,344 bytes in the debug kernel the boot test
-  runs, 4 KiB of it the bitmap of x2APIC IDs the processor count checks.
+  frame is in it: 13,208 bytes in the debug kernel the boot test runs,
+  13,224 in the `fault-read-hole` kernel and 13,320 in the
+  `screen-scroll` one, 4 KiB of it the bitmap of x2APIC IDs the processor
+  count checks.
   The bitmap stays on the stack; what was cut is the reading's own frame,
   which is gone before the count runs (`acpi::keep_tables` is a function
   of its own): measured the same way before, with both on the stack
-  together, the same boot took 17,032.
+  together, the same boot took 17,032, against 16,328 with the cut, both
+  before the kernel's long-lived records moved out of `kernel_main`'s
+  frame.
   The boot test holds it to 24 KiB.
 
 Addresses are hexadecimal without leading zeros. This line only reports
@@ -650,13 +663,19 @@ boot test allows from 16 to 256. The copy costs no static and no stack:
 it lies in the block, 24 bytes a region.
 
 **Where the tracker lives.** In a value `kernel_main` keeps (`Memory`,
-with the copy and the plan, about 150 bytes), which lives as long as the
-kernel because that function never returns. Later steps, such as the
+with the copy, the plan and a reference to the record of table frames,
+which lives in a static, "Records that live for the whole run"), which
+lives as long as the kernel because that function never
+returns. Later steps, such as the
 kernel building its own address tables, borrow it mutably to allocate.
 Nothing large is on the stack: the bitmap and the copy are in the block.
 It adds its size to the frame of `kernel_main`, so to the `stack=`
-figure (11,280 to 11,424 bytes when it was added; 16,160 now, "The map
-of physical memory"). When an interrupt handler needs to
+figure (11,280 to 11,424 bytes when it was added; 16,848 with the record
+of table frames inside it, which added 264; 12,944 once the record
+and the kernel's other two long-lived records were statics; 13,040 now
+that the ACPI reading keeps its tables already read, "The map of
+physical memory"). When an
+interrupt handler needs to
 allocate, the value moves into one static behind a lock; that moves a
 small value and changes nothing else.
 
@@ -669,9 +688,32 @@ into a gap or any other kind is refused before anything is touched.
 Usable memory is covered by the map, so the proof found every block that
 holds it mapped. Its contract is exclusive use: memory the tracker has
 not handed to anyone else, or has handed to the caller, which nothing
-else in the kernel touches and no other slice from it covers. The block
-is lent once, for good; the leak test's frames are lent one at a time,
-only inside what the tracker covers and never inside the block.
+else in the kernel touches and no other slice from it covers.
+
+**Who may use a frame is a type's job.** The library's tracker works on
+addresses; the kernel keeps it inside `frames::Frames`, which hands out
+a `frames::Frame` for every frame it allocates: the frame's one token,
+neither `Copy` nor `Clone`, made nowhere else, and consumed by
+`Frames::free`. Lending a frame's memory takes its token: the leak
+test's lender (`LeakMemory` in `kernel/src/main.rs`) lends a frame only
+for its token, borrowed for as long as the words are, and the kernel's
+tables are lent only for frames whose tokens the record of table frames
+keeps (below, "The kernel's tables in memory"). The block's frames are
+allocated as addresses while the tracker is built and never get a
+token, so nothing lends them again. A token is the frame's only one
+only if one tracker covers that memory, so the setup runs once by
+construction: `frames::setup` gives its leave, a `frames::Setup`,
+the first time and never again (an atomic flag), `track_frames` takes
+it before it lends the block, and `frames::build`, the one way to make
+a `Frames`, consumes it; a second setup would be refused with its own
+line before anything is lent. The token lives in the kernel, not in the
+`bismuth-frames` library: what makes it the frame's only one is that
+the kernel has one tracker and lends memory only for tokens, which a
+library of bitmaps cannot know. The library keeps its addresses and its
+refusals (a frame freed that is not in use, a range added twice), which
+its own tests hold, and the kernel reports a refused free in its own
+words. The block is lent once, for good; the leak test's frames are
+lent one at a time, each for its token.
 
 **The line.** `BISMUTH KERNEL FRAMES covered=<n> held=<n> usable=<n>
 free=<n> in-use=<n> bitmap=<address>`: frames the tracker covers, the
@@ -702,9 +744,37 @@ allocations cross the gaps between regions. It writes each whole frame
 through the map: in its first word the address of the frame allocated
 before it, in the rest a pattern of its address and the word's index.
 Then from the last back to the first it reads every word back and frees
-the frame. A frame that is not real memory does not read back; two
+the frame. The 2048 tokens are kept with no heap and no stack array, in
+the frames themselves (`frames::Chain`): pushing a token writes into the
+frame's first word the address of the frame pushed before it, and
+popping reads the top frame's link back and makes the token below again
+from it. A link read back is data, not a token: memory that does not
+read back what was written can hold any address there, the block's, a
+table frame's, frame 0's. So the chain also keeps a record of its own,
+not in the frames, of the frames it took, as runs of neighbouring frames
+(at most 16, `frames::CHAIN_RUNS`; the 2048 frames take four on QEMU's
+machines). It fills and then empties: each frame pushed lies above every
+one taken before (the tracker hands out the lowest free frame), and none
+is pushed once one is popped. So a link names a frame the chain still
+holds exactly when it is on a page, below the frame it was read from, and
+in the record, and only such a link is followed. Any other is refused
+(`the frames do not link back, those left stay in use, at ...`) once the
+frame it was read from has been checked and freed: the frames still on
+the chain are never lent again and stay in use, a leak the line reports.
+A link to a frame further down is followed and skips the frames between;
+the chain then ends with frames left, which is refused the same way. The
+lender (`LeakMemory` in `main.rs`) also refuses any frame outside what
+the tracker covers or in the block (`a frame may not be written at
+...`), a last check should a token ever be wrong. No boot reaches that
+refusal, so the check is a function of its own, `frames::lendable`,
+tested on the development machine at the first and last frame covered
+and the frames either side, and the first and last frame of the block
+and the frames either side; turned off, or moved one frame at any of
+those edges, the tests fail. A frame that is not
+real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
-frame handed out twice is refused when it is freed the second time. The counts with the frames allocated
+frame handed out twice is refused when the chain is given it the second
+time (`the chain cannot keep the frame at ...`). The counts with the frames allocated
 must be the ones before less 2048 free and 2048 more in use, and after,
 running and recounted from the bitmap, exactly the ones before. It
 prints:
@@ -744,10 +814,14 @@ usable range holds the copy of the regions and the bitmap, pages: <n>`,
 `the block is not usable memory at <address>` (the lend refused it), `the
 tracker refused the range at <address>`, `the block's frame was not
 handed out at <address>`, `the counts are not the ones expected`, `the
-recount differs from the counts`. `BISMUTH KERNEL LEAK TEST ERROR: ` and:
+recount differs from the counts`, `the frame tracker is set up already`
+(a second setup, refused before anything is lent; no boot reaches it,
+the guard is tested on the development machine). `BISMUTH KERNEL LEAK
+TEST ERROR: ` and:
 `no free frame after <n>`, `a frame may not be written at <address>`, `a
 frame did not read back at <address>`, `freeing a frame was refused at
-<address>`, `the frames do not link back at <address>`, `the counts with
+<address>`, `the frames do not link back, those left stay in use, at
+<address>`, `the chain cannot keep the frame at <address>`, `the counts with
 the frames allocated are wrong`, `the counts after freeing differ from
 before`, `the recount differs from the counts`. The `frames-no-room`
 scenario shows one: its kernel cuts every usable region to 4 pages before
@@ -762,6 +836,112 @@ kernel's, so those two totals differ by design. A dropped firmware
 descriptor of another kind would still go unnoticed. The hand-off
 window's length is the same constant in both (`HANDOFF_PAGES` in
 `elf/src/place.rs`), so it cannot drift.
+
+## Records that live for the whole run
+
+Some of what the kernel builds lives as long as it does: the device area
+with its record of what it mapped ("Device memory"), the record of the
+kernel's table frames ("The kernel's tables in memory", below) and what
+the PCI walk keeps for the drivers ("Reaching a device"). They used to
+be locals of `kernel_main`, which never returns, so they lived long
+enough; but every byte of that function's frame is under every step it
+calls, and the three came to about 3.9 KiB of it, which every `stack=`
+figure carried. They now live in static memory, each in a
+`lend::LendOnce` (`kernel/src/lend.rs`), and `kernel_main`'s frame holds
+a reference to each.
+
+**The place.** A `LendOnce<T>` holds a value and a flag. Its one method,
+`take`, sets the flag with an atomic swap and gives `&mut T` only if the
+flag was clear: the first request gets the value, every later one
+`None`, for as long as the kernel runs; nothing clears the flag or gives
+the loan back. For a static the reference is `&'static mut`. The swap is
+one indivisible read and write, so of all the requests exactly one finds
+the flag clear, whatever runs: a fault or a non-maskable interrupt on
+this processor, or another processor once there are more, gets nothing.
+The file has one `unsafe impl Sync` (sharing the place never shares the
+value, it hands it to one user, so the value must be `Send`) and one
+`unsafe` block (the reference itself, made only after the swap found the
+flag clear), and no hardware code, so `xtask` tests it: the first request
+gets the value stored, a second and a hundredth get nothing, writes
+through the loan reach the value, of sixteen threads asking at once one
+gets it, and neither the place nor the three records' types is `Copy` or
+`Clone` (a test that does not build if one is), so a record cannot be
+copied out of its loan into a second one. The mirror's line and console
+(`kernel/src/mirror.rs`, "The screen") have the same shape, a flag taken
+by a swap and never waited for, but give the flag back after each use;
+its static could become a `LendOnce` lent to the mirror alone, a later
+change. The console's grid (`mirror::GRID`, "The screen") is a static of
+this same shape made by hand, its flag never given back, which could
+move into a `LendOnce` the same way, a later change too.
+
+**The three records.** `space::device_area`, `frames::table_frames` and
+`ecam::kept` each take their record from its private static; `kernel_main`
+asks for all three just after the serial port is set up, before it reads
+the hand-off, and passes the references on as it passed the locals
+before. A second request is not expected anywhere: it prints `BISMUTH
+KERNEL RECORD ERROR: <record> was lent before`, `<record>` being `the
+device area`, `the record of table frames` or `the record of what the
+walk keeps`, and the kernel stops with its failure code (exit code 67
+under the boot test). No boot reaches that line; the second request's
+`None` is tested on the development machine, for the place and for the
+device area and the record of table frames through their own functions.
+
+**What they cost.** A static whose bytes are all zero goes into the
+kernel's zeroed data (`.bss`), which takes pages when the kernel is
+loaded but no bytes of its file; any other goes into its initialised data
+(`.data`), in the file too. The record of table frames (264 bytes, 272
+with its flag) and the walk's record (3,168 bytes, 3,176 with its flag:
+every slot empty, and an empty slot is all zero bytes) are zeroed data.
+The device area is not: its first word, where the next mapping goes,
+starts at the device area's base, `0xFFFF_8080_0000_0000`, so it needs
+that constant, and its 536 bytes with the flag (the 520-byte record of
+mapped ranges and that word) are the kernel's first initialised data.
+Keeping the next address as an offset from the base would make it zero
+too; it was left as it was. The lean kernel file grew by 1,086 bytes,
+from 511,839 to 512,925: 536 of the device area, 320 of code (the
+functions that lend the records and print the error line, less the
+check moved out of the leak test's lender), 168 of read-only data (120
+of them the error line's texts), 8 fewer of padding between segments, and 64 and 6
+for the new section's header and name; its loaded pages from 141 to 142,
+the writable segment's 3,448 more bytes of zeroed data and 536 of
+initialised data taking it into one more page.
+
+**What the stack gained.** In the debug kernel the boot test runs, every
+`stack=` figure came down by 3,904 bytes: the proof's from 16,848 to
+12,944 (16,864 to 12,960 in the `fault-read-hole` kernel), the timer's
+from 15,360 to 15,392 down to 11,456 to 11,488, the walk's from 21,272
+to 17,368 (21,288 to 17,384), with 256 MiB and with 5 GiB alike. The
+three records are 3,960 bytes (528, 264 and 3,168); the 56 the frame
+did not lose are, by the count of what it holds now and not read from
+the compiled code, the references (three locals and one inside
+`Memory`, which shrank by 256 bytes) and the debug build's slots for the
+three answers before they are checked.
+
+**Exactly one device area.** The soundness of `device::lend_bytes`, and
+of every register access, rests on no physical page being mapped twice,
+which the device area's record of what it mapped enforces only if every
+device mapping is recorded in the same one. `DeviceArea`'s constructor
+is now private outside the tests (`DeviceArea::new` exists only under
+`cfg(test)`, for the tests' own areas, the screen's among them), so the
+static's value is the one device area the kernel can have, and
+`device_area` lends it once. A second could be had only by changing
+`space.rs` itself. The other two records need no such guard: a second
+record of table frames or a second walk's record would start empty, and
+the tokens and the bus mappings they keep (`frames::Frame`,
+`device::Registers`) are neither `Copy` nor `Clone` and made once each,
+so no two records can hold the same one; their constructors stay
+public.
+
+**The fault path.** No fault-time code touches any of the three records:
+the fault report (`vectors::report`) writes to the serial port, which
+hands the text to the mirror; the timer's handler touches only atomics
+and the end-of-interrupt register; the panic handler only the serial
+port. None asks for a record, and should one ever do so it would find
+the flag set (the three are taken before anything else can fault but
+the processor's own tables) and get nothing, so it could not reach a
+record that `kernel_main`'s code is in the middle of using. A fault while
+a record is being taken interrupts either before the swap, when nothing
+has been lent, or after it, when the loan is made.
 
 ## The kernel's own address tables
 
@@ -781,7 +961,7 @@ kernel's own table holds under each:
 |---|---|---|---|---|
 | 0 to 255 | `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | Nothing: the lower half, for programs | Nobody: the kernel's table leaves them empty | Programs' mappings, later |
 | 256 | `0xFFFF_8000_0000_0000` to `0xFFFF_807F_FFFF_FFFF` | The map of physical memory, 2 MiB pages | The boot stage; the kernel keeps its lower tables as they are | Nothing today; hardening it (issue 77) may split blocks into 4 KiB pages |
-| 257 | `0xFFFF_8080_0000_0000` to `0xFFFF_80FF_FFFF_FFFF` | The device area: devices' registers, uncached | The kernel, from its frame tracker | Grows upward, one mapping at a time; nothing is ever unmapped or handed out twice |
+| 257 | `0xFFFF_8080_0000_0000` to `0xFFFF_80FF_FFFF_FFFF` | The device area: devices' registers, uncached | The kernel, from its frame tracker | Grows upward, one mapping at a time; nothing is ever unmapped or handed out twice, and no device page is mapped twice |
 | 258 to 510 | `0xFFFF_8100_0000_0000` to `0xFFFF_FF7F_FFFF_FFFF` | Nothing | Nobody | Free for later parts of the kernel |
 | 511 | `0xFFFF_FF80_0000_0000` to the top | The kernel's image at `0xFFFF_FFFF_8000_0000`, its stack, guard page and the hand-off window below it | The boot stage; the kernel keeps its lower tables as they are | Nothing |
 
@@ -874,6 +1054,8 @@ has no entry <index>` (256 or 511), `the boot stage's top-level table has
 an entry in the kernel's half besides 256 and 511: <index>`, `before the
 switch the lookup is not what it must be at <address>`, `something the kernel needs is outside the
 entries it keeps at <address>`, `no free frame for the top-level table`,
+`the record of the kernel's table frames is full, runs: <n>` (it cannot
+be, for the first table: it is there for completeness),
 `the table's frame may not be written at <address>`, `CR3 does not hold
 the kernel's table at <address>`, `after the switch the lookup differs at
 <address>`, `a lower-half top-level entry is not empty: <index>`, `a
@@ -905,18 +1087,32 @@ the deliberate faults, so they run on the kernel's own table and their
 reports reach the screen.
 
 **The kernel's tables in memory.** The `paging` library asks for a table
-as `&mut [u64; 512]`. `physical::OwnTables` gives it frames from the
-tracker and lends each table through the map, as words of usable memory
-(`Physical::usable_words`, which refuses anything not usable inside the
-reach; it never lends the tracker's block). That is sound because every
-table it is asked for is either a frame just taken from the tracker or
-a table of the kernel's own tree (its top-level table, or a table under
-the device area's entry) that the tracker handed to the kernel for good
-and nothing else lends or references; and the trait's `&mut self` means
-only one is lent at a time. It has two `unsafe`s: the contract of
-`OwnTables::new`, which the two callers state, and the block in
-`OwnTables::table` that calls `Physical::usable_words` to lend a table,
-sound by that contract. The processor reads the
+as `&mut [u64; 512]`, by address. `physical::OwnTables` gives it frames
+from the tracker and lends each table through the map, as words of
+usable memory (`Physical::usable_words`, which refuses anything not
+usable inside the reach), but only a frame the record of the kernel's
+table frames holds (`frames::TableFrames`, a static lent once by
+`frames::table_frames` and reached through `Memory`). A table
+stays in use for as long as the kernel runs, so the record keeps each
+table frame's token for good: `OwnTables` puts the token of every frame
+it takes into the record before the library has the address, and
+nothing ever takes one out, so no table frame is freed, and no other
+lender has its token. The record is a fixed table of 16 runs of
+neighbouring frames, no heap: the tracker hands out the lowest free
+frame, so the kernel's table frames lie side by side, one run under
+QEMU (the top-level table and the device area's tables, taken one after
+another; the leak test gives back every frame it takes, so the tables
+taken after it carry on the run). A frame that would
+start a seventeenth run is given back to the tracker and the mapping
+refused with `the record of the kernel's table frames is full, runs:
+16`. A usable frame the record does not hold is refused like any other
+table that may not be lent, whatever address the library asks for, so
+the soundness of a lend no longer rests on which tables the library is
+walking, and the trait's `&mut self` means only one is lent at a time.
+It has two `unsafe`s: the contract of `OwnTables::new`, which is now
+only `usable_words`'s (the kernel's copy of the regions and a proved
+map), stated by its four callers, and the block in `OwnTables::table`
+that calls `Physical::usable_words` to lend a table. The processor reads the
 tables in use and may set the accessed and dirty bits of their present
 entries meanwhile; the library only reads entries and writes ones that
 are not present, which the processor never writes. A table that may not
@@ -935,10 +1131,13 @@ overlaps a region of a kind the map covers (`Kind::in_physical_map`), if
 it shares a 2 MiB block below the reach with such a region (the map
 maps that block whole, write-back, so a second, uncached mapping would
 give the same bytes two memory types, which the SDM advises against:
-vol. 3A, chapter "Memory Cache Control", "Programming the PAT"), or if
-it does not fit what is left of the device area (`space::plan`). An
+vol. 3A, chapter "Memory Cache Control", "Programming the PAT"), if any
+of its pages was mapped before as a device's (two writable views of one
+device), if the record of what is mapped has no room for it, or if it
+does not fit what is left of the device area (`space::plan`). An
 accepted range's addresses are handed out at once, upward, and never
-again, even if the mapping then fails part way. Its tables come from the
+again, and its physical pages recorded as mapped, even if the mapping
+then fails part way. Its tables come from the
 tracker, zeroed by the library; its pages are readable and writable,
 never executable, and uncached; it returns the address of the first
 byte asked for. Nothing is unmapped, in this task or the device area's
@@ -947,6 +1146,30 @@ needs flushing: every entry written was not present, and the processor
 caches no translation from an entry that is not present (SDM vol. 3A
 ch. 4, "Invalidation of TLBs and Paging-Structure Caches", "Optional
 Invalidation").
+
+**What has been mapped.** The device area records the physical pages it
+has mapped (`space::DeviceArea`, a `space::Ranges`), so the same device
+is never mapped twice and a range that covers a device mapped before
+(a frame buffer whose stated range runs over an interrupt controller,
+say) is refused with `the range overlaps a device mapped before at
+<address>`, the first such page; the refusal comes after the map's own,
+so memory the map covers is still reported as such. The record is a
+fixed table of 32 ranges with no heap: a range that touches one already
+recorded, end to start, joins it, so the PCI walk's buses, 1 MiB each
+and side by side when the buses walked are, take one entry however many
+there are. QEMU's machine records five ranges (the local and I/O
+interrupt controllers, the HPET, the buses walked, the frame buffer); a
+walk that took every other bus of a segment would take one entry a bus
+and fill it. When it is full, a range that would need a 33rd entry is
+refused with `the record of device mappings is full, ranges: 32` before
+anything is mapped; a range is never mapped and then forgotten. Whole
+pages are recorded, so two devices whose registers share a page cannot
+both be mapped; a driver needing both would share the one mapping.
+`space::commit` records a plan only if it still fits: one made before
+another was committed is refused, changing nothing. All of this holds
+only if every mapping is recorded in the same area, and there is one:
+the kernel's, lent once by `space::device_area`, its constructor private
+outside the tests ("Records that live for the whole run").
 
 **Uncached.** A 4 KiB page's entry picks its memory type with three
 bits, write-through (PWT, bit 3), cache-disable (PCD, bit 4) and PAT
@@ -1012,16 +1235,20 @@ read `0x50014`. A failure prints `BISMUTH KERNEL DEVICE ERROR: ` and one
 of: `the range is empty at <address>`, `the range wraps past the top at
 <address>`, `the range reaches past 2^52 from <address>`, `the range
 overlaps memory the map covers at <address>`, `the range shares a 2 MiB
-block the map maps at <address>`, `the range does not fit what is left
-of the device area, pages: <n>`, `no free frame for a table`, `a table
+block the map maps at <address>`, `the range overlaps a device mapped
+before at <address>`, `the record of device mappings is full, ranges:
+<n>`, `the range does not fit what is left
+of the device area, pages: <n>`, `no free frame for a table`, `the
+record of the kernel's table frames is full, runs: <n>`, `a table
 may not be written at <address>`, `the table builder refused the mapping
 at <address>`, `the page is not mapped as it should be at <address>`,
 `the page attribute table does not make entry 3 uncached: <value>`, `the
 register may not be read at <offset>`, `the register is not 4-byte
 aligned at <address>`; and the kernel stops. The
-refusals of ranges, those two among them, are tested on the development
-machine (`kernel/src/space.rs`), not booted: QEMU's tables give no range
-that would meet them.
+refusals of ranges, those two among them, and of a full record of table
+frames are tested on the development machine (`kernel/src/space.rs`,
+`kernel/src/physical.rs`), not booted: QEMU's tables give no range that
+would meet them.
 
 **The accounting.** The tracker's in-use frames after the device mapping
 are the block plus exactly the table frames the kernel took: one for its
@@ -1412,7 +1639,7 @@ host gets round to them, so how late they are measures the host, not the
 kernel (with one other QEMU running, ten ticks took 155 ms, about
 15.5 ms each, on nearly every boot; "Measured" below). Line:
 
-`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=9632`
+`BISMUTH KERNEL TIMER clock=hpet lapic=62501655 measured=3 wide=1 agreed=1 divide=16 asked=100 count=625017 ticks=10 elapsed=100279us stack=11536`
 
 the clock, the measured rate after the divisor, how many measurements
 were taken, how many of them were set aside for a wide bracket and
@@ -1429,9 +1656,20 @@ and to 10,656 once the screen did (`kernel_main`'s frame, which the
 figure includes, 256 bytes larger), and to 11,408 once the ACPI reading
 came to keep the MCFG and skip the tables it cannot read (the same
 frame, 752 bytes larger), and to 14,576 once `kernel_main`
-held what the walk keeps ("Reaching a device"). At its deepest over the
-boot test's scenarios, 14,608 with `fault-interrupts-on`, then 14,688 once the ACPI reading kept its tables already read (80 bytes more of `kernel_main`'s frame), that leaves
-1,696 bytes under the boot test's bound of 16 KiB.
+held what the walk keeps ("Reaching a device"), and to 15,360 with the
+records of device mappings and table frames in that frame too (784
+bytes). At its deepest over the boot test's scenarios, 15,472 in the
+`screen-scroll` kernel (112 bytes more than the normal kernel, as on its
+`PHYSICAL MAP` and `PCI WALK` lines, 16,960 and 21,384, so most likely
+`kernel_main`'s frame; not looked into further; 15,392 with
+`fault-interrupts-on`), that left 912 bytes under the boot test's
+bound of 16 KiB. The three records then moved out of that frame into
+statics ("Records that live for the whole run"), and it came down to
+11,456, 11,568 at its deepest in the `screen-scroll` kernel (11,488
+with `fault-interrupts-on`): 4,816 bytes under the bound. Once the ACPI
+reading kept its tables already read (80 bytes more of `kernel_main`'s
+frame), it is 11,536, 11,648 at its deepest in the `screen-scroll`
+kernel (11,568 with `fault-interrupts-on`): 4,736 bytes under the bound.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1568,7 +1806,8 @@ handler does not unwind (the kernel aborts on a panic) and touches only
 atomics and the end-of-interrupt register, whose address is stored once,
 before interrupts are turned on, from the controller's checked mapping,
 which is never unmapped. The state it touches is atomic statics; the
-frame tracker and the device area stay in `kernel_main`.
+frame tracker stays in `kernel_main`, and the device area in a static
+lent once to it ("Records that live for the whole run").
 
 **How deep it goes.** The processor's frame, 40 bytes (the processor
 aligns the stack pointer down to 16 bytes first, which can add 8); the
@@ -1578,8 +1817,16 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 14,656 to 14,688 bytes from the stack's top
-over the boot test's scenarios (14,576 to 14,608 before the ACPI reading kept its tables already read; 11,408 to 11,440 before `kernel_main`
+on the `TIMER` line, from 11,536 to 11,568 bytes from the stack's top
+over the boot test's scenarios, and 11,648 in the `screen-scroll` kernel
+(11,456 to 11,488, and 11,568 in the `screen-scroll` kernel, before the
+ACPI reading kept its tables already read; 15,360 to 15,392, and 15,472
+in the `screen-scroll` kernel, before the
+device area, the record of table frames and the walk's record, 3,904
+bytes of the frame, moved into statics; 14,576 to 14,608, and 14,688 in
+the `screen-scroll` kernel, before the records of device mappings and
+table frames, 784 bytes, joined `kernel_main`'s frame; 11,408 to 11,440
+before `kernel_main`
 held the walk's record; 10,656 to 10,688 before the ACPI reading
 came to keep the MCFG and skip the tables it cannot read, which grew `kernel_main`'s frame by
 752 bytes; 10,400 to 10,432 before the screen's
@@ -1819,7 +2066,7 @@ every one.
 
 Then one line for the walk:
 
-`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=20520`
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=17368`
 
 the entries walked, the buses mapped and read, the functions found and
 followed, the functions skipped, the other host bridges named, the
@@ -1845,7 +2092,7 @@ kernel's lines hold 256 (`acpi::Line`).
 lines of 256 bytes, the 256-bit set of buses reached with the last bus
 each may lead to (256 bytes); each function is printed as it is read,
 and what is kept of it, with each bus's mapping, goes into the record
-`kernel_main` holds ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
+lent to `kernel_main` ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
 a bus: `Ecam::map_bus` held both the table builder's reader
 (`physical::OwnTables`) and the lookup's (`physical::Tables`), each with
 a 4 KiB buffer, about 9 KiB of frame, and called the builder's
@@ -1864,7 +2111,11 @@ ACPI reading keeps the MCFG for the walk and skips the tables it cannot
 read, 16,856, and 16,872 in the `fault-read-hole` kernel: 976 bytes
 more, 752 of them `kernel_main`'s larger frame; with the record of what
 the walk keeps in `kernel_main`'s frame too, 20,520, and 20,536 in the
-`fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+`fault-read-hole` kernel; with the records of device mappings and table
+frames in that frame as well, 21,272, and 21,288 in the
+`fault-read-hole` kernel; with all three records moved out of it into
+statics ("Records that live for the whole run"), 17,368, and 17,384 in
+the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
 mapping's own depth. The boot test allows up to 32,768, so a walk that
 grows much deeper fails there with half the stack free.
 
@@ -1936,14 +2187,16 @@ called once from `kernel_main` after the walk and before the screen.
 
 **What the walk keeps.** The walk used to print each function and drop
 each bus's mapping once it moved on. It now keeps, in a record that
-`kernel_main` holds for as long as the kernel runs (`found::Kept`), every
+lives for as long as the kernel runs (`found::Kept`, in a static lent once
+to `kernel_main` by `ecam::kept`: "Records that live for the whole run"), every
 function it found and followed, with where it is, its vendor and device
 IDs and its class, and the mapping (`device::Registers`) of every bus it
 walked, so a driver reaches a function's configuration space again
 through its bus's mapping, without mapping the bus a second time: the
 device area never gives addresses back, and each bus is 1 MiB of it. The
 record needs no heap: it holds the first 64 functions and the first 32
-buses' mappings, about 3.1 KiB in `kernel_main`'s frame. Past either
+buses' mappings, about 3.1 KiB (3,168 bytes), zeroed static data, no
+longer in `kernel_main`'s frame. Past either
 bound the walk goes on as before, printing every function, and what is
 past it is not kept: a function past the 64th is not in the record, and a
 bus mapped past the 32nd is read while the walk is on it and then no
@@ -2136,7 +2389,12 @@ read at <offset>`, which a write gives too, or `the register is not
 4-byte aligned at <address>`); `its first address register is not
 implemented`, `... is not memory`, `... has no address`; `its register
 block is larger than 2 MiB: <bytes>`; `its register block may not be
-mapped: ` and the device area's reason; `its register block took <n>
+mapped: ` and the device area's reason, among them `the range overlaps a
+device mapped before at <address>` for a block over a page the device
+area mapped before, one of the walk's buses or the interrupt
+controllers' or the HPET's pages ("Device memory"), `the record of device
+mappings is full, ranges: <n>` and `the record of the kernel's table
+frames is full, runs: <n>`; `its register block took <n>
 table frames, not the <n> planned`; `turning memory decoding on: memory
 decoding did not turn on: the command register reads <value>`; `its
 registers may not be read: ` and the refusal. Each is tested on the
@@ -2200,10 +2458,29 @@ a size to match kept the kernel busy with 16 GiB, printing nothing after
 its leak test, for the three minutes it was watched; with the limits it
 prints `the mode is wider than 16384 pixels: 65535` and ends normally.
 A mode inside the limits is accepted whatever the device really has:
-nothing compares the stated size with the device's memory. With the
+nothing compares the stated size with the device's memory, and nothing
+the kernel holds could. The hand-off gives the frame buffer's address,
+the size the firmware states and the mode; the device's own memory is
+the size of the display adapter's address register, which only writing
+all ones to that register and reading it back tells, and the walk of
+the PCI buses writes nothing (sizing belongs with a display driver,
+which would also have to find which function's register holds the frame
+buffer). What can be known is checked: the mode's bytes against the
+stated size (the library), against the kernel's limits, and, when it
+is mapped, against memory the map covers and every device mapped before
+it ("Device memory", "What has been mapped"), which by then are the
+interrupt controllers, the HPET and every PCI bus walked; and only the
+bytes the mode needs are mapped. What cannot is a stated size past the
+device's end running into a device the kernel has not mapped, such as
+another function's address register, which the walk prints but does
+not map. With the
 largest accepted mode, 16384 by 8192 (512 MiB), stated over QEMU's 16 MiB
 display device, the kernel took about 43 s to map and clear it, printing
-nothing meanwhile, and the clear wrote past the device's memory. A real
+nothing meanwhile, and the clear wrote past the device's memory, into a
+range where QEMU's firmware places other functions' registers (the SATA
+controller's `bar5=m32:0x81010000` in "The PCI buses"), which the kernel
+does not map, so the record of device mappings would not refuse it
+either. A real
 large mode, 2560 by 1600, took about 0.8 s.
 QEMU's mode is 1280 by 800, blue-green-red, 1280 pixels a line, a frame
 buffer of exactly 4,096,000 bytes at `0x80000000`:
@@ -2249,17 +2526,17 @@ have ended. The map of physical memory does not map it: `device::map`
 refuses a range that overlaps memory the map covers or shares a 2 MiB
 block the map maps, though not one merely below the reach (with 5 GiB the
 frame buffer at 2 GiB lies inside the reach, in a block the map leaves
-out, and is accepted). What nothing checks is that no earlier device
-mapping covers the same physical pages: the device area records only
-where its next free address is, not what it has mapped, so a frame buffer
-over a page of a device mapped before it (the interrupt controllers,
-the HPET, the PCI buses walked) would not be refused. Refusing that needs a record of the device
-mappings in `kernel/src/space.rs`, which is left to the hardening issue;
-until then the kernel relies on no firmware giving such a frame buffer
-(QEMU's is at `0x80000000`; the local controller at `0xfee00000`, the
-I/O controller at `0xfec00000`, the HPET at `0xfed00000` and the
-configuration space at `0xe0000000`). Device
-mappings are never unmapped, so `'static` holds. The writes are
+out, and is accepted). Nor does any other device mapping: the device
+area records every physical page it maps, so a frame buffer over a page
+of a device mapped before it (the interrupt controllers, the HPET, the
+PCI buses walked) is refused with `the range overlaps a device mapped
+before at <address>`, and any mapping after it that would cover one of
+its pages is refused the same way (QEMU's frame buffer is at
+`0x80000000`; the local controller at `0xfee00000`, the I/O controller
+at `0xfec00000`, the HPET at `0xfed00000` and the configuration space
+at `0xe0000000`). So the contract left to the caller is only that the
+memory behaves as memory and that nothing outside the kernel uses it.
+Device mappings are never unmapped, so `'static` holds. The writes are
 ordinary, not volatile: the compiler may drop a write a later one
 replaces, which changes only how the screen gets to the same picture.
 
@@ -2272,6 +2549,71 @@ rather than white so the one-pixel strokes do not glare, and a ground
 near black so the screen is calm when it holds little. How it looks is
 the owner's call; the boot test keeps a picture (`docs/testing.md`, "The
 screen").
+
+**The grid.** The console keeps what each cell shows in a grid in
+ordinary memory, one byte a cell (the character's ASCII code, and DEL for
+every character drawn as the replacement shape), and draws from the grid
+and the font only: nothing the kernel runs reads the frame buffer. A
+scroll moves the grid's rows up one, blanks the bottom one, and draws only
+the cells whose character changed. A cell that shows the same character
+after the scroll as before, such as the `BISMUTH KERNEL ` most lines start
+with or the blank cells after a short line, is not drawn again, and
+neither is a character written into a cell that already shows it. That is
+the whole of the choice: a cell is drawn whole or not at all, and only its
+one byte is compared, which is simple to get right and is held, over 400
+random texts and chosen ones, to the picture the old scroll gave
+(`display/src/tests.rs`). The console knows what a cell shows only once it
+has drawn or cleared it; the kernel clears the screen before its first
+line, so in the kernel every cell is known. On a console never cleared, a
+scroll draws a cell it never drew as the background, where the old scroll
+moved whatever pixels were there.
+
+The kernel has no heap, so the grid is a static, `mirror::GRID`, of
+`screen::GRID_CELLS` bytes, 32 KiB, all zero until used, so it takes
+memory but no room in the kernel file. It is guarded as the mirror's own
+static is, by a flag taken with an atomic swap and never waited for, with
+one difference: the flag is never given back. `mirror::lend_grid` lends
+the cells once, for good, to the console, as `device::lend_bytes` lends
+the frame buffer, and the console then lives in the mirror's state and is
+used only under the mirror's flag. The grid is not in the mirror's static
+itself because the console holds it as a borrowed slice, and a static
+cannot lend part of itself to a value it also holds; it is not on the
+stack, where 32 KiB would not fit beside the kernel's own frames (the
+timer's bound is 16 KiB). A fault report still reaches the screen when
+the mirror's flag is free and is never kept waiting: the grid is reached
+only through the console, under that flag, which a writer takes or gives
+up on at once.
+
+The bound: 32,768 cells hold every mode up to 3840 by 2160 at the scale
+the kernel picks. The most within that is 28,320 (3840 by 944 to 959,
+which a height under 960 keeps at scale 1: 480 by 59); QEMU's 1280 by 800
+takes 8,000, 1920 by 1080 and 3840 by 2160 3,960 each. A mode with more
+cells, which the kernel's limits allow (1599 by 16384 is 199 by 1024
+cells at scale 1), is drawn on as many whole rows from the top as the
+grid holds, with every column, and the rest of the screen stays as the
+clear left it; fewer columns only when one row has more cells than the
+grid, which no accepted mode has (the widest is 2,048). The kernel then
+prints `BISMUTH KERNEL SCREEN GRID cells=<columns>x<rows> of
+<columns>x<rows> held=32768` after its `SCREEN` line, the cells drawn on
+and the screen's: a line of its own, since the `SCREEN` line has no room
+left under 160 characters. QEMU's standard display gives no such mode;
+the line and the cut are tested on the development machine
+(`kernel/src/screen.rs`).
+
+**Nothing reads.** The display library's methods that read pixels back,
+`Surface::pixel`, `Surface::scroll_up`, `Surface::into_bytes`,
+`Console::surface` and `Console::into_surface`, and its
+`ReadingConsole`, the console as it was before it kept a grid, which
+scrolls by moving pixels, exist only in its own tests and with its
+`read-back` feature, which `xtask` turns on to render the expected
+picture with the reading console and the kernel does not: built for the kernel, the
+library has no call that reads the frame buffer, so kernel code that
+tried would not compile. The kernel still holds the frame buffer as the
+`&mut [u8]` `device::lend_bytes` gives, which it only hands to
+`Surface::new`. A type that can only be written, lent in its place, would
+close that too, but every write the library makes goes through byte
+slices, so it would change the library throughout, and the device
+mapping's code belongs to other work; it is not done here.
 
 **How a line reaches the screen.** Every line the kernel prints goes
 through the serial writer, `serial::Com1::write_str`, the fault report and
@@ -2328,11 +2670,12 @@ while the console drew gave a whole report after a whole line three
 times out of three, where drawing each piece had cut the line before the
 report once in three.
 
-**What was printed before.** The kernel's lines up to the screen's, 2,090
-bytes under QEMU (2,119 with 5 GiB, up to 2,469 with the boot test's
+**What was printed before.** The kernel's lines up to the screen's, 2,103
+bytes under QEMU (2,131 with 5 GiB, up to 2,481 with the boot test's
 added devices: the controllers', the timer's, a line per PCI function
 and the NVMe line come before the screen; 1,970 before the NVMe line
-and the `ACPI` line's `x2nmis=`, `listed=`, `read=` and `skipped=`),
+and the `ACPI` line's `x2nmis=`, `listed=`, `read=` and `skipped=`,
+and 2,090 before its `stack=`),
 are kept as they are printed in a buffer of
 4 KiB in the same static (`screen::Early`) and drawn first when the
 console is ready, after it clears the screen. The buffer was 2 KiB while
@@ -2354,14 +2697,16 @@ bgr or mask> scale=<n> cells=<columns>x<rows> fb=<address> at=<address>
 frames=<n> in-use=<n> replayed=<bytes> lost=<bytes>`, the first line drawn
 as it is printed, under QEMU:
 
-`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=2090 lost=0`
+`BISMUTH KERNEL SCREEN width=1280 height=800 format=bgr scale=1 cells=160x50 fb=0x80000000 at=0xffff808000103000 frames=2 in-use=11 replayed=2103 lost=0`
 
 the resolution and format as the library read them, the scale and cells,
 the frame buffer's physical address and where it is mapped, the table
 frames the mapping took and the frames in use after it (the PCI walk's
 in-use plus those), and the bytes drawn from the buffer and lost. It is
 kept under 160 characters, one line of cells at scale 1 (the pixels a
-line takes are on the boot stage's line). Without a display it prints
+line takes are on the boot stage's line). When the grid covers fewer
+cells than the screen has, the `GRID` line above follows it. Without a
+display it prints
 `BISMUTH KERNEL SCREEN none: the hand-off gives no display`. Every way of
 not using the screen is a line, `BISMUTH KERNEL SCREEN ERROR: ` and the
 reason, and the kernel carries on with the serial port only: a mode the
@@ -2370,13 +2715,17 @@ unknown: <n>`, `the mode has no pixels`, `a line is shorter than the
 width`, `a colour's mask is empty`, `the masks overlap`, `a mask is not
 one run of bits`, `the masks do not cover 32 bits`, `the frame buffer's
 size overflows`, `the frame buffer is smaller than the mode needs`, `the
-screen is smaller than one cell`); a mode past the kernel's limits (`the
+screen is smaller than one cell`, `the console's grid holds no cell`); a
+grid lent before, which only a second start could meet (`the console's
+grid is lent already`); a mode past the kernel's limits (`the
 mode is wider than 16384 pixels: <n>`, `the mode is taller than 16384
 lines: <n>`, `the mode needs more than 512 MiB of frame buffer, bytes:
 <n>`); a mapping `device::map` refuses or that
 fails, in the words of its `DEVICE ERROR` line (`the range overlaps memory
 the map covers at <address>`, `the range shares a 2 MiB block the map maps
-at <address>`, `the range does not fit what is left of the device area,
+at <address>`, `the range overlaps a device mapped before at <address>`,
+`the record of device mappings is full, ranges: <n>`, `the range does
+not fit what is left of the device area,
 pages: <n>`, `no free frame for a table`, `a table may not be written at
 <address>`, `the page is not mapped as it should be at <address>`, `the
 page attribute table does not make entry 3 uncached: <value>`, and the
@@ -2396,8 +2745,8 @@ library refuses or past the limits, and no frame is missing there.
 screen, from the fault's handler, on whatever stack it runs on (the
 double fault's, the non-maskable interrupt's and the machine check's own
 16 KiB stacks among them). A whole report, drawn with a scroll, took
-3,120 bytes of the double fault's stack and of the non-maskable
-interrupt's, and 1,080 without a display (figures below). The
+3,343 bytes of the double fault's stack and 3,344 of the non-maskable
+interrupt's, and 1,064 without a display (figures below). The
 `screen-fault` scenario captures one (`docs/testing.md`, "The screen").
 
 **What it costs.** Measured on the development machine under QEMU without
@@ -2409,17 +2758,38 @@ acceleration, with the debug kernel the boot test runs:
   billion time-stamp ticks; a 256 MiB boot that reaches the kernel's end
   took 3.2 s with a display against 2.6 s with `-vga none` in the same
   run of the boot test, the firmware's own display work included.
-- A scroll moves every cell row but the top one up, one line of pixels at
-  a time, and clears one row: at 1280 by 800 with scale 1, 784 lines of
-  5120 bytes, 4,014,080 bytes read from the frame buffer and as many
-  written, and 81,920 bytes cleared. Each took about 0.35 s (1.3 to 1.5
-  billion ticks), most of it the debug build's byte-by-byte copy under
-  QEMU's emulation; the boot test's lines never fill the 50 rows (a
-  normal boot draws 23 lines from the tables' line on, none longer than
-  160 characters, so none wraps), so no scenario scrolls. On real hardware the reads are the slow part: the
-  mapping is uncached, and every read waits for the device. Keeping a
-  copy of the screen in ordinary memory and only writing the frame buffer
-  is a later task.
+- A scroll used to move every cell row but the top one up, one line of
+  pixels at a time, and clear one row: at 1280 by 800 with scale 1,
+  4,014,080 bytes read from the frame buffer and as many written, and
+  81,920 bytes cleared. It now reads nothing from the frame buffer and
+  writes only the cells whose character changed ("The grid"). Measured in
+  copies of the kernel before and after the change (not committed), each
+  printing 50 short lines to fill the screen and then timing, with the
+  time-stamp counter, the forty lines of `screen::scroll_line`, which
+  take 48 rows and so 48 scrolls, each with the drawing of its new line;
+  three boots each, alternating, with the debug kernel the boot test
+  runs: 58.6 to 60.3 billion ticks before (1.22 to 1.26 billion a row,
+  about 0.28 s at the development machine's 4.4 GHz, if QEMU's counter
+  runs at the host's rate), 28.7 to 33.1 billion after (0.60 to 0.69
+  billion a row, about 0.15 s): about twice as fast. After the change a
+  row drew 2,828 cells on average (135,734 in all), about a third of the
+  8,000, since the scroll lines change most of their letters from one to
+  the next; the serial port's share, timed with `-vga none`, is about
+  50 million ticks for all 48. Almost all of the rest is the debug
+  build's code under QEMU's emulation: with the `display` library built
+  optimised (`opt-level = 2` for that package, tried in the copies only),
+  one boot each took 0.80 billion ticks before and 0.43 billion after,
+  about 3.8 and 2.0 ms a row. QEMU's frame buffer is ordinary host
+  memory, where a read costs what a write does, so these figures say
+  little about real hardware, where the mapping is uncached and every
+  read waits for the device: there the old scroll's four million reads
+  were the slow part, and they are gone. Nothing was measured on real
+  hardware.
+- The glyph drawing writes each line of a glyph through one slice now,
+  not one pixel at a time: with a pixel at a time, the first version of
+  the grid made the `screen-scroll` scenario take 53 s; with a slice a
+  line it took 10.8 s, against 3.0 s for `screen`, in the same run of the
+  boot test.
 - The stack: starting the screen went to 19,048 bytes below the kernel
   stack's top (the lookups copy whole tables onto the stack, as for the
   local interrupt controller), against 5,304 for the path without a
@@ -2432,23 +2802,33 @@ acceleration, with the debug kernel the boot test runs:
   gave 19,096). The proof's figure on the `PHYSICAL MAP` line, 11,776
   then, was the same as before the screen; with the timer and the PCI
   walk merged in it was 12,144, and 12,896 once the ACPI reading
-  came to keep the MCFG and skip the tables it cannot read, and it is
-  16,064 with the walk's record and 16,160 once the ACPI reading kept its tables already read
-  ("The map of physical memory").
+  came to keep the MCFG and skip the tables it cannot read, 16,064 with
+  the walk's record, 16,848 with the records of device mappings and
+  table frames, 12,944 once those records and the walk's moved into
+  statics, and it is 13,040 once the ACPI reading kept its tables already
+  read ("The map of physical memory").
 - The fault stacks: a whole `FAULT` report, drawn on a screen already
-  full so that it scrolled, went to 3,120 bytes below the top of the
-  double fault's stack (`fault-stack-overflow`) and of the non-maskable
-  interrupt's (QEMU's `nmi` while the kernel halted after its last
-  line), and 1,080 and 1,079 with `-vga none`, where nothing is drawn.
-  Measured in a copy of the kernel whose handler, after the report, finds
-  the lowest byte of its stack that is no longer zero (the stacks are
-  zeroed statics, used by nothing before); 60 lines of 175 characters
-  printed first filled the screen. The version that drew each piece as it
-  came took 2,640 and 1,080 measured the same way: collecting the line
-  costs about 480 bytes more when it is drawn.
+  full so that it scrolled, went to 3,343 bytes below the top of the
+  double fault's stack (`fault-stack-overflow`) and 3,344 below the top
+  of the non-maskable interrupt's (QEMU's `nmi` while the kernel halted
+  after its last line), and 1,064 for both with `-vga none`, where
+  nothing is drawn, leaving 13,040 of the 16 KiB. Measured in a copy of
+  the kernel whose handler, after the report, finds the lowest byte of
+  each stack that is no longer zero (the stacks are zeroed statics, used
+  by nothing before); 60 lines of 175 characters printed just before the
+  deliberate fault filled the screen. A review measured the same four
+  figures the same way before the first NVMe step was merged in, and
+  3,104 before the console kept a grid (3,120 was given here then): the
+  grid's drawing costs about 240 bytes more. An `nmi` sent before the
+  kernel had finished drawing its last line took only 1,064 with a
+  display: the console's flag was held, so the handler drew nothing. The
+  version that drew each piece as it came took 2,640 and 1,080 measured
+  the same way: collecting the line costs about 480 bytes more when it is
+  drawn.
 - Memory: 4 KiB for the early buffer, 512 bytes for the line being
   collected and about 100 bytes for the console, in the kernel's writable
-  data; two table frames from the tracker under QEMU.
+  data, and 32 KiB for the grid in its zeroed data; two table frames from
+  the tracker under QEMU.
 
 ## The fault scenarios
 
