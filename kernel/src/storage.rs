@@ -60,7 +60,9 @@ fn reach(
     // none unasked, and that the firmware's queues lie in memory the kernel
     // never gives out (the tracker is never given boot-services memory,
     // "Free memory" in `docs/kernel.md`, but where the queues lie is not
-    // read). The driver's next step, resetting the controller, settles both.
+    // read; under QEMU both were seen in boot-services memory). The
+    // driver's next step, resetting the controller, settles both. Until
+    // it does, boot-services memory must not be given out.
     let mut config = unsafe { ecam::config(kept, controller.at) }.ok_or(NvmeError::NoBus)?;
     let sized = found::size_bar(&mut config, 0).map_err(NvmeError::Sizing)?;
     let block = nvme::block(&sized)?;

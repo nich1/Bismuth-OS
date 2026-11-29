@@ -1865,7 +1865,10 @@ what it says about itself. Nothing is written to a disk, no command is
 sent, and the controller is left as it was found apart from memory
 decoding: the kernel does not reset it, enable it, give it queues or
 change its bus mastering, which under QEMU the firmware leaves on, with
-the controller enabled (see "What it leaves as found", below). What the
+the controller enabled (see "What it leaves as found", below). The one
+exception is a sizing that fails because the address register does not
+read as found afterwards: then both memory and I/O decoding are left
+off, and the register may still hold what the sizing wrote. What the
 walk keeps, the writes to configuration space and the sizing of an
 address register are decided in `kernel/src/found.rs`; which controller,
 what is read and the lines in `kernel/src/nvme.rs`; both have no
@@ -2042,15 +2045,21 @@ controller's command register at `0x0007`, I/O and memory decoding and
 bus mastering all on (QEMU's monitor, `xp /1wx 0xe0028004` read
 `0x00100007`, the same with and without the kernel's step), and leaves
 the controller enabled and ready (CC.EN 1, CSTS.RDY 1) with the admin
-queues its own NVMe driver set up, in memory the firmware owned. So
-memory decoding was already on (the kernel writes nothing to turn it
-on), and the controller could still start accesses of its own, at
+queues its own NVMe driver set up, in memory the firmware owned (read
+under QEMU: both queues lay in a region of boot-services memory). So
+memory decoding was already on (`enable_memory` writes nothing; the
+sizing turns decoding off and back on), and the controller could still
+start accesses of its own, at
 whatever its left-over queues point to; the kernel gives it no command,
 no doorbell write and no queue memory, so nothing of the kernel's asks it
 to. That the controller starts no access unasked, and that the memory
 those queues lie in is not memory the kernel has since given out, is not
 established. Both are dealt with when the driver first resets the
 controller, its next step, which is when bus mastering is decided too.
+Until then one rule follows: the kernel must not start giving out
+boot-services memory ("Free memory" says it may one day) before the
+controller is reset or its bus mastering is turned off, or a controller
+still running would point at memory in use.
 
 **When it goes wrong.** Every failure is a line, `BISMUTH KERNEL NVME
 ERROR: <ssss:bb:dd.f> ` and the reason, and the kernel carries on to the
