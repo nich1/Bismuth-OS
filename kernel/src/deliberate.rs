@@ -4,7 +4,7 @@
 //! read the ACPI tables, set up its free memory, switched to its own
 //! address table, mapped the local interrupt controller, run its leak
 //! test, set up the interrupt controllers and let its timer tick (printing
-//! the `TIMER` line), so every fault is taken on the kernel's own table
+//! the `TIMER` line) and walked the PCI buses, so every fault is taken on the kernel's own table
 //! with the controllers set up, and the test checks the kernel's own
 //! report of it. Interrupts are off again for every fault but
 //! `fault-interrupts-on`'s, which the kernel takes with the timer left

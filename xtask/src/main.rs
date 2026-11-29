@@ -23,6 +23,7 @@ mod command_tables;
 mod footprint;
 mod host;
 mod map_rows;
+mod mutate;
 #[cfg(test)]
 mod skills;
 
@@ -80,6 +81,13 @@ mod kernel_space;
 mod kernel_timing;
 #[cfg(test)]
 use kernel_acpi as acpi;
+// And for its walk of the PCI buses, which finds the device area's rules
+// as `crate::space`.
+#[cfg(test)]
+#[path = "../../kernel/src/pci.rs"]
+mod kernel_pci;
+#[cfg(test)]
+use kernel_space as space;
 
 const USAGE: &str = "\
 usage: cargo xtask <task>
@@ -95,6 +103,15 @@ tasks:
   check   what the CI workflow runs on a pull request: feature map check,
           format, lint, unit tests, footprint snapshot, kernel file checks,
           reproducible kernel file, boot scenarios (not the text checks)
+  mutate (--package <name> | --file <path>) [--test \"<cargo test arguments>\"]
+          [--only <kind>,...] [--lines <a>-<b>] [--limit <n> [--seed <n>]]
+          [--timeout <seconds>] [--stop-at-first-failure] [--list]
+          break the code in small ways, one at a time, in a copy of the
+          repository under target/mutate, run the tests on each to their
+          end, and report each change no test noticed; kinds: compare,
+          arith, method, logic, bool, not, int, shift, guard, return;
+          --stop-at-first-failure is faster but stops tests mid-way: not for
+          tests that leave files or other state behind
 
 code host tasks (need gh, GitHub's command-line tool):
   issue-list [--label <name>]
@@ -156,6 +173,7 @@ fn main() -> ExitCode {
         ["snapshot"] => snapshot(false),
         ["snapshot", "--update"] => snapshot(true),
         ["check"] => check(),
+        ["mutate", ref rest @ ..] => return mutate::main(rest),
         ["issue-list"] => host::issue_list(None),
         ["issue-list", "--label", label] => host::issue_list(Some(label)),
         ["issue-read", n] if is_number(n) => host::issue_read(n),
@@ -824,9 +842,55 @@ fn leak_line() -> String {
     )
 }
 
+/// The most bytes of its stack the kernel's search for the MCFG and walk
+/// of the PCI buses may use, as its line reports them: 32 KiB, against
+/// 15,624 measured in the debug kernel the boot test runs, so a change that
+/// makes the walk much deeper fails here while half the stack is unused.
+const WALK_STACK_LIMIT: u64 = 32 * 1024;
+
+/// The functions QEMU's q35 machine has as the boot test runs it, as the
+/// kernel's lines give them: what QEMU's monitor lists for it (`info pci`):
+/// the host bridge, the display adapter, and the LPC (ISA) bridge with its
+/// SATA (AHCI) and SMBus functions. Where each is, its IDs, class, header
+/// type and which address registers it has, of what kind, are the
+/// machine's and exact; the addresses in them are the firmware's choice,
+/// and any.
+const DEFAULT_FUNCTIONS: [&str; 5] = [
+    "0000:00:00.0 vendor=0x8086 device=0x29c0 class=0x060000 header=0x00",
+    "0000:00:01.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 bar0=m32p:[hex] \
+     bar2=m32:[hex]",
+    "0000:00:1f.0 vendor=0x8086 device=0x2918 class=0x060100 header=0x80",
+    "0000:00:1f.2 vendor=0x8086 device=0x2922 class=0x010601 header=0x80 bar4=io:[hex] \
+     bar5=m32:[hex]",
+    "0000:00:1f.3 vendor=0x8086 device=0x2930 class=0x0c0500 header=0x80 bar4=io:[hex]",
+];
+
+/// The kernel's lines for its walk of the PCI buses of a q35 machine: its
+/// one MCFG entry, QEMU's (segment 0, buses 0 to 255 from `0xE0000000`),
+/// then `functions` in the order the walk finds them, each a function's
+/// line or, starting `HOST `, the line for another host bridge, then its
+/// line with the buses walked, the functions found, none skipped, the
+/// other host bridges, the table frames the buses' mappings took, and the
+/// frames in use after it, held to the frames line's: the block, every
+/// table frame before and these.
+fn pci_lines(functions: &[&str], buses: u64, frames: u64) -> Vec<String> {
+    let mut lines =
+        vec!["BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff".to_string()];
+    lines.extend(functions.iter().map(|f| format!("BISMUTH KERNEL PCI {f}")));
+    let hosts = functions.iter().filter(|f| f.starts_with("HOST ")).count();
+    lines.push(format!(
+        "BISMUTH KERNEL PCI WALK entries=1 buses={buses} functions={} skipped=0 hosts={hosts} \
+         frames={frames} in-use=[=inuse+{}] stack=[1..={WALK_STACK_LIMIT}]",
+        functions.len() - hosts,
+        TABLE_FRAMES_TAKEN + frames
+    ));
+    lines
+}
+
 /// `scenario` with the kernel's frames, address space, device and leak
 /// test lines on `machine`, then its interrupt controller and timer lines
-/// with the HPET, just before its last line.
+/// with the HPET, then its walk of the PCI buses of QEMU's default machine,
+/// just before its last line.
 fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
     let last = scenario.lines.len().saturating_sub(1);
     scenario.lines.splice(
@@ -838,7 +902,8 @@ fn with_frames(mut scenario: Scenario, machine: &Machine) -> Scenario {
             leak_line(),
         ]
         .into_iter()
-        .chain(timer_lines(Reference::Hpet)),
+        .chain(timer_lines(Reference::Hpet))
+        .chain(pci_lines(&DEFAULT_FUNCTIONS, 1, 0)),
     );
     scenario
 }
@@ -905,7 +970,7 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 6720 measured in the debug kernel.
+/// proof's figure is: 10,400 to 10,432 measured in the debug kernel.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -1380,6 +1445,11 @@ struct Scenario {
     /// More options for QEMU's q35 machine (a second `-machine` argument,
     /// which QEMU adds to the first), or `None`.
     machine: Option<&'static str>,
+    /// More QEMU arguments, for devices the machine gets besides its own.
+    devices: Vec<String>,
+    /// An empty disk image of 1 MiB to make before the boot, for a device
+    /// that needs one: its path from the repository root.
+    image: Option<String>,
 }
 
 impl Scenario {
@@ -1396,6 +1466,8 @@ impl Scenario {
             memory: SMALL.memory,
             processors: None,
             machine: None,
+            devices: Vec::new(),
+            image: None,
         }
     }
 
@@ -1876,8 +1948,8 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             )),
         }
     };
-    // The lines of a normal boot up to the leak test's, on the kernel's own
-    // table; `started` adds one more.
+    // The lines of a normal boot up to the walk of the PCI buses, after the
+    // timer's, on the kernel's own table; `started` adds one more.
     let mut scenario = with_frames(
         with_acpi(
             started_on(
@@ -2072,7 +2144,7 @@ fn no_hpet_scenario(kernel: &[u8]) -> Result<Scenario> {
         ),
         &SMALL,
     );
-    let at = scenario.lines.len() - 3;
+    let at = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
     scenario
         .lines
         .splice(at..at + 2, timer_lines(Reference::Pit)[3..].iter().cloned());
@@ -2080,17 +2152,29 @@ fn no_hpet_scenario(kernel: &[u8]) -> Result<Scenario> {
     Ok(scenario)
 }
 
-/// The kernel file `kernel` on `machine`, with `last` in place of its clock
-/// and timer lines, and QEMU exiting with the kernel's failure code: one
-/// whose timer cannot be measured or does not tick.
+/// Where the first of `scenario`'s expected lines that starts with `start`
+/// is.
+fn line_starting(scenario: &Scenario, start: &str) -> Result<usize> {
+    scenario
+        .lines
+        .iter()
+        .position(|line| line.starts_with(start))
+        .ok_or_else(|| format!("{} expects no line starting {start:?}", scenario.name))
+}
+
+/// The kernel file `kernel` on `machine`, with `last` in place of its timer
+/// line and everything after it, and QEMU exiting with the kernel's failure
+/// code: one whose timer cannot be measured or does not tick, so that it
+/// stops before its walk of the PCI buses.
 fn timer_error_scenario(name: &'static str, kernel: &[u8], last: &str) -> Result<Scenario> {
     let mut scenario = with_frames(
         with_acpi(started(name, kernel, last, KERNEL_FAILURE_EXIT)?, 1),
         &SMALL,
     );
-    // Not the timer's line, and not the last one, which goes back on.
-    scenario.lines.pop();
-    scenario.lines.pop();
+    // Not the timer's line, not the walk's lines, and not the last one,
+    // which goes back on.
+    let timer = line_starting(&scenario, "BISMUTH KERNEL TIMER ")?;
+    scenario.lines.truncate(timer);
     scenario.lines.push(last.to_string());
     scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
@@ -2106,7 +2190,7 @@ fn no_clock_scenario(kernel: &[u8]) -> Result<Scenario> {
         "BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads",
     )?;
     // No clock line either.
-    let clock = scenario.lines.len() - 2;
+    let clock = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
     scenario.lines.remove(clock);
     scenario.machine = Some(NO_CLOCK);
     Ok(scenario)
@@ -2121,6 +2205,139 @@ fn timer_masked_scenario(masked: &[u8]) -> Result<Scenario> {
         masked,
         "BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us",
     )
+}
+
+/// The real kernel file `kernel` on QEMU's default machine with `devices`
+/// added: a normal boot whose walk of the PCI buses finds `functions` on
+/// `buses` buses, the buses' mappings taking `frames` table frames.
+fn pci_scenario(
+    name: &'static str,
+    kernel: &[u8],
+    devices: &[&str],
+    functions: &[&str],
+    buses: u64,
+    frames: u64,
+) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started(name, kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
+    );
+    let walk = scenario
+        .lines
+        .iter()
+        .position(|line| line.starts_with("BISMUTH KERNEL PCI ECAM "))
+        .ok_or("with_frames gives the walk's lines")?;
+    let last = scenario.lines.len() - 1;
+    scenario
+        .lines
+        .splice(walk..last, pci_lines(functions, buses, frames));
+    scenario.devices = devices.iter().map(|d| d.to_string()).collect();
+    Ok(scenario)
+}
+
+/// The scenarios that add devices to the machine, checked against what
+/// QEMU's monitor lists for it (`info pci`): an NVMe controller (class 01,
+/// subclass 08, interface 02) over an empty 1 MiB image the test makes, and
+/// a USB controller, xHCI (0c, 03, 30), at the slots `pci/tests/data/qemu-q35.md`
+/// used, both on bus 0; and a PCI Express root port in slot 2 with a PCI
+/// Express to PCI bridge behind it and the USB controller behind that, so
+/// the walk follows a bridge and a bridge behind it, to buses 1 and 2. Bus
+/// 0's MiB fits in the device area's first last-level table; bus 1's
+/// crosses into a second, which bus 2's shares, so the three buses take one
+/// frame. Last, a second host bridge (QEMU's `pxb-pcie`, `1b36:000b`, in
+/// slot 9) rooting bus 0x80, with a PCI Express root port there to bus
+/// 0x81 and an NVMe controller behind it, as QEMU's monitor lists them: the
+/// kernel cannot find root buses yet, so it names that host bridge on a
+/// line of its own and walks neither bus. As everywhere, the address
+/// registers' addresses are any.
+fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
+    let image = format!("{SCENARIO_DISKS}/pci-devices.img");
+    let nvme_drive = format!("if=none,id=nv0,format=raw,file={image}");
+    let mut devices = pci_scenario(
+        "pci-devices",
+        kernel,
+        &[
+            "-device",
+            "qemu-xhci,addr=0x4",
+            "-drive",
+            &nvme_drive,
+            "-device",
+            "nvme,serial=bismuth0,drive=nv0,addr=0x5",
+        ],
+        &[
+            DEFAULT_FUNCTIONS[0],
+            DEFAULT_FUNCTIONS[1],
+            "0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 \
+             bar0=m64:[hex]",
+            "0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 \
+             bar0=m64:[hex]",
+            DEFAULT_FUNCTIONS[2],
+            DEFAULT_FUNCTIONS[3],
+            DEFAULT_FUNCTIONS[4],
+        ],
+        1,
+        0,
+    )?;
+    devices.image = Some(image);
+    let bridge = pci_scenario(
+        "pci-bridge",
+        kernel,
+        &[
+            "-device",
+            "pcie-root-port,id=rp1,chassis=1,addr=0x2",
+            "-device",
+            "pcie-pci-bridge,id=pb1,bus=rp1",
+            "-device",
+            "qemu-xhci,bus=pb1,addr=0x1",
+        ],
+        &[
+            DEFAULT_FUNCTIONS[0],
+            DEFAULT_FUNCTIONS[1],
+            "0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 \
+             secondary=01 subordinate=02 bar0=m32:[hex]",
+            DEFAULT_FUNCTIONS[2],
+            DEFAULT_FUNCTIONS[3],
+            DEFAULT_FUNCTIONS[4],
+            "0000:01:00.0 vendor=0x1b36 device=0x000e class=0x060400 header=0x01 \
+             secondary=02 subordinate=02 bar0=m64:[hex]",
+            "0000:02:01.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 \
+             bar0=m64:[hex]",
+        ],
+        3,
+        1,
+    )?;
+    let host_image = format!("{SCENARIO_DISKS}/pci-host-bridge.img");
+    let host_drive = format!("if=none,id=nv1,format=raw,file={host_image}");
+    let mut host = pci_scenario(
+        "pci-host-bridge",
+        kernel,
+        &[
+            "-device",
+            "pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9",
+            "-device",
+            "pcie-root-port,id=rpx,bus=pxb1,chassis=5",
+            "-drive",
+            &host_drive,
+            "-device",
+            "nvme,serial=bismuth1,drive=nv1,bus=rpx",
+        ],
+        &[
+            DEFAULT_FUNCTIONS[0],
+            DEFAULT_FUNCTIONS[1],
+            "0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00",
+            "HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked",
+            DEFAULT_FUNCTIONS[2],
+            DEFAULT_FUNCTIONS[3],
+            DEFAULT_FUNCTIONS[4],
+        ],
+        1,
+        0,
+    )?;
+    host.image = Some(host_image);
+    Ok(vec![devices, bridge, host])
 }
 
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
@@ -2233,6 +2450,7 @@ fn test() -> Result<()> {
     all.push(processors_scenario(&kernel)?);
     all.push(no_hpet_scenario(&kernel)?);
     all.push(no_clock_scenario(&kernel)?);
+    all.extend(pci_scenarios(&kernel)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -2263,6 +2481,7 @@ fn test() -> Result<()> {
             scenario.memory,
             scenario.processors,
             scenario.machine,
+            &scenario.devices,
         )?;
         let seconds = started.elapsed().as_secs_f32();
         if let Some(reason) = boot_failure(&scenario, status, &serial) {
@@ -2315,6 +2534,10 @@ fn scenario_disk(scenario: &Scenario) -> Result<String> {
             .map_err(|error| format!("could not create {}: {error}", folder.display()))?;
         fs::write(folder.join("KERNEL.ELF"), kernel)
             .map_err(|error| format!("could not write the kernel into {disk}: {error}"))?;
+    }
+    if let Some(image) = &scenario.image {
+        fs::write(root().join(image), vec![0u8; 1 << 20])
+            .map_err(|error| format!("could not write {image}: {error}"))?;
     }
     Ok(disk)
 }
@@ -2395,8 +2618,10 @@ fn boot(
     memory: &str,
     processors: Option<&str>,
     machine: Option<&str>,
+    devices: &[String],
 ) -> Result<(Option<i32>, String)> {
     let mut qemu = qemu_command(disk, memory)?;
+    qemu.args(devices);
     if let Some(cpu) = cpu {
         qemu.args(["-cpu", cpu]);
     }
@@ -2981,6 +3206,7 @@ mod tests {
         CLOCK_CHECK_NS, Reference, TIMER_ASKED_HZ, TIMER_ELAPSED_MOST_US, TIMER_LEAST_PERCENT,
         TIMER_TICKS, no_clock_scenario, no_hpet_scenario, timer_lines, timer_masked_scenario,
     };
+    use super::{DEFAULT_FUNCTIONS, pci_scenarios};
     use super::{
         DELIBERATE_FAULTS, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE, QEMU_SUCCESS_EXIT,
         Result, Scenario, Step, Stop, acpi_error_scenarios, boot_failure, copied_line,
@@ -3535,7 +3761,7 @@ mod tests {
         // The kernel's own: its segments' pages, 16 of stack, 54 of tables
         // and the physical map's tables, as the boot stage's line names them.
         for (scenario, kernel) in [(&all[0], 2 + 16 + 54), (&all[8], 4 + 16 + 54)] {
-            assert_eq!(scenario.lines.len(), 23, "{}", scenario.name);
+            assert_eq!(scenario.lines.len(), 30, "{}", scenario.name);
             assert_eq!(scenario.memory, "256M");
             assert!(scenario.lines[4].starts_with("BISMUTH PHYSICAL MAP "));
             assert_eq!(scenario.lines[5], "Bismuth kernel addresses checked.");
@@ -3617,7 +3843,24 @@ mod tests {
                  wide=[0..=5] agreed=[0..=1] divide=16 asked=100 count=[593750..=656250] \
                  ticks=10 elapsed=[70000..=2000000]us stack=[1..=16384]"
             );
-            assert_eq!(scenario.lines[22], "BISMUTH KERNEL OK");
+            // Then the walk of the PCI buses: the MCFG's one entry, the five
+            // functions of QEMU's machine, and the walk's line, its frames in
+            // use held to the leak test's: the I/O controller's and the
+            // HPET's pages share the local controller's last-level table,
+            // and bus 0 after them still fits in it.
+            assert_eq!(
+                scenario.lines[22],
+                "BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff"
+            );
+            for (line, function) in scenario.lines[23..28].iter().zip(DEFAULT_FUNCTIONS) {
+                assert_eq!(*line, format!("BISMUTH KERNEL PCI {function}"));
+            }
+            assert_eq!(
+                scenario.lines[28],
+                "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 \
+                 frames=0 in-use=[=inuse+4] stack=[1..=32768]"
+            );
+            assert_eq!(scenario.lines[29], "BISMUTH KERNEL OK");
             assert_eq!(scenario.exit_code, 65);
         }
         // The boot with memory above 4 GiB: other figures, the same lines.
@@ -3629,7 +3872,7 @@ mod tests {
             &LARGE,
         );
         assert_eq!(large.memory, "5G");
-        assert_eq!(large.lines.len(), 23);
+        assert_eq!(large.lines.len(), 30);
         assert!(large.lines[4].contains(
             "reach=[reach:7168..=7168]MiB blocks=[blocks:2560..=2560] tables=[tables:6..=6]"
         ));
@@ -3646,14 +3889,15 @@ mod tests {
              bitmap=[hex]"
         );
         for at in [
-            1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+            1, 2, 3, 5, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+            28, 29,
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
         // Two processors: the same lines but the count, and QEMU told so.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
-        assert_eq!(processors.lines.len(), 23);
+        assert_eq!(processors.lines.len(), 30);
         assert_eq!(
             processors.lines[12],
             all[0].lines[12].replacen("processors=1", "processors=2", 1)
@@ -3761,7 +4005,11 @@ mod tests {
             no_hpet.lines[21],
             normal.lines[21].replacen("clock=hpet", "clock=pit", 1)
         );
-        assert_eq!(no_hpet.lines[22], "BISMUTH KERNEL OK");
+        // Then the walk of the PCI buses and the last line, as on the
+        // normal boot: the HPET left out does not move bus 0 out of the
+        // first last-level table.
+        assert_eq!(no_hpet.lines[22..], normal.lines[22..]);
+        assert_eq!(no_hpet.lines[29], "BISMUTH KERNEL OK");
         assert_eq!(no_hpet.exit_code, 65);
         // Without any clock: up to the I/O controller, then the error.
         let no_clock = no_clock_scenario(&kernel).expect("scenario");
@@ -3858,6 +4106,210 @@ mod tests {
         assert!(super::line_matches(
             line,
             "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
+        ));
+    }
+
+    #[test]
+    fn the_pci_scenarios_add_their_devices_and_expect_their_functions() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let all = pci_scenarios(&kernel).expect("scenarios");
+        let names: Vec<_> = all.iter().map(|s| s.name).collect();
+        assert_eq!(names, ["pci-devices", "pci-bridge", "pci-host-bridge"]);
+        let (devices, bridge, host) = (&all[0], &all[1], &all[2]);
+        assert_eq!(
+            devices.devices,
+            [
+                "-device",
+                "qemu-xhci,addr=0x4",
+                "-drive",
+                "if=none,id=nv0,format=raw,file=target/boot-scenarios/pci-devices.img",
+                "-device",
+                "nvme,serial=bismuth0,drive=nv0,addr=0x5",
+            ]
+        );
+        assert_eq!(
+            devices.image.as_deref(),
+            Some("target/boot-scenarios/pci-devices.img")
+        );
+        assert!(bridge.image.is_none() && normal.devices.is_empty());
+        // The same boot up to the walk, and to its end.
+        for scenario in &all {
+            assert_eq!(
+                scenario.lines[..23],
+                normal.lines[..23],
+                "{}",
+                scenario.name
+            );
+            assert_eq!(scenario.lines.last(), normal.lines.last());
+            assert_eq!(scenario.exit_code, 65);
+        }
+        // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
+        // the NVMe controller (01, 08, 02) among the machine's own five.
+        assert_eq!(devices.lines.len(), 32);
+        assert!(
+            devices.lines[25].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
+        );
+        assert!(
+            devices.lines[26].contains(" 0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 ")
+        );
+        assert_eq!(
+            devices.lines[30],
+            "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=7 skipped=0 hosts=0 frames=0 \
+             in-use=[=inuse+4] stack=[1..=32768]"
+        );
+        // Behind the root port and the bridge behind it, buses 1 and 2, and
+        // one more table frame, in use after the walk.
+        assert_eq!(bridge.lines.len(), 33);
+        assert!(bridge.lines[25].contains(" 0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=01 subordinate=02 "));
+        assert!(bridge.lines[29].contains(" 0000:01:00.0 vendor=0x1b36 device=0x000e class=0x060400 header=0x01 secondary=02 subordinate=02 "));
+        assert!(
+            bridge.lines[30].contains(" 0000:02:01.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
+        );
+        assert_eq!(
+            bridge.lines[31],
+            "BISMUTH KERNEL PCI WALK entries=1 buses=3 functions=8 skipped=0 hosts=0 frames=1 \
+             in-use=[=inuse+5] stack=[1..=32768]"
+        );
+        // The second host bridge in slot 9 and its line, among the machine's
+        // own five; its buses not walked; an image of its own for its NVMe
+        // controller.
+        assert_eq!(
+            host.devices,
+            [
+                "-device",
+                "pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9",
+                "-device",
+                "pcie-root-port,id=rpx,bus=pxb1,chassis=5",
+                "-drive",
+                "if=none,id=nv1,format=raw,file=target/boot-scenarios/pci-host-bridge.img",
+                "-device",
+                "nvme,serial=bismuth1,drive=nv1,bus=rpx",
+            ]
+        );
+        assert_eq!(
+            host.image.as_deref(),
+            Some("target/boot-scenarios/pci-host-bridge.img")
+        );
+        assert_eq!(host.lines.len(), 32);
+        assert_eq!(
+            host.lines[25],
+            "BISMUTH KERNEL PCI 0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 \
+             header=0x00"
+        );
+        assert_eq!(
+            host.lines[26],
+            "BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots \
+             are not walked"
+        );
+        assert_eq!(
+            host.lines[30],
+            "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=6 skipped=0 hosts=1 frames=0 \
+             in-use=[=inuse+4] stack=[1..=32768]"
+        );
+    }
+
+    #[test]
+    fn the_function_lines_hold_identity_exactly_and_addresses_as_any() {
+        // What the default machine printed, as another firmware build might
+        // place its address registers: every address moved.
+        let printed = [
+            "0000:00:00.0 vendor=0x8086 device=0x29c0 class=0x060000 header=0x00",
+            "0000:00:01.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 \
+             bar0=m32p:0xc0000000 bar2=m32:0xc1011000",
+            "0000:00:1f.0 vendor=0x8086 device=0x2918 class=0x060100 header=0x80",
+            "0000:00:1f.2 vendor=0x8086 device=0x2922 class=0x010601 header=0x80 \
+             bar4=io:0xc040 bar5=m32:0xc1010000",
+            "0000:00:1f.3 vendor=0x8086 device=0x2930 class=0x0c0500 header=0x80 bar4=io:0xc000",
+        ];
+        for (expected, printed) in DEFAULT_FUNCTIONS.iter().zip(printed) {
+            assert!(super::line_matches(expected, printed), "{printed}");
+        }
+        // But not another function, kind of register or set of registers.
+        for (at, wrong) in [
+            (
+                0,
+                "0000:00:00.0 vendor=0x8086 device=0x29c1 class=0x060000 header=0x00",
+            ),
+            (
+                0,
+                "0000:00:00.0 vendor=0x8086 device=0x29c0 class=0x060000 header=0x80",
+            ),
+            (
+                1,
+                "0000:00:02.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 \
+                 bar0=m32p:0x80000000 bar2=m32:0x81011000",
+            ),
+            (
+                1,
+                "0000:00:01.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 \
+                 bar0=m32:0x80000000 bar2=m32:0x81011000",
+            ),
+            (
+                1,
+                "0000:00:01.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 \
+                 bar0=m32p:0x80000000 bar2=m64:0x81011000",
+            ),
+            (
+                1,
+                "0000:00:01.0 vendor=0x1234 device=0x1111 class=0x030000 header=0x00 \
+                 bar0=m32p:0x80000000",
+            ),
+            (
+                3,
+                "0000:00:1f.2 vendor=0x8086 device=0x2922 class=0x010601 header=0x80 \
+                 bar4=m32:0x6040 bar5=m32:0x81010000",
+            ),
+            (
+                4,
+                "0000:00:1f.3 vendor=0x8086 device=0x2930 class=0x0c0500 header=0x80 \
+                 bar4=io:0x6000 bar5=io:0x7000",
+            ),
+        ] {
+            assert!(
+                !super::line_matches(DEFAULT_FUNCTIONS[at], wrong),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_walks_line_holds_its_frames_to_the_frames_line() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let bridge = &pci_scenarios(&kernel).expect("scenarios")[1];
+        // What 256 MiB boots printed: the boot stage's usable pages, the
+        // frames line and the walk's.
+        let left = "BISMUTH FIRMWARE LEFT descriptors=103 usable=52561 bs=0";
+        let frames = "BISMUTH KERNEL FRAMES covered=64838 held=160 usable=52401 free=52396 \
+                      in-use=5 bitmap=0x0000000000100000";
+        let walk = "BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 \
+                    frames=0 in-use=9 stack=15448";
+        let seen = |expected: &[String], walk: &str| {
+            let printed = format!("{left}\n{frames}\n{walk}\n");
+            let lines = [6, 13, expected.len() - 2].map(|at| expected[at].clone());
+            super::seen_lines(&lines, &printed).is_ok()
+        };
+        assert!(seen(&normal.lines, walk));
+        for wrong in [
+            walk.replace("in-use=9", "in-use=10"),
+            walk.replace("in-use=9", "in-use=5"),
+            walk.replace("functions=5", "functions=6"),
+            walk.replace("buses=1", "buses=2"),
+            walk.replace("frames=0", "frames=1"),
+            walk.replace("skipped=0", "skipped=1"),
+            walk.replace("hosts=0", "hosts=1"),
+            walk.replace("stack=15448", "stack=32769"),
+            walk.replace("stack=15448", "stack=0"),
+        ] {
+            assert!(!seen(&normal.lines, &wrong), "{wrong}");
+        }
+        let bridged = "BISMUTH KERNEL PCI WALK entries=1 buses=3 functions=8 skipped=0 hosts=0 \
+                       frames=1 in-use=10 stack=15448";
+        assert!(seen(&bridge.lines, bridged));
+        assert!(!seen(
+            &bridge.lines,
+            &bridged.replace("in-use=10", "in-use=9")
         ));
     }
 
@@ -4298,15 +4750,15 @@ LEFT u=42
         for (scenario, (name, start, rip, cr2)) in all.iter().zip(expected) {
             assert_eq!(scenario.name, name);
             assert_eq!(scenario.exit_code, 67, "{name}");
-            // The lines of a normal boot up to the leak test's line, after
-            // the switch to the kernel's own table and the device mapping,
-            // on the fault's machine.
+            // The lines of a normal boot up to the walk of the PCI buses,
+            // after the switch to the kernel's own table, the device mapping,
+            // the leak test and the timer, on the fault's machine.
             let (boot, memory) = if name == "fault-read-hole" {
                 (&large, "5G")
             } else {
                 (normal, "256M")
             };
-            assert_eq!(scenario.lines[..], boot.lines[..22], "{name}");
+            assert_eq!(scenario.lines[..], boot.lines[..29], "{name}");
             assert!(scenario.lines[16].starts_with("BISMUTH KERNEL LEAK TEST "));
             assert_eq!(scenario.memory, memory, "{name}");
             assert_eq!(scenario.absent, ["BISMUTH KERNEL OK"], "{name}");

@@ -10,9 +10,9 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-nine scenarios, below |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Forty-two scenarios, below |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
-| Mutation testing | Tests that still pass when the code is broken | Nightly, and on changed code | Planned, once the kernel has unit tests |
+| Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
 | Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
 | Proofs | Core rules holding for every possible input | Every pull request that touches the core | Planned, with the memory manager |
@@ -38,13 +38,16 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are thirty-nine scenarios: a good boot, kernel files that are
+There are forty-two scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, five where the kernel cannot read the ACPI
+processors and room for four, three with devices added to the machine (an
+NVMe and a USB controller; a USB controller behind a bridge behind a
+root port; a second host bridge with a root port and an NVMe controller
+on the buses it roots), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
@@ -73,19 +76,40 @@ single measurement of then, the highest once past the 5% and failing
 that run under load; 0.12% below to 0.13% above over 210 loaded boots
 with its measurements now; ten ticks from 97 to 159 ms, every
 comparison of the clocks agreeing on its first attempt;
-`docs/kernel.md`, "Calibrating the timer"). `docs/boot.md`, "How it is
+`docs/kernel.md`, "Calibrating the timer"), then the lines of its walk
+of the PCI buses, one per function QEMU's monitor lists for the machine,
+with the frames the buses' mappings took held to the tracker's counts
+too. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
 fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)
 on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
+
+**What the expected lines depend on.** Most expected lines hold what
+the boot test controls: the kernel file, the memory, the processors and
+the devices it adds. Two things it does not control shape the PCI lines.
+Which functions the machine has, where they are, their IDs, classes,
+header types and which address registers each has, of what kind, come
+from QEMU's machine type, `q35`, and its version (the boot test was
+written against QEMU 11.1.0); those are expected exactly, and a QEMU
+that changes its machine's devices fails them. The addresses in the
+address registers are placed by the firmware, so another firmware build,
+or another processor address width that makes it place 64-bit windows
+elsewhere, moves them; those are expected as any address (`[hex]`), in
+every function line of every scenario. None of the registers listed is
+at an address the machine fixes. The MCFG entry's base and buses on the
+`ECAM` line are what the firmware wrote into the table and are still
+expected exactly (`0xe0000000`, buses 00 to ff, which QEMU's firmware
+has used for this machine); a firmware that moves its window fails that
+line, and only that line, in each scenario that walks.
 
 Exit code 65 means the kernel ran and printed its line, 67 that it
 panicked, refused its entry state or the hand-off structure, found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
 the local interrupt controller, failed its leak test, could not set up
-its interrupt controllers, measure its timer or get its ticks, or reported a
-fault; 35 means the boot stage reported a failure. All come from the
+its interrupt controllers, measure its timer or get its ticks, could not
+walk the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
@@ -103,6 +127,226 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## Mutation testing
+
+A test that passes proves little until it has been seen to fail. `cargo
+xtask mutate` breaks the code in one small way, builds it, runs the tests,
+puts the code back, and does the same for the next change, then reports
+each change no test noticed. The implementer runs it on the code it wrote
+and the verifier on the code it checks, in place of breaking the code by
+hand or with a script of their own, for every change it can make; the
+changes it cannot make (see "What it cannot do") are still made by hand.
+
+```sh
+cargo xtask mutate --package bismuth-timers               # a library's own tests
+cargo xtask mutate --file gpt/src/lib.rs --lines 400-460  # only the new lines
+cargo xtask mutate --file kernel/src/physical.rs          # tested through xtask
+cargo xtask mutate --package bismuth-gpt --only compare,guard --limit 30 --seed 4
+cargo xtask mutate --package bismuth-gpt --list           # what it would change
+```
+
+`--package` takes a package's source files: those its crate roots reach
+through `mod` declarations, without `#[cfg(test)]` modules, `tests.rs`
+files and anything in a `tests` folder; `--file` takes one of them. The
+tests are `cargo test --package <its package>`, except for a file of the
+boot stage or the kernel that `xtask` compiles in as a test module (see the
+top of `xtask/src/main.rs`): those run as `--package xtask <module>`, for
+example `--package xtask kernel_physical`. `--test "<arguments>"` gives
+other arguments for `cargo test`. `--only` and `--lines` narrow the
+changes; `--limit` with an optional `--seed` (1 if not given) takes a
+sample, the same one every time for the same arguments. `--timeout` bounds
+one test run in seconds; by default the limit is five times the unchanged
+run's time, and at least 10 seconds. `--stop-at-first-failure` takes the
+fast path described under "When a change counts as noticed". `--list`
+prints the changes and runs nothing.
+
+### The changes
+
+| Kind | What it does | What it leaves alone |
+|---|---|---|
+| `compare` | `<` and `<=`, `>` and `>=`, `==` and `!=`, each for the other | `<` and `>` around generic arguments (`Vec<u8>`, `::<T>`, `fn f<T>`), `->`, `=>` |
+| `arith` | `+` and `-`, `*` and `/`, `+=` and `-=`, `*=` and `/=` | A sign (`-x`), a dereference (`*p`), `*const` |
+| `method` | `checked_`, `wrapping_` and `saturating_`: `add` and `sub`, `mul` and `div` | Other methods, and a function of that name not called as a method or path |
+| `logic` | `&&` and `\|\|` | `&&x` (a reference to a reference), `\|\| x` (a closure) |
+| `bool` | `true` and `false` | |
+| `not` | A `!` that negates (logical or bitwise) removed | `!=`, a macro's `!`, `-> !` |
+| `int` | An integer literal: 0 made 1, any other made one more and one less, in its own base and digits | Array lengths and repeat counts (`[u8; 4]`, `[0; 4]`'s 4), tuple fields (`t.0`), generic arguments, attributes, floats |
+| `shift` | `<<` and `>>`, `<<=` and `>>=` | `>>` closing two generic argument lists |
+| `guard` | `if <condition> { return ...; }` removed, when the block is that one statement, there is no `else` and the condition has no `?` | `else if`, a block of several statements, an `if` used as a value |
+| `return` | `return Err(...);` or `return None;` removed, as a statement | One that is the whole of a guard (that is `guard`), one in a match arm (`=> return Err(...)`) |
+
+It never changes `&`, `|`, `^` or `%`, nor their assignment forms, and
+`%` is not swapped with `/` or `*`.
+
+Nowhere does it change comments, doc comments, strings and characters in
+any form, attributes, an item or statement under `#[test]` or under a
+`cfg` whose condition requires `test`, a `const` assertion (`const _: () =
+...`, `const X: () = ...`, a `const { ... }` block), `macro_rules!`
+definitions, or the type-only parts of the code: function signatures,
+`impl` and `trait` headers, `where` clauses, `struct`, `enum` and `union`
+items, `type` aliases and `use` declarations. A condition requires `test`
+when it is `test` or `all(...)` with such a condition among its own:
+`#[cfg(test)]`, `#[cfg(all(test, feature = "x"))]`. Code under
+`#[cfg(any(test, ...))]` or `#[cfg(not(test))]` is built outside the tests
+too, so it is changed. A test-only block statement, `#[cfg(test)] { ... }`,
+hides that block only.
+
+It reads the source with a scanner of its own, not a parser, so a `<` after
+a name that looks like a type (a capital and a small letter, a single
+capital, a primitive type) is taken as generic: in `Kind::A < x`, and in
+`N < x` where `N` is a const generic parameter, the comparison is wrongly
+left alone (`x < N` is changed), and a guess the other way makes a change
+that does not build, which costs only time. A comparison right after a
+block is left alone too: `unsafe { a } < b`, `if c { 1 } else { 2 } < 3`.
+
+### Where it works, and what that costs
+
+It never writes in the working tree. It keeps a copy of the repository in
+`target/mutate/repo` that holds exactly the files git sees (tracked, and
+untracked but not ignored), so an uncommitted change is tested as it is;
+each run first refreshes it, writing only the files that differ and
+removing those git no longer sees. The copy is a git repository of its
+own, since some of `xtask`'s tests list the files with git. It builds in
+the copy's own `target` folder, so the caller's build is not disturbed.
+
+What keeps it out of the working tree is checked on the real paths, not
+their text. It makes each folder from `target` down to the copy itself and
+refuses to start if one of them is a link; it then resolves the copy's real
+place and refuses it unless it lies inside the real `target` folder and is
+neither the repository nor a folder that holds it, nor anywhere in the
+repository outside its `target` folder (so `target` may itself be a link to
+another disk, but not to a folder of the repository). Inside the copy it
+refuses to write, remove or list through a link: every folder on a file's
+way and the file itself must be real, and `target/mutate/repo/target` and
+`.git` must not be links. A path with `..` in it is refused. A link is a
+symbolic link, and on Windows also a junction or any other reparse point
+(read from the file's attributes, without following it); on Linux and
+macOS a symbolic link. A bind mount on Linux is not a link and is not
+detected. Remove a link it names and run again.
+
+The first run builds the packages the tests need from nothing (on the
+development machine about 1 s for `bismuth-timers` and 4 s for `xtask`);
+later runs rebuild only what changed.
+
+One run at a time per checkout: a run takes the lock `target/mutate/lock`
+(created only if it does not exist, naming the run's process, its start
+and the test program it is running) and removes it at the end. A second
+run stops at once with `mutate: not started: another run, process <id>
+..., holds .../lock` and exit code 2. A lock left by a run that was killed
+is found to name a process no longer running (by `tasklist` on Windows
+and `/proc` on Linux, checking the program's name too, so a reused
+process id is not mistaken for the run; by `kill -0` on any other Unix,
+which gives no name, so there a reused process id is taken for the run
+or the test program: the lock then looks held, or the wrong process
+would be stopped, and the command is not meant to be used there until
+that is closed), and the next run says
+`mutate: taking over ..., left by process <id>, which is no longer running`
+and goes on.
+
+Each change is written in the copy, built with `cargo test --no-run`,
+which rebuilds only the changed package and what depends on it, and its
+test programs run directly, one after another, each to its end. Before any
+change it runs the tests unchanged, and stops if they fail or do not
+build; it then times one rebuild and says how many changes there are and
+about how long they will take.
+
+Running every test to its end is what makes the verdicts true, and it
+costs: on `bismuth-timers`, whose slowest test takes about 2.5 s, a change
+took 3.2 s on average in the default mode (34 min 15 s for all 643)
+against 1.3 s with `--stop-at-first-failure` (14 min; running the
+failed test alone to confirm it adds about 0.5 s to an early stop), and the two
+gave the same verdict for every change. On a package with a slow test, narrow the run: `--lines` to the lines that
+changed, `--only` to the kinds that matter there, or `--limit` for a
+sample; on a library whose tests are pure (they leave no file or other
+state behind) the fast path is safe to use.
+
+A run stopped at any point, by Ctrl-C or by killing it, leaves the working
+tree as it was; the copy may be left holding one change, and the next run's
+refresh puts it back. Without `unsafe` the tool cannot tie the lives of
+the processes it starts to its own, so a hard kill of the tool can leave
+its test program, and what that started, running until the next run or
+until it is stopped by hand: the next run finds the program named in the
+lock it left and, if it still runs, says `the test program that run
+started, process <id> (...), is still running: stopping it and every
+process it started`. A `cargo` build it started ends on its own. A test
+run past its limit is killed with every process it started (`taskkill /T`
+on Windows; on Linux and macOS each descendant found with `pgrep -P`).
+
+### When a change counts as noticed
+
+By default a change counts as noticed only when a test program ran to its
+end and exited with a failure status. The name in `noticed by <test>` is
+the first test its output named as failed (`test <name> ... FAILED`), read
+only to name it: a test that prints such a line itself and passes does not
+make a change noticed.
+
+`--stop-at-first-failure` is faster and less certain. It kills a test
+program as soon as its output names a failed test, then runs that test
+alone (`--exact`) to its end and counts the change as noticed only if it
+fails again; the report line then ends `(fast path: stopped there, then
+failed alone)`. If the test passes alone, the whole program runs again to
+its end and its status counts. It kills tests mid-way, so a test that
+leaves a file, a lock or other state behind when stopped can make a later
+test fail, alone or not, and a change no test notices can be reported as
+noticed: do not use it with such tests. The next run's refresh removes the
+files such a test left in the copy.
+
+### Reading the report
+
+Each change gets one line as it finishes, with the file, the line, the
+kind, the line before and after, and one of:
+
+- `noticed by <test>`: a test program ran to its end and failed (with
+  `--stop-at-first-failure`, possibly `noticed by <test> (fast path: ...)`);
+- `NOT NOTICED`: every test program ran to its end and passed;
+- `did not build: <the first error line>`: the change does not compile, so
+  it says nothing about the tests, and is not counted as noticed;
+- `timed out`: the tests ran past the limit, as when a loop no longer ends.
+
+A change that does not build may also mean the copy itself no longer
+builds, as with a build script that breaks: then every later change would
+read `did not build` too. So after two changes in a row that do not build,
+and once at the end if any did not, it builds the copy unchanged; if that
+fails it stops with `mutate: stopped: the copy no longer builds with the
+code unchanged, after <n> of <m> mutations ...` and the first lines of the
+build's error.
+
+The end has the counts, with the changes that did not build counted as not
+tested, and the changes no test noticed as a list to paste into a pull
+request. A change not noticed is a gap in the tests or a change that makes
+no difference (an equivalent mutant: `a > b` and `a >= b` choosing the
+larger of two numbers); say which, and test the gaps. A `noticed by <test>`
+where that test does not run the changed code deserves a second look: it
+can be a test that fails for a reason of its own.
+
+The exit codes:
+
+- 0: the run completed, whatever the counts, or `--list` listed;
+- 1: the tests fail or do not build with the code unchanged, the copy
+  stopped building unchanged during the run, or any other error, such as a
+  file it cannot read, git failing, or a copy refused for a link;
+- 2: a mistake in the arguments, or another run holds the lock.
+
+### What it cannot do
+
+- It sees only the changes above, one at a time. It does not drop one
+  condition of several (`a && b` to `a`), delete statements in general,
+  remove a call or a `match` arm, narrow a range (`mbr` to `mbr[..510]`),
+  swap arguments, change `&`, `|`, `^` or `%`, or change a value a test
+  reads from a file. Those are still made by hand, in a scratch copy and
+  never in the working tree. A gap it cannot express is still a gap: on
+  `bismuth-gpt` it did not find three of the four gaps its verifier found
+  by hand for this reason.
+- It runs the unit and integration test programs, not documentation tests.
+- A change in code that no test build compiles, such as `#[cfg(not(test))]`
+  code, is never tested, so it always comes back as not noticed.
+- It is not a step of `cargo xtask check` and the CI workflow does not run
+  it: one package takes several minutes (`bismuth-timers` has 643
+  changes), and more on a slower or busier machine, too long for every
+  pull request.
+- A boot scenario cannot be the test: the tests must be `cargo test`
+  programs.
 
 ## The font's stored rendering
 

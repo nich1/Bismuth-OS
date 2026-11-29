@@ -23,4 +23,5 @@ bismuth-acpi = { path = "../acpi" }
 bismuth-apic = { path = "../apic" }
 bismuth-descriptors = { path = "../descriptors" }
 bismuth-frames = { path = "../frames" }
+bismuth-pci = { path = "../pci" }
 bismuth-timers = { path = "../timers" }

@@ -27,6 +27,9 @@ bismuth-apic = { path = "../apic" }
 # The HPET's and the interval timer's values and the rate arithmetic, for
 # calibrating the local timer.
 bismuth-timers = { path = "../timers" }
+# The MCFG and the configuration header, for the kernel's walk of the PCI
+# buses.
+bismuth-pci = { path = "../pci" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only

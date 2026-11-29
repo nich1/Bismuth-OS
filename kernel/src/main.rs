@@ -11,7 +11,9 @@
 //! memory, switches to an address table of its own and maps the local
 //! interrupt controller into its device area, runs its leak test, sets up
 //! the interrupt controllers, calibrates its timer and takes ten timer
-//! interrupts, then one more line on the serial port, and stops.
+//! interrupts, finds the MCFG among the ACPI tables and walks the PCI
+//! buses it describes, printing a line for each function found, then one
+//! more line on the serial port, and stops.
 
 #![no_std]
 #![no_main]
@@ -21,11 +23,13 @@ mod controllers;
 mod cpu;
 mod deliberate;
 mod device;
+mod ecam;
 mod entry;
 mod fault;
 mod frames;
 mod handoff;
 mod load;
+mod pci;
 mod physical;
 mod port;
 mod proof;
@@ -205,6 +209,11 @@ extern "sysv64" fn kernel_main(handoff: u64, stack_pointer: u64, flags: u64) -> 
         &tables,
         &serial,
     );
+    // The PCI buses, once the leak test has its counts and the timer has
+    // ticked: the buses walked are mapped into the device area after the
+    // interrupt controllers' and the HPET's pages, and their table frames
+    // counted.
+    ecam::walk_buses(&mut memory, root, &mut devices, &read, &physical, &serial);
     deliberate::make_if_asked(&deliberate::Targets {
         physical: &physical,
         frame,

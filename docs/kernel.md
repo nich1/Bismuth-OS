@@ -11,8 +11,9 @@ how it tracks its free memory and tests that for leaks, how it moves onto
 an address table of its own, what lies where in its half of the address
 range, how it maps device memory, who owns which interrupt vector, how it
 programs the interrupt controllers, calibrates the local timer and takes
-its first interrupts, the path an interrupt that returns takes, and what
-the fault scenarios in the boot test show.
+its first interrupts, the path an interrupt that returns takes, how it
+finds the devices on the PCI buses, and what the fault scenarios in the
+boot test show.
 
 ## The three tables
 
@@ -319,9 +320,11 @@ has no red zone, interrupts are off, and the non-maskable interrupt and
 the machine check have stacks of their own. The figure includes the
 frame of `kernel_main` itself, so it grows with that function's locals
 as well as with the proof: in the debug kernel the boot test runs it is
-11,696 bytes (11,520 before the ACPI reading kept the MADT and the HPET
-table for the interrupt controllers, 10,720 before the ACPI reading
-added its locals to
+11,888 bytes (11,696 with the timer and not the PCI walk, 11,712 with
+the walk and not the timer; 11,520 before both the ACPI reading kept the
+MADT and the HPET table for the interrupt controllers and the kernel's
+lines grew from 160 to 256 bytes for the PCI walk's, two of which are in
+that frame; 10,720 before the ACPI reading added its locals to
 `kernel_main`, 11,280 before the free memory it keeps there, below,
 11,424 before the switch to its own table and the device mapping, whose
 results it keeps there too);
@@ -775,8 +778,10 @@ block and the copy of the regions are reached through the map with
 switch keeps entry 256, and with it every address of the map, exactly
 where it was: one of the 35 addresses compared is the block's. The
 device mapping comes next, under the new table, then the leak test, so
-its counts include the table frames, then the deliberate faults, so they
-run on the kernel's own table.
+its counts include the table frames, then the interrupt controllers and
+the timer, then the walk of the PCI buses (below), then the deliberate
+faults, so they run on the kernel's own
+table.
 
 **The kernel's tables in memory.** The `paging` library asks for a table
 as `&mut [u64; 512]`. `physical::OwnTables` gives it frames from the
@@ -961,7 +966,10 @@ the deliberate faults: after the leak test so that line keeps its
 counts (the new mappings take no table frame under QEMU anyway: they
 land in the device area's first last-level table), and before the faults
 so every fault scenario is taken with the controllers set up, and one,
-`fault-interrupts-on`, with the timer running. Interrupts stay off
+`fault-interrupts-on`, with the timer running. The walk of the PCI buses
+(below) comes between it and the faults, so it too runs with the
+controllers set up, and in the `fault-interrupts-on` kernel with the
+timer running. Interrupts stay off
 (`RFLAGS.IF` clear, as the boot stage left it) until the ticks, so no
 maskable interrupt can arrive before every controller is set. The reads
 and writes are in `kernel/src/controllers.rs`; what to write, in what
@@ -1291,7 +1299,7 @@ stack's top, so it includes `kernel_main`'s and `start_timer`'s frames).
 It grew from 6,720 to about 8,930 bytes with the register tests, whose
 arrays and `hlt` interrupt frame sit on it, and to 9,632 with the
 calibration's several measurements (`calibrate_and_tick` keeps them for
-`timing::settle`).
+`timing::settle`), and to 10,400 once the PCI walk joined the kernel.
 
 **Every wait is bounded.** Each is a counted loop that reads the
 reference clock every turn, at most `timing::turn_limit` turns: the
@@ -1437,9 +1445,11 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 9,632 to 9,664 bytes from the stack's top over
-the boot test's scenarios (6,720 before the register tests; 8,928 to
-9,056 while the calibration took one measurement), includes it,
+on the `TIMER` line, from 10,400 to 10,432 bytes from the stack's top
+over the boot test's scenarios (9,632 to 9,664 before the PCI walk's
+step joined the kernel, whose lines grew the kernel's line type from 160
+to 256 bytes; 6,720 before the register tests; 8,928 to 9,056 while the
+calibration took one measurement), includes it,
 and the boot test holds it to 16 KiB.
 
 **A fault inside the handler, or with interrupts on.** A fault is
@@ -1448,13 +1458,313 @@ same stack; with interrupts on the report is the same as with them off,
 since the fault stubs do not depend on `RFLAGS.IF` and their gates turn
 interrupts off on the way in. The `fault-interrupts-on` scenario shows
 it: its kernel leaves the timer running and interrupts on after the
-`TIMER` line, waits for one more tick (a counted loop; without one it
+`TIMER` line, so its walk of the PCI buses runs with ticks arriving,
+then waits for one more tick (a counted loop; without one it
 makes no fault and the kernel's normal end fails the test) and runs
 `ud2`, and must report `vector=6 #UD` with `RIP` in its code. A fault
 inside `interrupt` itself would be reported with its `RIP` there; no
 scenario makes one. A non-maskable interrupt still goes to its own
 stack's fault report, so returning from one with `iretq` (which would let
 another in over its frame) does not arise.
+
+## The PCI buses
+
+Once its timer has ticked, the kernel finds the devices on the
+PCI buses and prints one line for each function it finds. It only reads:
+it sizes no address register (that needs writes, and belongs with the
+first driver), enables nothing and writes no register, the command
+register included. What is walked, what is checked and what the lines
+say is decided in `kernel/src/pci.rs`, which has no hardware code and is
+tested through `xtask`; `kernel/src/ecam.rs` gives it the mappings and
+the reads, and `kernel_main` calls it once, after the leak test and the
+interrupt controllers and timer (`start_timer`), and before the
+deliberate faults. Every byte of the MCFG and of the headers
+is decoded by the `bismuth-pci` library.
+
+**Configuration space.** Each function of a PCI device has 256 bytes of
+registers, the first 64 the *header* (PCI Local Bus Specification 3.0,
+"Configuration Space Organization"), 4 KiB on PCI Express. The enhanced
+configuration access mechanism, ECAM (PCI Express Base Specification,
+"PCI Express Enhanced Configuration Access Mechanism (ECAM)"), puts all
+of it in memory: function *f* of device *d* on bus *b* is at the
+window's base plus *b* in bits 27:20, *d* in bits 19:15 and *f* in bits
+14:12. A bus is 32 devices of 8 functions, 1 MiB; a segment's 256 buses
+256 MiB. The window is given by the ACPI table MCFG (PCI Firmware
+Specification 3.0, "MCFG Table Description"): one 16-byte entry per
+range of buses, with the base address, the segment group, and the first
+and last bus. The base is bus 0's even when the entry starts at a later
+bus.
+
+**Finding the MCFG.** `acpi::find` reads the root pointer and the table
+of tables again, as `acpi::read_tables` does (the same checked reads: only ACPI
+memory inside the reach), then each listed table's header until one has
+the signature `MCFG`, and lends that table whole, exactly its stated
+length; a listed table that may not be read before it stops the search.
+QEMU's is the fourth table the XSDT lists, after the FACP, the MADT and
+the HPET, at `0xf776000` in the capture `acpi/tests/data/qemu-q35.md`
+describes, on which `acpi::find` is tested. No MCFG is not an error: the kernel prints
+`BISMUTH KERNEL PCI NO MCFG`, then the walk's line with nothing walked,
+and carries on. The library checks the table (its checksum, its
+signature, a whole number of entries) and the kernel prints a line for
+each entry before walking any:
+
+`BISMUTH KERNEL PCI ECAM segment=0000 base=0xe0000000 buses=00-ff`
+
+**What is mapped.** Configuration space is device memory, so it is
+mapped with `device::map`, uncached. A whole window can be 256 MiB,
+256 MiB of the device area for good and its table frames: mapped
+straight after the pages mapped before it (on QEMU's machine the local
+interrupt controller's, the I/O interrupt controller's and the HPET's,
+one each), 128 last-level tables (one per 2 MiB; the first 2 MiB's table
+is the local controller's) and no directory, as the test of `pci::table_frames` counts; at most 129
+last-level tables and two directories wherever it starts. QEMU's machine
+has one bus in use. So the kernel maps one bus at a time, 1 MiB, 256
+pages, and only the buses it walks. Each entry's whole window is
+first held to `space::plan`'s rules without mapping anything (not in or
+beside memory the map covers, not past 2^52, fitting the device area),
+so a bad entry is refused before any of it is mapped; each bus is then
+mapped with the same checks and every one of its pages looked up again
+from CR3, uncached, writable, not executable, as for the local interrupt
+controller. The device area never gives addresses back, so a walk takes
+1 MiB of it per bus walked for as long as the kernel runs: 1 MiB on
+QEMU's default machine, 3 MiB in the `pci-bridge` scenario, at most
+256 MiB a segment. Its table frames: the device area is handed out
+upward from its start and nothing is mapped past the last mapping, so a
+mapping takes one last-level table for each 2 MiB, one directory for
+each 1 GiB and one directory-pointer table for each 512 GiB it touches
+that the mappings before it did not (`pci::table_frames`, tested against
+the `paging` library's own count). The three pages mapped before the
+walk on QEMU's machine (two without an HPET) leave the device area's
+first last-level table with 509 pages free; bus 0's 256 pages fit in it,
+so the walk of QEMU's machine takes no frame, and every second bus after
+needs one more: in the `pci-bridge` scenario bus 1's pages run from the
+first table into a second, which bus 2's share, one frame in all. The
+kernel checks that each bus's mapping took exactly the frames planned,
+and the walk's line gives them and the frames in use after it, which the
+boot test holds to the leak test's: the block, the four table frames
+before (the interrupt controllers' and the HPET's pages take none, being
+in the local controller's table), and these.
+
+**The walk.** For each entry in table order, the kernel first checks
+that its buses do not end before they start, that its window fits in 64
+bits and that it shares no bus with an earlier entry of the same
+segment (two entries that share only one bus, either way round, are
+refused; two that meet without sharing one are not). Then it walks its
+buses upward from its first bus, which is walked whatever else is
+found. For each bus it maps it, then reads function 0 of each of the 32
+devices. The first register, which holds the vendor ID, is read first:
+a vendor ID of `0xFFFF` is what a read of an absent function returns
+(PCI Local Bus Specification, "Device Identification"), so a function
+that answers all ones there is nothing there, not an error, and its
+other fifteen registers are not read. A function that is there is read
+whole, its 64-byte header, sixteen aligned 32-bit reads. On QEMU's
+default machine that is 114 reads (32 first registers of function 0,
+seven of functions 1 to 7 of device 0x1f, and fifteen more for each of
+the five functions found), where reading all sixteen of every function
+tried took 624. Functions 1 to 7 are read only when function 0's header
+type has the multi-function bit, bit 7 ("Header Type"). A function whose
+header type is 1 is a PCI-to-PCI bridge (PCI-to-PCI Bridge Architecture
+Specification 1.2, "Configuration Space Header Format": primary bus at
+0x18, secondary at 0x19, subordinate at 0x1A), whatever its class; its
+secondary bus is marked to be walked. A bus is walked only if it is the
+entry's first or a bridge found before named it as its secondary bus.
+The buses between a bridge's secondary and subordinate bus are reached
+through the bridges on its secondary bus, which name them in turn, not
+walked for themselves.
+
+**Other host bridges.** A bus no bridge names is not necessarily empty:
+a machine may have more than one host bridge, each the root of buses of
+its own inside the same MCFG entry. QEMU's `pxb-pcie` device is one: with
+`bus_nr=0x80` it appears on bus 0 as a host bridge (`1b36:000b`, class
+06 00) and roots bus 0x80, where a root port can lead to bus 0x81; no
+bridge on bus 0 names either bus. Which buses each host bridge roots is
+written in the firmware's ACPI namespace (each root bridge's `_BBN` and
+bus range), which the kernel cannot read yet. Until it can, the kernel
+does not walk those buses, and says so: for every host bridge (base
+class 06, subclass 00) on an entry's first bus after the first one
+there, it prints, after that function's own line,
+
+`BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`
+
+and counts it on the walk's line (`hosts=`). On some machines several
+functions on bus 0 have class 06 00 and root nothing; the line says
+which functions they are, not that buses were missed.
+
+Probing was tried and measured first, and is not in the kernel: mapping
+every bus of the entry the walk did not reach and reading the vendor ID
+of function 0 of each of its 32 devices (32 reads a bus), walking any
+bus where something answered as a further root. On QEMU's default
+machine, one 256-bus entry, that is 255 buses probed: 255 MiB more of
+the device area, never given back; 128 table frames (one per two buses);
+8,160 more reads; and, in the debug kernel under QEMU, about 65 seconds
+with every page of each bus looked up again, about 1.0 seconds with only
+each bus's first and last page looked up, and about 0.57 seconds with no
+lookup at all (2.2 ms a bus for the mapping itself, from the line before
+the walk to the walk's line, three boots each). That is more than a few
+hundred milliseconds even without the lookups, so the kernel names the
+other host bridges instead. A full 256-bus entry is the case QEMU's
+machine already is; an entry of fewer buses costs in proportion.
+
+**Why the walk cannot hang.** A bridge must name buses behind it inside
+its entry: its own bus below its secondary bus, the secondary bus at or
+below the subordinate one, and the subordinate one at or below the
+entry's last bus and the last bus of the bridge that leads to its own
+bus. Firmware numbers buses depth first, so a bridge's secondary bus is
+always above its own; a loop in the numbering breaks that and is not
+followed. Since every bus marked lies above the bus being walked, one
+pass upward over at most 256 buses walks each marked bus exactly once.
+The set of buses marked is 256 bits, with the last bus each may lead to,
+256 bytes; a bus named by two bridges is followed through the first
+only.
+
+**One odd function does not stop the walk.** A function the walk will
+not follow is printed with what could be read of it, its line as below
+and then ` skipped: ` and why; nothing behind it is walked, the walk
+carries on, and it is counted on the walk's line (`skipped=`). Five
+things make a function skipped, each tested on the development machine
+with the fake configuration space:
+
+- `the bridge's buses are not set up`: a bridge whose secondary and
+  subordinate buses are both 0, as firmware leaves a bridge it did not
+  configure;
+- `the bridge's buses are not behind it inside its entry`: its
+  secondary bus not above its own, its subordinate below its secondary,
+  or past the entry's last bus;
+- `the bridge's buses reach past its parent's last, <bb>`: its
+  subordinate bus past the last bus of the bridge that leads to its own
+  bus;
+- `an earlier bridge named its secondary bus`;
+- `a 64-bit address register in its last slot, <n>` (or `address
+  registers the reader refuses`): the reader refused its address
+  registers, which are then not listed.
+
+For example:
+
+`BISMUTH KERNEL PCI 0000:01:00.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=00 subordinate=00 skipped: the bridge's buses are not set up`
+
+QEMU's machines give none, and the boot test expects `skipped=0` on
+every one.
+
+**The lines.** One per function, as found:
+
+`BISMUTH KERNEL PCI 0000:00:1f.2 vendor=0x8086 device=0x2922 class=0x010601 header=0x80 bar4=io:0x6040 bar5=m32:0x81010000`
+
+- where it is, `segment:bus:device.function` in hexadecimal, the usual
+  notation;
+- the vendor and device IDs;
+- the class code: base class, subclass and programming interface,
+  `0x010601` here a SATA controller with the AHCI interface;
+- the header type register as read, `0x80` here: bits 6:0 its layout,
+  0 here, and bit 7 the multi-function bit. That bit means something in
+  function 0's register only, where it says the device has functions
+  other than 0, and that is the only place the walk reads it ("Header
+  Type"); in another function it is whatever the device puts there. On
+  QEMU's machine 1f.2 and 1f.3 read `0x80`, like their function 0, but a
+  device's function 3 has been seen reading `0x00` while its function 0
+  read `0x80`;
+- for a bridge, `secondary=<bb> subordinate=<bb>`;
+- each address register that reads as other than zero, as the firmware
+  left it (PCI Local Bus Specification, "Base Addresses"): `bar<n>=` its
+  slot, then `io`, `m32` or `m64`, with `p` for a prefetchable memory
+  register, or `mres1` or `mres3` for a memory one of a reserved width,
+  then its address. A 64-bit register takes the next slot as its high
+  half, so that slot is not listed. Registers are not sized, so the line
+  gives no sizes; a register that reads as zero is either not
+  implemented or not set up, and is not listed.
+
+Then one line for the walk:
+
+`BISMUTH KERNEL PCI WALK entries=1 buses=1 functions=5 skipped=0 hosts=0 frames=0 in-use=9 stack=15624`
+
+the entries walked, the buses mapped and read, the functions found and
+followed, the functions skipped, the other host bridges named, the
+table frames the buses took, the frames the tracker has in use after the
+walk, and how deep below the stack's top the search for the MCFG and
+the walk took the stack, measured as for the proof of the map. On QEMU's
+default machine the walk finds what its monitor lists (`info pci`): the
+host bridge (`0000:00:00.0`, `8086:29c0`), the display adapter
+(`00:01.0`, `1234:1111`), and the LPC bridge (`00:1f.0`, `8086:2918`)
+with its SATA (`00:1f.2`, `8086:2922`) and SMBus (`00:1f.3`,
+`8086:2930`) functions (`docs/boot.md`, "How it is tested", gives all
+five lines). The longest line the walk can make is 224 bytes: the 86
+every function's line starts with (prefix, place, IDs, class and header
+type) and six prefetchable memory registers of a reserved width, 23
+bytes each (` bar5=mres3p:0xfffffff0`); a bridge's line with its buses,
+two registers and the longest reason it is skipped is shorter, and so
+are the other lines. A test builds every combination of the longest form
+of each kind of register in each slot and finds that maximum; the
+kernel's lines hold 256 (`acpi::Line`).
+
+**The stack.** The walk keeps one function's 64-byte header and a few
+lines of 256 bytes, the 256-bit set of buses reached with the last bus
+each may lead to (256 bytes); no table of what was found is kept, each
+function is printed as it is read. The deepest part was the mapping of
+a bus: `Ecam::map_bus` held both the table builder's reader
+(`physical::OwnTables`) and the lookup's (`physical::Tables`), each with
+a 4 KiB buffer, about 9 KiB of frame, and called the builder's
+constructor, about 4 KiB more, from inside it. The two steps are now
+functions of their own, never inlined, so only one reader is on the
+stack at a time. The stack figure on the walk's line went from 19,080
+bytes (19,416 with the bus limits added) to 15,448 in the debug kernel
+on every scenario the boot test walks in, 15,464 in the
+`fault-read-hole` kernel (an earlier review measured 14,744 for the
+old code with the pages' lookups taken out, the lookup's reader with
+them); with the timer's step before the walk it is 15,624, and 15,640
+in the `fault-read-hole` kernel. It includes the frame of `kernel_main` and the
+mapping's own depth. The boot test allows up to 32,768, so a walk that
+grows much deeper fails there with half the stack free.
+
+**When it goes wrong.** What is about one function is skipped, as
+above. What is not stops the kernel: each is its own line, `BISMUTH
+KERNEL PCI ERROR: ` and then: what the ACPI reading refused while looking for the
+MCFG, in its own words (for example `the MCFG at 0xf776000 is not in
+ACPI memory`); `the MCFG at <address> ` and `fails its checksum` (or
+another refusal of its table), `has the wrong signature`, `is shorter
+than its reserved bytes` or `is not a whole number of entries`; `the
+MCFG's entry <n> ends before it starts: buses <bb>-<bb>`, `... has a
+window past 2^64 from <address>`, `... shares buses with an earlier
+entry of segment <ssss>`, `... may not be mapped: ` and the device
+area's reason (for example `the range overlaps memory the map covers at
+<address>`, `the range shares a 2 MiB block the map maps at <address>`
+or `the range does not fit what is left of the device area, pages:
+<n>`); `bus <ssss:bb> may not be mapped: ` and the device area's reason
+(`no free frame for a table` among them); `bus <ssss:bb> took <n> table
+frames, not the <n> planned`; `the function at <ssss:bb:dd.f> may not
+be read: ` and the register's refusal, which is about the kernel's own
+offsets into the mapping, not the function. The kernel then stops with
+its failure code, as for its other steps: a malformed MCFG, a window
+that may not be mapped, a mapping that fails or takes other frames than
+planned leave no sound ground for the drivers that will use the walk.
+Every one is tested on the development machine; QEMU's machines give
+none.
+
+**A machine without an MCFG.** QEMU's `-machine pc` (the i440FX
+chipset) has no MCFG, and the kernel prints `BISMUTH KERNEL PCI NO MCFG`
+and a walk's line with nothing walked. Such a machine still has a PCI
+bus: its configuration space is reached through the I/O ports `0xCF8`
+and `0xCFC` (PCI Local Bus Specification, "Configuration Mechanism #1"),
+which the kernel does not use.
+
+**Where the rules come from.** PCI Firmware Specification 3.0, "MCFG
+Table Description", for the MCFG's layout and that its base is bus 0's;
+PCI Express Base Specification, "PCI Express Enhanced Configuration
+Access Mechanism (ECAM)", for where each function's 4 KiB lie; PCI Local
+Bus Specification 3.0, chapter 6, "Configuration Space": "Configuration
+Space Organization" for the 64-byte header, "Device Identification" for
+the vendor ID of `0xFFFF` a read of an absent function returns, "Header
+Type" for the multi-function bit and the layout, "Base Addresses" for
+the address registers, and "Device Status" for the status bits, which
+are cleared by writing ones, not by reading; the same specification's
+appendix D, "Class Codes", for the host bridge's class 06 00, and
+chapter 3, "Configuration Mechanism #1", for the I/O ports a machine
+without an MCFG is reached through; the PCI-to-PCI Bridge
+Architecture Specification 1.2, "Configuration Space Header Format", for
+the bridge's bus numbers. That a bridge's secondary bus lies above its
+own is how firmware numbers buses, depth first, not a rule found in
+those documents; the kernel makes it its rule. That a read of an absent
+function on PCI Express may also set error status bits for the
+unsupported request is from the PCI Express Base Specification's
+completion rules, not checked section by section.
 
 ## The fault scenarios
 
@@ -1465,9 +1775,9 @@ on its own descriptor tables, reads the hand-off structure and prints its
 `MEMORY` line (`docs/boot.md`), proves the map of physical memory, reads
 the ACPI tables, sets up its free memory, switches to its own address
 table, maps the local interrupt controller, runs its leak test, sets up
-the interrupt controllers and lets its timer tick, printing each line,
-then makes its fault, on its own address table, with interrupts off
-again but for `fault-interrupts-on`, and
+the interrupt controllers and lets its timer tick and walks the PCI
+buses, printing each line, then makes its fault, on its own address
+table, with interrupts off again but for `fault-interrupts-on`, and
 must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
 exit with 67. The line's vector, name and error code must be
 exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
