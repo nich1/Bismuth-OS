@@ -100,7 +100,7 @@ ready, CC written, disabled and not ready after, no fatal status, bus
 mastering found on and left off, and the wait's time held from above
 only to the controller's own bound, 7.5 s (CAP.TO), which the kernel
 enforces itself, so that a loaded host cannot fail it, and from below
-to 1 us, which a clock that moves at all gives (60 us measured), the
+to 1 us, which a clock that moves at all gives (60 to 120 us measured across runs), the
 only guard on which way the kept clock's counter moves, and not a tight
 one (`docs/kernel.md`, "Reaching a device", "Not tested"); then its
 screen's line, with the frame
