@@ -332,6 +332,29 @@ fn other_configurations_are_not_read() {
 }
 
 #[test]
+fn the_reset_write_clears_only_enable_and_shutdown() {
+    // QEMU's controller as the firmware leaves it: enabled, 64- and 16-byte
+    // entries, everything else 0.
+    assert_eq!(Configuration::disabling(0x0046_0001), 0x0046_0000);
+    // AMS, MPS and CSS are written as read, so not changed while EN is 1;
+    // a shutdown notification left there is not sent again.
+    assert_eq!(Configuration::disabling(0x0046_7FF1), 0x0046_3FF0);
+    assert_eq!(Configuration::disabling(0x0046_4001), 0x0046_0000);
+    assert_eq!(Configuration::disabling(0x0046_8001), 0x0046_0000);
+    assert_eq!(Configuration::disabling(0x0046_C001), 0x0046_0000);
+    // Reserved bits, and a value the library does not decode, as read but
+    // for the two fields.
+    assert_eq!(Configuration::disabling(u32::MAX), 0xFFFF_3FFE);
+    assert_eq!(Configuration::disabling(0x0046_000E), 0x0046_000E);
+    // Already disabled: nothing changes but SHN.
+    assert_eq!(Configuration::disabling(0), 0);
+    for value in [0x0046_0001, 0x0046_0000, 1, u32::MAX, 0xFFFF_FFFE] {
+        assert_eq!(Configuration::enabled(value), value & 1 == 1, "{value:#x}");
+        assert!(!Configuration::enabled(Configuration::disabling(value)));
+    }
+}
+
+#[test]
 fn admin_queues_match_hand_worked_values() {
     // Base 1.4, "Offset 24h: AQA – Admin Queue Attributes": ASQS 11:0, ACQS
     // 27:16, both zero-based.
