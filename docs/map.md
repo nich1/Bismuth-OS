@@ -91,8 +91,8 @@ files load the same pages (`docs/boot.md`, "The kernel file").
 
 `cargo xtask test` also lays out one disk per boot scenario under
 target/boot-scenarios, each with the boot stage and its own kernel file, or
-none. One of those kernel files is built to panic on entry, twelve more
-each to make one deliberate fault, one to cut its usable regions so
+none. One of those kernel files is built to panic on entry, one more
+for each deliberate fault, one to cut its usable regions so
 the frame tracker's bitmap fits nowhere, one to leave its timer masked, one disk gets a boot stage built
 to damage the hand-off structure (kept in target/boot-damaged), one a
 boot stage built to damage its physical map fields (kept in
@@ -129,6 +129,8 @@ scenario.
 | Screen capture | `xtask/src/screen.rs` | The boot test's view of the screen: QEMU's monitor over TCP (QEMU connects to the test), `screendump` until two pictures in a row are the same (`settle`, tested on its own), `quit`; reading the PPM file; the kernel's lines rendered with the `display` library's reading console (not the console the kernel uses) at the kernel's scale and colours; the pixel-for-pixel comparison | `cargo xtask check` runs its unit tests; `cargo xtask test` runs the `screen`, `screen-scroll` and `screen-fault` scenarios |
 | Footprint snapshot | `xtask/src/footprint.rs` | Measures boot image size, the lean kernel file's size and loaded pages, `unsafe` counts per file and per kind (blocks, `unsafe fn` declarations, `#[unsafe(...)]` attributes, `unsafe extern` blocks, `unsafe impl`s) of the boot stage, the kernel and the libraries, and third-party packages, and compares the report with the stored one |
 | Stored footprint | `snapshots/footprint.txt` | The expected footprint report. `cargo xtask snapshot --update` rewrites it |
+| Stack figures snapshot | `xtask/src/figures.rs` | Reads the `stack=` figures of the kernel's `PHYSICAL MAP`, `ACPI`, `TIMER` and `PCI WALK` lines from each boot scenario, writes them grouped (the value most scenarios share once, the others by scenario, the deepest and its room under the bound, the figures each scenario prints) and compares them with the stored ones, naming each figure that moved, in which scenario and by how much; and checks the count of scenarios `docs/testing.md` and `docs/boot.md` state in words against the number the boot test runs | `cargo xtask check` runs its unit tests; `cargo xtask test` compares, `cargo xtask test --update` stores |
+| Stored stack figures | `snapshots/stack.txt` | The expected stack figures. `cargo xtask test --update` rewrites it |
 | Kernel build settings | `.cargo/config.toml` | Builds the kernel as a fixed-address executable at `0xFFFF_FFFF_8000_0000`, and defines the `cargo xtask` alias |
 | Pinned compiler | `rust-toolchain.toml` | The Rust version and the build targets for the boot stage (UEFI) and the kernel |
 | Boot checks | `.github/workflows/ci.yml` | Runs `cargo xtask check` on every pull request and on `main`, but not when only a title or description is edited |
@@ -148,7 +150,7 @@ scenario.
 | `docs/boot.md` | How the system starts |
 | `docs/kernel.md` | How the kernel takes over the processor: its segment table, task state segment and interrupt table, what happens on a fault, how it reaches physical memory and proves the map of it, how it reads the ACPI tables, how it tracks free memory, its own address tables and the layout of its half of the address range, how it maps device memory, who owns which vector, how it programs the interrupt controllers and calibrates its timer, the path of an interrupt that returns, how it walks the PCI buses, how it reaches the NVMe controller, sizes an address register and takes the controller from the firmware, how it prints on the screen, and the fault scenarios |
 | `docs/handoff.md` | The structure the boot stage hands the kernel: its layout, the physical map's fields, the ACPI root pointer's field, the display's fields, the kinds of memory and which the map covers, and the firmware type to kind table |
-| `docs/testing.md` | How it is tested, the capture and comparison of the screen, mutation testing with `cargo xtask mutate`, the footprint snapshot, and the planned snapshots |
+| `docs/testing.md` | How it is tested, the capture and comparison of the screen, mutation testing with `cargo xtask mutate`, the footprint and stack figures snapshots, and the planned snapshots |
 | `docs/workflow.md` | Who does what, and the path of a task |
 | `AGENTS.md` | The rules every contributor follows |
 

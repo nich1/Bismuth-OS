@@ -20,6 +20,7 @@ use bismuth_elf::place;
 mod check_tests;
 #[cfg(test)]
 mod command_tables;
+mod figures;
 mod footprint;
 mod host;
 mod map_rows;
@@ -134,8 +135,10 @@ usage: cargo xtask <task>
 tasks:
   build   build the boot image and the kernel into target/esp
   run     build, then boot it in QEMU with a window and serial output
-  test    build, then boot each boot scenario in QEMU without a window and
-          check what it printed and how QEMU exited
+  test [--update]
+          build, then boot each boot scenario in QEMU without a window and
+          check what it printed and how QEMU exited, and its stack figures
+          against snapshots/stack.txt; --update stores them there instead
   snapshot [--update]
           build, then print the footprint report; --update also stores it
           in snapshots/footprint.txt
@@ -212,7 +215,8 @@ fn main() -> ExitCode {
     let result = match args[..] {
         ["build"] => build(false),
         ["run"] => run(),
-        ["test"] => test(),
+        ["test"] => test(false),
+        ["test", "--update"] => test(true),
         ["snapshot"] => snapshot(false),
         ["snapshot", "--update"] => snapshot(true),
         ["check"] => check(),
@@ -784,15 +788,10 @@ fn physical_line(bytes: &[u8], elf: &bismuth_elf::Elf, machine: &Machine) -> Str
 const CHECKING_MAP: &str = "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000";
 
 /// The most bytes of its 64 KiB stack the kernel's proof of the map may
-/// use, as its line reports them: 24 KiB, against 13,136 measured in the
-/// debug kernel the boot test runs (13,152 in the `fault-read-hole`
-/// kernel, 13,232 in the `screen-scroll` one; 16,848, 16,864 and 16,960
-/// before the kernel's long-lived records moved out of `kernel_main`'s
-/// frame, then 12,944, 12,960 and 13,056 until the ACPI reading kept its
-/// tables already read, then 13,040, 13,056 and 13,152 until `kernel_main`
-/// kept the reference clock for the NVMe controller's reset), so a change
-/// that makes the proof
-/// much deeper fails here while 40 KiB of the stack are still unused.
+/// use, as its line reports them, `kernel_main`'s frame included: 24 KiB,
+/// so that a change that makes the proof much deeper fails here while
+/// 40 KiB of the stack are still unused. The figures measured are in
+/// `snapshots/stack.txt`.
 const PROOF_STACK_LIMIT: u64 = 24 * 1024;
 
 /// The kernel's line once it has proved the map on `machine`: the same
@@ -968,13 +967,9 @@ fn default_screen_line() -> String {
 const NO_SCREEN: &str = "BISMUTH KERNEL SCREEN none: the hand-off gives no display";
 
 /// The most bytes of its stack the kernel's walk of the PCI buses may use,
-/// as its line reports them: 32 KiB, against 17,464 measured in the debug
-/// kernel the boot test runs (17,480 in the `fault-read-hole` kernel,
-/// 17,560 in the `screen-scroll` one; 21,272, 21,288 and 21,384 before
-/// the kernel's long-lived records moved out of `kernel_main`'s frame,
-/// then 17,368, 17,384 and 17,480 until `kernel_main` kept the reference
-/// clock for the NVMe controller's reset), so a change that makes the walk
-/// much deeper fails here while half the stack is unused.
+/// as its line reports them, `kernel_main`'s frame included: 32 KiB, so
+/// that a change that makes the walk much deeper fails here while half the
+/// stack is unused. The figures measured are in `snapshots/stack.txt`.
 const WALK_STACK_LIMIT: u64 = 32 * 1024;
 
 /// The functions QEMU's q35 machine has as the boot test runs it, as the
@@ -1151,14 +1146,9 @@ const TIMER_ELAPSED_MOST_US: u64 = 2_000_000;
 const CLOCK_CHECK_NS: (u64, u64) = (9_900_000, 1_000_000_000);
 /// The most bytes of its stack the kernel may use from the calibration to
 /// the last tick, interrupts included, counted from the stack's top as the
-/// proof's figure is: 11,648 to 11,744 measured in the debug kernel
-/// (11,664 in the `fault-read-hole` kernel, 11,680 in the
-/// `fault-interrupts-on` one, 11,744 in the `screen-scroll` one, 11,648
-/// in the rest; 15,360 to 15,472 before the kernel's long-lived records
-/// moved out of `kernel_main`'s frame, then 11,456 to 11,568 until the
-/// ACPI reading kept its tables already read, then 11,536 to 11,648 until
-/// `kernel_main` kept the reference clock for the NVMe controller's
-/// reset).
+/// proof's figure is: 16 KiB, a quarter of the stack, so that a step that
+/// grows much deeper fails here. The figures measured are in
+/// `snapshots/stack.txt`.
 const TIMER_STACK_LIMIT: u64 = 16 * 1024;
 
 /// The clock line and the timer line with `reference`: the HPET at its
@@ -1340,13 +1330,11 @@ fn acpi_line(processors: u32) -> String {
 }
 
 /// The most bytes of its stack the kernel's reading of the ACPI tables may
-/// use, as its line reports them: 24 KiB, against 13,304 to 13,400
-/// measured in the debug kernel the boot test runs (13,320 in the
-/// `fault-read-hole` kernel, 13,400 in the `screen-scroll` one, 13,304 in
-/// the rest; 4 KiB of it the bitmap of x2APIC IDs the processor count
-/// checks; 13,208 to 13,320 until `kernel_main` kept the reference clock
-/// for the NVMe controller's reset), so a change that makes the reading much deeper fails here
-/// while 40 KiB of the stack are still unused.
+/// use, as its line reports them, `kernel_main`'s frame and the 4 KiB
+/// bitmap of x2APIC IDs the processor count checks included: 24 KiB, so
+/// that a change that makes the reading much deeper fails here while
+/// 40 KiB of the stack are still unused. The figures measured are in
+/// `snapshots/stack.txt`.
 const ACPI_STACK_LIMIT: u64 = 24 * 1024;
 
 /// `scenario` with the kernel's ACPI line for `processors` processors just
@@ -2845,7 +2833,12 @@ const NO_EXECUTE_CPU: &str = "qemu64,-nx";
 /// scenarios of the real kernel file come one with a kernel file built to
 /// panic, one with a boot image built to damage the hand-off structure,
 /// and one per deliberate fault, each with a kernel file of its own.
-fn test() -> Result<()> {
+///
+/// Before booting, it fails if the documents' count of scenarios is not
+/// the number it runs ([`check_scenario_counts`]). Once every scenario has
+/// passed, it compares their stack figures with `snapshots/stack.txt`, or
+/// with `update` stores them there.
+fn test(update: bool) -> Result<()> {
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
@@ -2952,6 +2945,9 @@ fn test() -> Result<()> {
         })?;
         all.push(fault_scenario(fault, &file)?);
     }
+    check_scenario_counts(all.len(), DELIBERATE_FAULTS.len())?;
+    let total = all.len();
+    let mut measured = figures::Measured::new();
     let mut failed = Vec::new();
     for scenario in all {
         let started = Instant::now();
@@ -2992,9 +2988,11 @@ fn test() -> Result<()> {
             scenario.name, scenario.exit_code
         );
         // The lines as printed, so a range or a `?` shows the real value.
-        for line in seen_lines(&scenario.lines, &serial).unwrap_or_default() {
+        let seen = seen_lines(&scenario.lines, &serial).unwrap_or_default();
+        for line in &seen {
             println!("  {line}");
         }
+        measured.insert(scenario.name.to_string(), figures::stack_figures(&seen));
         if scenario.fault.is_some() {
             let mut lines = serial.lines().map(|line| line.trim_end_matches('\r'));
             if let Some(line) = lines.find(|line| line.starts_with(FAULT_MARKER)) {
@@ -3003,9 +3001,49 @@ fn test() -> Result<()> {
         }
     }
     if failed.is_empty() {
+        println!("{total} boot scenarios passed");
+    }
+    let path = root().join(figures::STORED);
+    let stored = match fs::read_to_string(&path) {
+        Ok(text) => figures::Stored::Text(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => figures::Stored::Missing,
+        Err(error) => figures::Stored::Unreadable(error.to_string()),
+    };
+    match figures::after_run(&failed, &measured, update, &stored) {
+        figures::Outcome::Write(text) => {
+            fs::write(&path, text)
+                .map_err(|error| format!("could not write {}: {error}", figures::STORED))?;
+            println!("stack figures stored in {}", figures::STORED);
+            Ok(())
+        }
+        figures::Outcome::Matches => {
+            println!("stack figures match {}", figures::STORED);
+            Ok(())
+        }
+        figures::Outcome::Fail(message) => Err(message),
+    }
+}
+
+/// The documents that state how many boot scenarios there are.
+const SCENARIO_COUNT_DOCUMENTS: [&str; 2] = ["docs/testing.md", "docs/boot.md"];
+
+/// Fails, naming each, if a document in [`SCENARIO_COUNT_DOCUMENTS`] does
+/// not state `total` scenarios, `faults` of them fault scenarios
+/// ([`figures::count_problems`]).
+fn check_scenario_counts(total: usize, faults: usize) -> Result<()> {
+    let mut problems = Vec::new();
+    for name in SCENARIO_COUNT_DOCUMENTS {
+        let text = fs::read_to_string(root().join(name))
+            .map_err(|error| format!("could not read {name}: {error}"))?;
+        problems.extend(figures::count_problems(name, &text, total, faults));
+    }
+    if problems.is_empty() {
         Ok(())
     } else {
-        Err(format!("boot scenarios failed: {}", failed.join(", ")))
+        Err(format!(
+            "the documents' count of boot scenarios is wrong:\n{}",
+            problems.join("\n")
+        ))
     }
 }
 
@@ -3585,7 +3623,7 @@ fn check_steps() -> Vec<Step<'static>> {
         (
             "boot test",
             Action::Run(Box::new(|| match look_for_qemu() {
-                Ok(_) => passed(test()),
+                Ok(_) => passed(test(false)),
                 Err(looked) => Err(Stop::QemuMissing(looked)),
             })),
         ),
