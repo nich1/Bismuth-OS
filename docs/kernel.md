@@ -919,8 +919,18 @@ draws only into a mode with a frame buffer, a known pixel format, a
 non-zero size, lines at least as long as the width, masks (in the
 bit-mask format) that are non-empty, apart, each one run of bits and
 covering all 32 bits between them, and a frame buffer at least as large
-as the mode needs. QEMU's mode is 1280 by 800, blue-green-red, 1280
-pixels a line, a frame buffer of exactly 4,096,000 bytes at `0x80000000`:
+as the mode needs. Then it holds the mode to limits of its own, before
+anything is mapped: at most 16,384 pixels wide, 16,384 lines tall, and
+512 MiB of frame buffer (lines times bytes a line). A display of 8K at 32
+bits a pixel needs about 127 MiB, one of 16K (15360 by 8640) about 506
+MiB, so every real display fits; a mode past them is a wrong one, and
+mapping it would take a table frame for every 2 MiB and clear every byte,
+over whatever lies there: a boot stage made to report 65535 by 65535 with
+a size to match kept the kernel busy with 16 GiB, printing nothing after
+its leak test, for the three minutes it was watched; with the limits it
+prints `the mode is wider than 16384 pixels: 65535` and ends normally.
+QEMU's mode is 1280 by 800, blue-green-red, 1280 pixels a line, a frame
+buffer of exactly 4,096,000 bytes at `0x80000000`:
 what the library expected, its verifier's blue-green-red included, and
 what QEMU says of its device (`docs/boot.md`, "The display").
 
@@ -949,10 +959,20 @@ only handle, and gives back a `'static` slice of exactly the bytes asked
 for. Its contract is that the device memory behaves as memory (every
 byte may be read and written in any size and order, a read has no side
 effect and gives back what was last written, as a frame buffer does) and
-that nothing else uses that physical memory: the firmware's boot services
-have ended, the map of physical memory leaves it out (`device::map`
-refuses a range the map reaches) and the kernel maps it nowhere else.
-Device mappings are never unmapped, so `'static` holds. The writes are
+that nothing else uses that physical memory. The firmware's boot services
+have ended. The map of physical memory does not map it: `device::map`
+refuses a range that overlaps memory the map covers or shares a 2 MiB
+block the map maps, though not one merely below the reach (with 5 GiB the
+frame buffer at 2 GiB lies inside the reach, in a block the map leaves
+out, and is accepted). What nothing checks is that no earlier device
+mapping covers the same physical pages: the device area records only
+where its next free address is, not what it has mapped, so a frame buffer
+over the local interrupt controller's page, the one device mapped before
+it, would not be refused. Refusing that needs a record of the device
+mappings in `kernel/src/space.rs`, which is left to the hardening issue;
+until then the kernel relies on no firmware giving such a frame buffer
+(QEMU's is at `0x80000000`, the controller at `0xfee00000`). Device
+mappings are never unmapped, so `'static` holds. The writes are
 ordinary, not volatile: the compiler may drop a write a later one
 replaces, which changes only how the screen gets to the same picture.
 
@@ -968,20 +988,51 @@ screen").
 
 **How a line reaches the screen.** Every line the kernel prints goes
 through the serial writer, `serial::Com1::write_str`, the fault report and
-the panic handler's included. That writer sends the text to the serial
-port first, then hands the same text to `mirror::text`, the one place
-text reaches the screen. So nothing on the screen's path can keep a line
-from the serial port: a fault in it comes after the line is on the port,
-and the fault's own report goes to the port the same way. The console
-lives in one static behind a flag that is *taken*, never waited for: a
-writer takes it with an atomic swap, and if it was already taken, by a
-writer the current one interrupted, the text is not drawn. So the console
-is never entered twice and nothing can wait on it for ever. A fault inside
-the console code leaves the flag taken for good: the screen stays as it
-was, and every later line, the fault's report among them, goes to the
-serial port only. No interrupt handler prints, and nothing may print from
-one: a handler that did would find the flag taken whenever it interrupted
-a writer, and its line would be missing from the screen.
+the panic handler's included, and most are printed in a dozen pieces or
+so: the text, a number, more text. The writer sends each piece to the
+serial port, then hands the same piece to `mirror::text`, the one place
+text reaches the screen. The mirror collects the pieces in a buffer of
+512 bytes (`screen::Line`) and draws nothing until the line's newline has
+come, and so has been sent to the port: a line is all on the serial port
+before any of it is drawn. Drawing each piece as it came, as this
+branch first did, let a fault in the console code, or a non-maskable
+interrupt that arrived while it drew, end the kernel in the middle of a
+line, whose rest never reached the port. The kernel's longest line on this
+branch is the `SCREEN` line, 151 bytes with the 5 GiB boot's figures;
+lines of about 250 bytes exist on other branches, and 512 leaves room for
+those with their numbers at their widest. A line longer than the buffer
+is drawn in parts as the buffer fills, whole characters only, so for such
+a line the guarantee holds only for the parts drawn: a fault while one is
+drawn could still cut the line on the port.
+
+The line and the console live in one static behind a flag that is
+*taken*, never waited for: a writer takes it with an atomic swap, and if
+it was already taken, by a writer the current one interrupted, the text
+is neither collected nor drawn. So the console is never entered twice and
+nothing can wait on it for ever. A fault inside the console code leaves
+the flag taken for good: the screen stays as it was, and every later
+line, the fault's report among them, goes to the serial port only.
+
+**A fault report.** Interrupt handlers do print: every vector's stub
+calls `vectors::report`, so the non-maskable interrupt and the machine
+check, which can arrive at any moment even with interrupts off, print a
+report as a fault does, and so does the panic handler. The handler sets
+the serial port up again and writes the report through the same writer,
+ending with its newline, then stops. So the report's last piece, and with
+it all of the report, is on the port before the mirror draws any of it,
+and a fault while it is drawn starts a report of its own after a whole
+one. A fault inside the console code, or a non-maskable interrupt or
+machine check that arrives while it draws, finds the flag taken: its
+report is neither collected nor drawn, goes to the port whole, and the
+line that was being drawn is whole there already. One that arrives while
+a line is being sent, not drawn, ends that line where it was, on the port
+as on the screen: that is the serial writer's own limit, not the
+screen's; its report then follows the start of that line in the buffer
+and is drawn with it. Under QEMU, with lines of 175 characters that wrap
+and scroll in the middle of a piece, the monitor's `nmi` command sent
+while the console drew gave a whole report after a whole line three
+times out of three, where drawing each piece had cut the line before the
+report once in three.
 
 **What was printed before.** The kernel's lines up to the screen's, about
 750 bytes under QEMU, are kept as they are printed in a buffer of 2 KiB in
@@ -989,7 +1040,9 @@ the same static (`screen::Early`) and drawn first when the console is
 ready, after it clears the screen. That is cheap (2 KiB of writable data,
 one copy of each byte) and worth it: someone looking at a machine without
 a serial cable sees the whole of the kernel's start. What does not fit is
-not kept, whole characters only, and counted. The boot stage's lines,
+not kept, whole characters only, and counted; when the buffer was cut in
+the middle of a line, the replay ends with a newline, so the `SCREEN` line
+starts a row of its own. The boot stage's lines,
 which go to the serial port before the kernel runs, and the firmware's
 console text, which the clearing wipes, are not on the screen. Without a
 screen the buffer stops filling.
@@ -1015,7 +1068,10 @@ unknown: <n>`, `the mode has no pixels`, `a line is shorter than the
 width`, `a colour's mask is empty`, `the masks overlap`, `a mask is not
 one run of bits`, `the masks do not cover 32 bits`, `the frame buffer's
 size overflows`, `the frame buffer is smaller than the mode needs`, `the
-screen is smaller than one cell`); a mapping `device::map` refuses or that
+screen is smaller than one cell`); a mode past the kernel's limits (`the
+mode is wider than 16384 pixels: <n>`, `the mode is taller than 16384
+lines: <n>`, `the mode needs more than 512 MiB of frame buffer, bytes:
+<n>`); a mapping `device::map` refuses or that
 fails, in the words of its `DEVICE ERROR` line (`the range overlaps memory
 the map covers at <address>`, `the range shares a 2 MiB block the map maps
 at <address>`, `the range does not fit what is left of the device area,
@@ -1023,17 +1079,24 @@ pages: <n>`, `no free frame for a table`, `a table may not be written at
 <address>`, `the page is not mapped as it should be at <address>`, `the
 page attribute table does not make entry 3 uncached: <value>`, and the
 rest); and `the mapping took another number of table frames than
-expected: <n>`. The mode refusals and the range refusals for a frame
-buffer are tested on the development machine (`kernel/src/screen.rs`),
-not booted; QEMU gives no mode or range that would meet them, and no
-frame is missing there.
+expected: <n>`. The mode refusals, the limits and the range refusals for
+a frame buffer are tested on the development machine
+(`kernel/src/screen.rs`). One refusal is booted: QEMU's `ramfb` device
+(`-vga none -device ramfb`) gives a frame buffer of 800 by 600 that the
+firmware allocates in the machine's memory, in a 2 MiB block it shares
+with memory the map covers, and the `ramfb` scenario expects `the range
+shares a 2 MiB block the map maps at <address>` and then `BISMUTH KERNEL
+OK`, on the serial port only. QEMU's standard display gives no mode the
+library refuses or past the limits, and no frame is missing there.
 
 **What a fault does.** A fault after the screen is in use prints its
-`FAULT` line on the serial port and then on the screen, from the fault's
-handler, on whatever stack it runs on (the double fault's own 16 KiB
-stack for an overflow; drawing a line, scroll included, takes about 4 KiB
-in the debug kernel). The `screen-fault` scenario captures one
-(`docs/testing.md`, "The screen").
+`FAULT` line on the serial port and then, once the line is whole, on the
+screen, from the fault's handler, on whatever stack it runs on (the
+double fault's, the non-maskable interrupt's and the machine check's own
+16 KiB stacks among them). A whole report, drawn with a scroll, took
+3,120 bytes of the double fault's stack and of the non-maskable
+interrupt's, and 1,080 without a display (figures below). The
+`screen-fault` scenario captures one (`docs/testing.md`, "The screen").
 
 **What it costs.** Measured on the development machine under QEMU without
 acceleration, with the debug kernel the boot test runs:
@@ -1053,14 +1116,31 @@ acceleration, with the debug kernel the boot test runs:
   mapping is uncached, and every read waits for the device. Keeping a
   copy of the screen in ordinary memory and only writing the frame buffer
   is a later task.
-- The stack: starting the screen went to 19,096 bytes below the stack's
-  top (the lookups copy whole tables onto the stack, as for the local
-  interrupt controller), against 5,352 for the path without a display;
-  the proof's figure on the `PHYSICAL MAP` line, 11,776, is the same as
-  before this change. The console and its surface live in the static, not
-  on the stack.
-- Memory: 2 KiB for the buffer and about 100 bytes for the console, in
-  the kernel's writable data; one table frame from the tracker.
+- The stack: starting the screen went to 19,048 bytes below the kernel
+  stack's top (the lookups copy whole tables onto the stack, as for the
+  local interrupt controller), against 5,304 for the path without a
+  display (`-vga none`). Measured in a copy of the kernel with
+  `cpu::mark_stack` just before `mirror::start` and `cpu::stack_used`
+  just after, the way the `PHYSICAL MAP` line measures the proof; the
+  figures are the same before and after the line buffer, and depend a
+  little on where the two calls go (a review with its own
+  instrumentation saw 22,280, and the first version of this section
+  gave 19,096). The proof's figure on the `PHYSICAL MAP` line, 11,776,
+  is the same as before the screen.
+- The fault stacks: a whole `FAULT` report, drawn on a screen already
+  full so that it scrolled, went to 3,120 bytes below the top of the
+  double fault's stack (`fault-stack-overflow`) and of the non-maskable
+  interrupt's (QEMU's `nmi` while the kernel halted after its last
+  line), and 1,080 and 1,079 with `-vga none`, where nothing is drawn.
+  Measured in a copy of the kernel whose handler, after the report, finds
+  the lowest byte of its stack that is no longer zero (the stacks are
+  zeroed statics, used by nothing before); 60 lines of 175 characters
+  printed first filled the screen. The version that drew each piece as it
+  came took 2,640 and 1,080 measured the same way: collecting the line
+  costs about 480 bytes more when it is drawn.
+- Memory: 2 KiB for the early buffer, 512 bytes for the line being
+  collected and about 100 bytes for the console, in the kernel's writable
+  data; one table frame from the tracker.
 
 ## The fault scenarios
 

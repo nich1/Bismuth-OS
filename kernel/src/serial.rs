@@ -60,8 +60,9 @@ impl Com1 {
 
     /// Sends text, turning each newline into carriage return plus newline as
     /// serial terminals expect, then hands the same text to the screen
-    /// (`mirror`): the serial port first, so nothing on the screen's path,
-    /// a fault in it included, can keep a line from the serial port.
+    /// (`mirror`), which draws a line only once its newline has been sent
+    /// here: so nothing on the screen's path, a fault in it included, can
+    /// cut a line short on the serial port.
     pub fn write_str(&self, text: &str) {
         for byte in text.bytes() {
             if byte == b'\n' {

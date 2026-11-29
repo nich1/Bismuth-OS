@@ -1326,6 +1326,10 @@ struct Scenario {
     processors: Option<&'static str>,
     /// Whether QEMU's machine has no display device (`-vga none`).
     no_display: bool,
+    /// Whether QEMU's machine has, instead of its standard display device,
+    /// only a frame buffer in the machine's memory (`-vga none -device
+    /// ramfb`).
+    ramfb: bool,
     /// For a kernel built with `wait-at-end`: the start of the line after
     /// which the test captures QEMU's screen, compares it with the kernel's
     /// lines rendered here, and ends QEMU itself.
@@ -1346,6 +1350,7 @@ impl Scenario {
             memory: SMALL.memory,
             processors: None,
             no_display: false,
+            ramfb: false,
             capture: None,
         }
     }
@@ -2019,6 +2024,39 @@ fn no_display_scenario(kernel: &[u8]) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// The real kernel file `kernel` on a machine whose only display is QEMU's
+/// `ramfb` device (`-vga none -device ramfb`), whose frame buffer the
+/// firmware allocates in the machine's memory: 800 by 600, blue-green-red,
+/// at an address that depends on the firmware's other allocations, in a
+/// buffer of 3 MiB, enough for the largest mode OVMF's driver offers (1024
+/// by 768). That memory is not of a kind the map covers, but it shares a
+/// 2 MiB block with memory that is, so the kernel refuses to map it, says
+/// so on its screen line, and ends normally on the serial port only.
+fn ramfb_scenario(kernel: &[u8]) -> Result<Scenario> {
+    let mut scenario = with_frames(
+        with_acpi(
+            started("ramfb", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
+            1,
+        ),
+        &SMALL,
+    );
+    let display = display_line();
+    let screen = screen_line();
+    for line in &mut scenario.lines {
+        if *line == display {
+            *line = "BISMUTH DISPLAY mode=[0..=1000] of [1..=1000] width=800 height=600 format=1 \
+                     per-line=800 masks=0x0,0x0,0x0,0x0 base=[hex] size=3145728"
+                .to_string();
+        } else if *line == screen {
+            *line = "BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at \
+                     [hex]"
+                .to_string();
+        }
+    }
+    scenario.ramfb = true;
+    Ok(scenario)
+}
+
 /// The kernel file built with `wait-at-end`, `waiting`, which halts after
 /// its last line instead of ending QEMU: a normal boot, after whose last
 /// line the test captures the screen, compares it with the kernel's lines
@@ -2153,6 +2191,7 @@ fn test() -> Result<()> {
     ));
     all.push(processors_scenario(&kernel)?);
     all.push(no_display_scenario(&kernel)?);
+    all.push(ramfb_scenario(&kernel)?);
     let waiting = build_kernel(&["qemu-exit", "wait-at-end"])?;
     let waiting = fs::read(&waiting)
         .map_err(|error| format!("could not read the wait-at-end kernel file: {error}"))?;
@@ -2198,6 +2237,7 @@ fn test() -> Result<()> {
             scenario.memory,
             scenario.processors,
             scenario.no_display,
+            scenario.ramfb,
             scenario
                 .capture
                 .map(|marker| (marker, picture_path.as_str())),
@@ -2363,16 +2403,19 @@ struct Booted {
 /// Boots the folder `disk` in QEMU with no window and `memory` (its `-m`),
 /// imitating processor model `cpu` if one is given, with `processors` (its
 /// `-smp`) if given, and with `no_display` on a machine with no display
-/// device (`-vga none`). With `capture`, a line start and a file under the
-/// repository root: once the serial output has a whole line starting so,
-/// takes a picture of the screen through QEMU's monitor into that file
-/// (once it has stopped changing) and ends QEMU, which then exits with 0.
+/// device (`-vga none`), and with `ramfb` with only QEMU's `ramfb` device
+/// (`-vga none -device ramfb`). With `capture`, a line start and a file
+/// under the repository root: once the serial output has a whole line
+/// starting so, takes a picture of the screen through QEMU's monitor into
+/// that file (once it has stopped changing) and ends QEMU, which then exits
+/// with 0.
 fn boot(
     disk: &str,
     cpu: Option<&str>,
     memory: &str,
     processors: Option<&str>,
     no_display: bool,
+    ramfb: bool,
     capture: Option<(&str, &str)>,
 ) -> Result<Booted> {
     let mut qemu = qemu_command(disk, memory)?;
@@ -2384,6 +2427,9 @@ fn boot(
     }
     if no_display {
         qemu.args(["-vga", "none"]);
+    }
+    if ramfb {
+        qemu.args(["-vga", "none", "-device", "ramfb"]);
     }
     let listener = match capture {
         Some(_) => {
@@ -3006,8 +3052,9 @@ mod tests {
         boot_failure, copied_line, damaged_handoff_scenario, damaged_map_scenario, describe_kernel,
         fault_scenario, get_u64, locate_qemu, moved_map_scenario, no_display_scenario,
         no_room_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
-        processors_scenario, remap_config, run_steps, scenarios, screen_fault_scenario,
-        screen_scenario, set_u64, split_kernel, started_on, with_acpi, with_frames,
+        processors_scenario, ramfb_scenario, remap_config, run_steps, scenarios,
+        screen_fault_scenario, screen_scenario, set_u64, split_kernel, started_on, with_acpi,
+        with_frames,
     };
     use bismuth_elf::place::{
         Error as PlaceError, KERNEL_BASE, PAGE_LIMIT, STACK_BOTTOM, STACK_GUARD, STACK_TOP,
@@ -3866,7 +3913,57 @@ mod tests {
     }
 
     fn all_but_capture_have_none(all: &[Scenario]) -> bool {
-        all.iter().all(|s| s.capture.is_none() && !s.no_display)
+        all.iter()
+            .all(|s| s.capture.is_none() && !s.no_display && !s.ramfb)
+    }
+
+    #[test]
+    fn the_ramfb_boot_expects_the_kernels_refusal_and_its_end() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let ramfb = ramfb_scenario(&kernel).expect("scenario");
+        assert!(ramfb.ramfb && !ramfb.no_display && ramfb.capture.is_none());
+        assert_eq!(ramfb.name, "ramfb");
+        assert_eq!(ramfb.exit_code, KERNEL_SUCCESS_EXIT);
+        assert_eq!(ramfb.lines.len(), normal.lines.len());
+        for at in (0..ramfb.lines.len()).filter(|at| ![6, 18].contains(at)) {
+            assert_eq!(ramfb.lines[at], normal.lines[at], "line {at}");
+        }
+        assert_eq!(ramfb.lines.last().map(String::as_str), Some(KERNEL_MARKER));
+        // What a 256 MiB boot with `-vga none -device ramfb` printed.
+        let display = "BISMUTH DISPLAY mode=1 of 3 width=800 height=600 format=1 per-line=800 \
+                       masks=0x0,0x0,0x0,0x0 base=0xe4cf000 size=3145728";
+        let refused = "BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps \
+                       at 0xe4cf000";
+        let seen = |display: &str, screen: &str| {
+            super::line_matches(&ramfb.lines[6], display)
+                && super::line_matches(&ramfb.lines[18], screen)
+        };
+        assert!(seen(display, refused));
+        // The 5 GiB boot's frame buffer, elsewhere: the address is not fixed.
+        assert!(seen(
+            &display.replace("0xe4cf000", "0x7e4cf000"),
+            &refused.replace("0xe4cf000", "0x7e4cf000")
+        ));
+        let drawn = "BISMUTH KERNEL SCREEN width=800 height=600 format=bgr scale=1 cells=100x37 \
+                     fb=0xe4cf000 at=0xffff808000001000 frames=1 in-use=10 replayed=745 lost=0";
+        for (display, screen) in [
+            (display, drawn),
+            (display, NO_SCREEN),
+            (
+                display,
+                "BISMUTH KERNEL SCREEN ERROR: the range overlaps memory the map covers at \
+                 0xe4cf000",
+            ),
+            (&display.replace("width=800", "width=1280"), refused),
+            (&display.replace("size=3145728", "size=1920000"), refused),
+            (
+                "BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e",
+                refused,
+            ),
+        ] {
+            assert!(!seen(display, screen), "{display} / {screen}");
+        }
     }
 
     #[test]

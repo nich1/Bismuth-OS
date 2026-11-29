@@ -1,18 +1,22 @@
 //! The one place a line the kernel prints reaches the screen: the serial
 //! writer (`serial::Com1::write_str`), which every line goes through, the
 //! fault report and the panic handler's among them, hands each piece of
-//! text here after it has sent it to the serial port. Until the screen is
-//! ready the text is kept in a small buffer (`screen::Early`); [`start`]
-//! maps the frame buffer, clears it, draws what was kept and from then on
-//! draws everything on a console. Without a screen it does nothing more.
+//! text here after it has sent it to the serial port. The pieces are
+//! collected (`screen::Line`) and a line goes on only once its newline has
+//! come, so it is all on the serial port before any of it is drawn. Until
+//! the screen is ready the lines are kept in a small buffer
+//! (`screen::Early`); [`start`] maps the frame buffer, clears it, draws
+//! what was kept and from then on draws every line on a console. Without a
+//! screen it does nothing more.
 //!
-//! The console lives in one static behind a flag that is taken, never
-//! waited for: text that arrives while the flag is held (a fault or panic
-//! inside the console code itself, or, should one ever print, an interrupt
-//! handler that interrupted it) is not drawn, and the console is never
-//! entered twice. The serial port has it already. A fault inside the
-//! console code leaves the flag held for good, so the screen stays as it
-//! was and everything after goes to the serial port only.
+//! The line and the console live in one static behind a flag that is
+//! taken, never waited for: text that arrives while the flag is held (a
+//! fault or panic inside the console code itself, or the report of a
+//! non-maskable interrupt or machine check that interrupted it) is neither
+//! collected nor drawn, and the console is never entered twice. The serial
+//! port has it already. A fault inside the console code leaves the flag
+//! held for good, so the screen stays as it was and everything after goes
+//! to the serial port only.
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
@@ -21,13 +25,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bismuth_display::{Console, Surface};
 
 use crate::physical::{OwnTables, Physical};
-use crate::screen::{self, Early, Report, ScreenError};
+use crate::screen::{self, Early, Line, Report, ScreenError};
 use crate::space::{self, DeviceArea, DeviceError};
 use crate::{Memory, cpu, device, serial};
 
-/// Where text goes besides the serial port. There is one, in a static, so
-/// its size is its largest variant's whatever it holds: 2 KiB of the
-/// kernel's writable data.
+/// Where whole lines go besides the serial port. There is one, in a
+/// static, so its size is its largest variant's whatever it holds: 2 KiB
+/// of the kernel's writable data.
 #[allow(clippy::large_enum_variant)]
 enum State {
     /// Kept until the screen is ready.
@@ -38,15 +42,23 @@ enum State {
     Off,
 }
 
-/// The state, behind the flag that makes using it exclusive.
-struct Shared {
-    taken: AtomicBool,
-    state: UnsafeCell<State>,
+/// The line being collected and where whole lines go: 512 bytes and the
+/// state's 2 KiB.
+struct Mirror {
+    line: Line,
+    state: State,
 }
 
-// SAFETY: `state` is only reached through `with`, which first takes
+/// The line and the state, behind the flag that makes using them
+/// exclusive.
+struct Shared {
+    taken: AtomicBool,
+    mirror: UnsafeCell<Mirror>,
+}
+
+// SAFETY: `mirror` is only reached through `with`, which first takes
 // `taken` with an atomic swap and gives up if it was already taken, so at
-// most one `&mut State` exists at any time, whatever runs, an interrupt
+// most one `&mut Mirror` exists at any time, whatever runs, an interrupt
 // or exception handler on this processor included. The kernel runs on one
 // processor; on more, the swap and the release store still order the
 // accesses.
@@ -54,51 +66,61 @@ unsafe impl Sync for Shared {}
 
 static SHARED: Shared = Shared {
     taken: AtomicBool::new(false),
-    state: UnsafeCell::new(State::Early(Early::new())),
+    mirror: UnsafeCell::new(Mirror {
+        line: Line::new(),
+        state: State::Early(Early::new()),
+    }),
 };
 
-/// Runs `work` on the state if the flag can be taken at once; otherwise
-/// does nothing.
-fn with(work: impl FnOnce(&mut State)) {
+/// Runs `work` on the line and the state if the flag can be taken at once;
+/// otherwise does nothing.
+fn with(work: impl FnOnce(&mut Mirror)) {
     if SHARED.taken.swap(true, Ordering::Acquire) {
         return;
     }
     // SAFETY: the swap took the flag, so nothing else holds a reference to
-    // the state until it is given back below (see the `Sync` impl).
-    work(unsafe { &mut *SHARED.state.get() });
+    // the mirror until it is given back below (see the `Sync` impl).
+    work(unsafe { &mut *SHARED.mirror.get() });
     SHARED.taken.store(false, Ordering::Release);
 }
 
-/// Draws `text` on the screen, or keeps it until the screen is ready. The
-/// serial writer calls this after sending the same text.
+/// Collects `text`, which the serial writer has just sent, and draws each
+/// line it completes on the screen, or keeps it until the screen is ready.
 pub fn text(text: &str) {
-    with(|state| match state {
-        State::Early(early) => early.push(text),
-        // The console's `write_str` never fails.
-        State::Shown(console) => {
-            let _ = console.write_str(text);
+    with(|Mirror { line, state }| {
+        if matches!(state, State::Off) {
+            return;
         }
-        State::Off => {}
+        line.push(text, &mut |whole| match state {
+            State::Early(early) => early.push(whole),
+            // The console's `write_str` never fails.
+            State::Shown(console) => {
+                let _ = console.write_str(whole);
+            }
+            State::Off => {}
+        });
     });
 }
 
 /// Stops keeping text: there will be no screen.
 fn off() {
-    with(|state| *state = State::Off);
+    with(|mirror| mirror.state = State::Off);
 }
 
-/// Puts `console` in use: clears the screen, draws what was kept, and from
-/// then on draws everything. Returns the bytes drawn and the bytes that
-/// did not fit the buffer.
+/// Puts `console` in use: clears the screen, draws what was kept (ended
+/// with a newline if it was cut short), and from then on draws every line.
+/// Returns the bytes kept and the bytes that did not fit the buffer.
 fn show(mut console: Console<'static>) -> (u64, u64) {
     let mut counts = (0, 0);
-    with(|state| {
+    with(|mirror| {
         console.clear();
-        if let State::Early(early) = state {
-            let _ = console.write_str(early.text());
+        if let State::Early(early) = &mirror.state {
+            early.replay(&mut |text| {
+                let _ = console.write_str(text);
+            });
             counts = early.counts();
         }
-        *state = State::Shown(console);
+        mirror.state = State::Shown(console);
     });
     counts
 }
@@ -229,9 +251,16 @@ fn map(
     // Graphics Output Protocol gives it for drawing into with ordinary
     // reads and writes (UEFI 2.10, section 12.9), and a read changes
     // nothing. Its boot services have ended, so nothing of the firmware's
-    // draws there any more, and nothing else in the kernel maps it: the
-    // map of physical memory leaves it out (`device::map` refused it
-    // otherwise) and this is the kernel's only mapping of it.
+    // draws there any more. The map of physical memory does not reach it:
+    // `device::map` refuses a range that overlaps memory the map covers
+    // or shares a 2 MiB block the map maps. What is not checked is that
+    // no earlier device mapping covers the same physical pages: the
+    // device area keeps only where its next free address is, not what it
+    // mapped. The one earlier mapping is the local interrupt
+    // controller's page, at the address the ACPI tables give (QEMU's
+    // `0xfee00000`, the frame buffer `0x80000000`); a firmware that put
+    // the frame buffer over it would give the bytes two users, which this
+    // relies on not happening.
     let bytes = unsafe { device::lend_bytes(registers) }
         .ok_or(Refused::Device(DeviceError::NotAsMapped(address)))?;
     let surface = Surface::new(bytes, checked.layout)

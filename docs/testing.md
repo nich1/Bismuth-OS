@@ -10,7 +10,7 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-eight scenarios, below, two of which compare a picture of the screen |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-nine scenarios, below, two of which compare a picture of the screen |
 | Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
@@ -36,15 +36,16 @@ QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
 interrupt hardware its ACPI tables describe.
 
-There are thirty-eight scenarios: a good boot, kernel files that are
+There are thirty-nine scenarios: a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
 processors and room for four, a good boot on a machine with no display
-device, two whose screen the test captures and compares (a good boot and
-a fault, below), five where the kernel cannot read the ACPI
+device, one whose only display is a frame buffer the kernel refuses,
+two whose screen the test captures and compares (a good boot and a
+fault, below), five where the kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
@@ -90,9 +91,11 @@ listens on a free port of the loopback address and starts QEMU with
 and no port has to be guessed free. Once the serial output has the
 scenario's last line (`BISMUTH KERNEL OK`, or the `FAULT` line), the test
 asks the monitor for `screendump`, which writes the display as a binary
-PPM file, until two pictures 0.3 s apart are the same (the kernel draws a
-line just after sending it to the serial port, so the first can be a
-moment early), then `quit`; QEMU then exits with 0, which those two
+PPM file, until two pictures in a row, 0.3 s apart, are the same, at most
+20 times after the first (the kernel draws a line just after its newline
+has gone to the serial port, so the first can be a moment early); that
+decision, `screen::settle`, has a unit test of its own. Then it sends
+`quit`; QEMU then exits with 0, which those two
 scenarios expect. The picture is kept in `target/screen/<scenario>.ppm`
 for a person to look at.
 
@@ -117,7 +120,17 @@ with unit tests of their own).
 The `no-display` scenario boots the normal kernel on a machine with
 `-vga none`: QEMU's firmware then has no Graphics Output Protocol, the boot
 stage's line says so, and the kernel says it has no display and ends
-normally on the serial port.
+normally on the serial port. The `ramfb` scenario boots it with `-vga none
+-device ramfb`: the firmware's frame buffer is then in the machine's
+memory, in a 2 MiB block the map of physical memory maps, so the kernel
+prints its `SCREEN ERROR` line for that refusal and ends normally on the
+serial port only; it is the one scenario that reaches a `SCREEN ERROR`
+line.
+
+The screen comparison did not change with the line buffer (the mirror
+now draws a line only once it is whole on the serial port): the kernel's
+lines all end in a newline before the capture, so the same text reaches
+the console, and both `screen` and `screen-fault` compared equal.
 
 ## The kernel file
 

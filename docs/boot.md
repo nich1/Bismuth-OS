@@ -216,6 +216,12 @@ of the device (`info pci` in its monitor) gives its memory at
 `xres = 1280`, `yres = 800`. With `-vga none` the firmware has no such
 protocol and the line is `BISMUTH DISPLAY none: no graphics output
 protocol, status 0x800000000000000e` (`EFI_NOT_FOUND`, appendix D).
+With `-vga none -device ramfb`, whose frame buffer the firmware allocates
+in the machine's memory, it reports mode 1 of 3: 800 by 600, format 1,
+800 pixels a line, at an address that depends on its other allocations
+(`0xe4cf000` with 256 MiB, `0x7e4cf000` with 5 GiB) and with 3,145,728
+bytes, enough for the largest of the three modes, 1024 by 768; the kernel
+refuses that frame buffer (`docs/kernel.md`, "The screen").
 
 The firmware's text console, which until now wrote on the same screen,
 leaves it as it is; the kernel clears it when it takes it over.
@@ -778,8 +784,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    with UEFI firmware and presents that folder as a FAT disk, with 256 MiB
    of memory, or 5 GiB for the three scenarios that say so, and one
    processor, or two with room for four (`-smp 2,maxcpus=4`) for the one
-   that says so, and with no display device (`-vga none`) for the one
-   that says so. No window is
+   that says so, with no display device (`-vga none`) for the one
+   that says so, and with only QEMU's `ramfb` device (`-vga none -device
+   ramfb`) for the one that says so. No window is
    shown, and the imitation serial port is connected to the test.
 3. The firmware finds and runs the boot stage, as it would on a real PC.
 4. The boot stage prints its lines. If anything failed, it then writes to
@@ -813,7 +820,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-The thirty-eight scenarios: the twenty-seven in the table below, then the
+The thirty-nine scenarios: the twenty-eight in the table below, then the
 eleven fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -909,6 +916,7 @@ lost (`docs/kernel.md`, "The screen").
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000), and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |

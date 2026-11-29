@@ -77,14 +77,43 @@ pub enum ScreenError {
         /// The frames [`table_frames`] expected.
         expected: u64,
     },
+    /// The mode is wider than [`MOST_WIDTH`]: this many pixels.
+    TooWide(u32),
+    /// The mode is taller than [`MOST_HEIGHT`]: this many lines.
+    TooTall(u32),
+    /// The mode needs more than [`MOST_BYTES`]: this many.
+    TooLarge(u64),
 }
+
+/// The widest and tallest mode the kernel draws into, in pixels, and the
+/// most bytes of frame buffer it maps. A display of 8K (7680 by 4320) at 32
+/// bits a pixel needs 132,710,400 bytes, about 127 MiB, and one of 16K
+/// (15360 by 8640) 530,841,600, about 506 MiB: both fit, as does any
+/// width or height up to twice 8K's. Past them a mode is not a real
+/// display's but a wrong one, and mapping it would take a table frame for
+/// every 2 MiB and clear every byte, over whatever lies there.
+pub const MOST_WIDTH: u32 = 16_384;
+pub const MOST_HEIGHT: u32 = 16_384;
+pub const MOST_BYTES: u64 = 512 << 20;
 
 /// Checks the display the hand-off gives with the `display` library: the
 /// mode must be one it draws into and the frame buffer as large as the mode
-/// needs; then picks the scale, and refuses a screen smaller than one cell.
+/// needs; then holds it to [`MOST_WIDTH`], [`MOST_HEIGHT`] and
+/// [`MOST_BYTES`], picks the scale, and refuses a screen smaller than one
+/// cell.
 pub fn check(display: &Display) -> Result<Checked, ScreenError> {
     let mode = ModeInformation::read(&display.mode).map_err(ScreenError::Mode)?;
+    if mode.horizontal_resolution > MOST_WIDTH {
+        return Err(ScreenError::TooWide(mode.horizontal_resolution));
+    }
+    if mode.vertical_resolution > MOST_HEIGHT {
+        return Err(ScreenError::TooTall(mode.vertical_resolution));
+    }
     let layout = mode.layout(display.size).map_err(ScreenError::Mode)?;
+    let bytes = layout.size() as u64;
+    if bytes > MOST_BYTES {
+        return Err(ScreenError::TooLarge(bytes));
+    }
     let checked = Checked {
         mode,
         layout,
@@ -180,6 +209,80 @@ impl Early {
     /// How many bytes were kept and how many were not.
     pub fn counts(&self) -> (u64, u64) {
         (self.length as u64, self.lost)
+    }
+
+    /// Writes what was kept through `out`, and a newline if it was cut
+    /// short in the middle of a line, so that the next line printed starts
+    /// on a row of its own.
+    pub fn replay(&self, out: &mut dyn FnMut(&str)) {
+        let text = self.text();
+        out(text);
+        if self.lost > 0 && !text.ends_with('\n') {
+            out("\n");
+        }
+    }
+}
+
+/// How many bytes of a line the screen collects before it draws them: the
+/// kernel's longest line on this branch is the `SCREEN` line, 151 bytes
+/// with QEMU's 5 GiB figures, and lines of about 250 bytes exist on other
+/// branches; 512 leaves room for those with their numbers at their widest.
+pub const LINE_BYTES: usize = 512;
+
+/// The line being printed, collected until it is whole so that it is drawn
+/// only once all of it is on the serial port: the serial writer sends each
+/// piece before handing it here.
+#[derive(Debug)]
+pub struct Line {
+    bytes: [u8; LINE_BYTES],
+    length: usize,
+}
+
+impl Line {
+    /// Nothing collected.
+    pub const fn new() -> Line {
+        Line {
+            bytes: [0; LINE_BYTES],
+            length: 0,
+        }
+    }
+
+    /// Collects `text` and hands `draw` each line once its newline has
+    /// come, newline included. A line longer than [`LINE_BYTES`] is handed
+    /// over in parts as the buffer fills, whole characters only; the rest
+    /// of it follows in the next part.
+    pub fn push(&mut self, text: &str, draw: &mut dyn FnMut(&str)) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let wanted = rest
+                .find('\n')
+                .map_or(rest.len(), |at| at.saturating_add(1));
+            let room = LINE_BYTES.saturating_sub(self.length);
+            let mut taken = wanted.min(room);
+            while !rest.is_char_boundary(taken) {
+                taken = taken.saturating_sub(1);
+            }
+            let (head, tail) = rest.split_at(taken);
+            if let Some(target) = self
+                .bytes
+                .get_mut(self.length..self.length.saturating_add(taken))
+            {
+                target.copy_from_slice(head.as_bytes());
+                self.length = self.length.saturating_add(taken);
+            }
+            rest = tail;
+            // Whole, or as full as whole characters allow.
+            if head.ends_with('\n') || taken < wanted {
+                draw(self.text());
+                self.length = 0;
+            }
+        }
+    }
+
+    /// What is collected.
+    fn text(&self) -> &str {
+        let bytes = self.bytes.get(..self.length).unwrap_or_default();
+        core::str::from_utf8(bytes).unwrap_or_default()
     }
 }
 
@@ -319,6 +422,18 @@ pub fn reason(error: ScreenError) -> (&'static str, Option<u64>) {
         ScreenError::Frames { taken, .. } => (
             "the mapping took another number of table frames than expected:",
             Some(taken),
+        ),
+        ScreenError::TooWide(width) => (
+            "the mode is wider than 16384 pixels:",
+            Some(u64::from(width)),
+        ),
+        ScreenError::TooTall(height) => (
+            "the mode is taller than 16384 lines:",
+            Some(u64::from(height)),
+        ),
+        ScreenError::TooLarge(bytes) => (
+            "the mode needs more than 512 MiB of frame buffer, bytes:",
+            Some(bytes),
         ),
     }
 }
@@ -501,6 +616,68 @@ mod tests {
     }
 
     #[test]
+    fn a_mode_past_the_limits_is_refused_before_anything_is_mapped() {
+        let mode = |width: u32, height: u32, per_line: u32| ModeInformation {
+            horizontal_resolution: width,
+            vertical_resolution: height,
+            pixels_per_scan_line: per_line,
+            ..qemu_mode()
+        };
+        let size = |per_line: u32, height: u32| u64::from(per_line) * u64::from(height) * 4;
+        let checked = |width, height, per_line| {
+            check(&display(
+                mode(width, height, per_line),
+                size(per_line, height),
+            ))
+        };
+        // Real displays, 8K and 16K among them, and the limits exactly.
+        for (width, height) in [(7680, 4320), (15360, 8640), (16384, 8192), (2048, 16384)] {
+            assert!(checked(width, height, width).is_ok(), "{width} by {height}");
+        }
+        assert_eq!(MOST_BYTES, 16384 * 8192 * 4);
+        // The verifier's 65535 by 65535 with a matching size, which mapped
+        // and cleared 16 GiB: refused on its width.
+        let cases = [
+            (
+                checked(65535, 65535, 65535),
+                ScreenError::TooWide(65535),
+                "the mode is wider than 16384 pixels: 65535",
+            ),
+            (
+                checked(16385, 100, 16385),
+                ScreenError::TooWide(16385),
+                "the mode is wider than 16384 pixels: 16385",
+            ),
+            (
+                checked(100, 16385, 100),
+                ScreenError::TooTall(16385),
+                "the mode is taller than 16384 lines: 16385",
+            ),
+            (
+                checked(16384, 8193, 16384),
+                ScreenError::TooLarge(16384 * 8193 * 4),
+                "the mode needs more than 512 MiB of frame buffer, bytes: 536936448",
+            ),
+            // Long lines make a narrow mode large too.
+            (
+                checked(1280, 800, 1 << 20),
+                ScreenError::TooLarge((1 << 20) * 800 * 4),
+                "the mode needs more than 512 MiB of frame buffer, bytes: 3355443200",
+            ),
+        ];
+        for (seen, error, line) in cases {
+            assert_eq!(seen, Err(error), "{line}");
+            assert_eq!(
+                text(|out| error_line(error, out)),
+                format!("BISMUTH KERNEL SCREEN ERROR: {line}\n")
+            );
+        }
+        // The lines name the limits the code holds to.
+        assert_eq!((MOST_WIDTH, MOST_HEIGHT), (16384, 16384));
+        assert_eq!(MOST_BYTES, 512 << 20);
+    }
+
+    #[test]
     fn frame_buffers_the_device_area_refuses_are_refused() {
         // QEMU's frame buffer at 2 GiB, beside memory up to 256 MiB, maps.
         let memory = [Region {
@@ -593,6 +770,91 @@ mod tests {
         assert_eq!(early.counts(), (EARLY_BYTES as u64 - 1, 2));
         // The documented 2 KiB.
         assert_eq!(EARLY_BYTES, 2048);
+    }
+
+    fn replayed(early: &Early) -> String {
+        text(|out| early.replay(out))
+    }
+
+    #[test]
+    fn a_cut_replay_ends_its_last_row() {
+        // Whole lines that fit come back as they were.
+        let mut early = Early::new();
+        early.push("BISMUTH KERNEL TABLES OK\n");
+        assert_eq!(replayed(&early), "BISMUTH KERNEL TABLES OK\n");
+        // A line still open when nothing was lost is left open: the rest of
+        // it comes after.
+        early.push("BISMUTH KERNEL");
+        assert_eq!(replayed(&early), "BISMUTH KERNEL TABLES OK\nBISMUTH KERNEL");
+        // Cut in the middle of a line: a newline ends the replay, so the
+        // next line starts on a row of its own.
+        let mut early = Early::new();
+        early.push(&"x".repeat(EARLY_BYTES - 1));
+        early.push("yz\n");
+        assert_eq!(early.counts(), (EARLY_BYTES as u64, 2));
+        let cut = replayed(&early);
+        assert_eq!(cut.len(), EARLY_BYTES + 1);
+        assert!(cut.ends_with("xy\n"));
+        // One byte lost is enough.
+        let mut early = Early::new();
+        early.push(&"x".repeat(EARLY_BYTES - 1));
+        early.push("yz");
+        assert_eq!(early.counts(), (EARLY_BYTES as u64, 1));
+        assert!(replayed(&early).ends_with("xy\n"));
+        // Cut just after a newline: none added.
+        let mut early = Early::new();
+        early.push(&"x".repeat(EARLY_BYTES - 1));
+        early.push("\nmore\n");
+        assert_eq!(early.counts(), (EARLY_BYTES as u64, 5));
+        assert_eq!(replayed(&early).len(), EARLY_BYTES);
+    }
+
+    /// What `pushes` draw through a [`Line`], one string per draw.
+    fn draws(pushes: &[&str]) -> Vec<String> {
+        let mut line = Line::new();
+        let mut drawn = Vec::new();
+        for push in pushes {
+            line.push(push, &mut |text| drawn.push(text.to_string()));
+        }
+        drawn
+    }
+
+    #[test]
+    fn a_line_is_drawn_once_it_is_whole() {
+        // A line printed in pieces is drawn once, at its newline.
+        assert_eq!(
+            draws(&["BISMUTH KERNEL SCREEN", " frames=", "1", "\n"]),
+            ["BISMUTH KERNEL SCREEN frames=1\n"]
+        );
+        // Nothing is drawn of a line not yet ended.
+        assert!(draws(&["BISMUTH KERNEL FAULT vector=", "6"]).is_empty());
+        // One piece holding several lines and the start of the next: each
+        // whole line on its own, the rest kept for later.
+        assert_eq!(draws(&["a\nb\nc", "d\n"]), ["a\n", "b\n", "cd\n"]);
+        assert_eq!(draws(&["\n", "\n"]), ["\n", "\n"]);
+        assert!(draws(&[""]).is_empty());
+    }
+
+    #[test]
+    fn a_line_longer_than_the_buffer_is_drawn_as_it_fills() {
+        let long = "x".repeat(LINE_BYTES + 10);
+        let drawn = draws(&[&long, "\n"]);
+        assert_eq!(drawn, ["x".repeat(LINE_BYTES), "x".repeat(10) + "\n"]);
+        // Exactly full: drawn at once, the newline then on its own.
+        let full = "y".repeat(LINE_BYTES);
+        assert_eq!(draws(&[&full, "\n"]), [full.clone(), "\n".to_string()]);
+        // One byte short, then the newline: one draw of a whole line.
+        let short = "z".repeat(LINE_BYTES - 1);
+        assert_eq!(draws(&[&short, "\n"]), [short.clone() + "\n"]);
+        // A character that would not fit whole is left for the next draw.
+        let drawn = draws(&[&short, "é\n"]);
+        assert_eq!(drawn, [short.clone(), "é\n".to_string()]);
+        // What fits before that character still goes with this draw.
+        let shorter = "z".repeat(LINE_BYTES - 2);
+        let drawn = draws(&[&shorter, "aé\n"]);
+        assert_eq!(drawn, [shorter + "a", "é\n".to_string()]);
+        // The longest line the kernel prints fits with room to spare.
+        assert_eq!(LINE_BYTES, 512);
     }
 
     #[test]

@@ -139,10 +139,11 @@ impl Monitor {
     }
 
     /// A picture of the display once it has stopped changing: taken until
-    /// two in a row, `gap` apart, are the same, at most `tries` times. The
-    /// kernel draws a line on the screen just after sending it to the
-    /// serial port, so the test, which waits for the serial port, can ask
-    /// a moment too soon; once the kernel has halted the screen is still.
+    /// two in a row, `gap` apart, are the same, at most `tries` times after
+    /// the first ([`settle`]). The kernel draws a line on the screen just
+    /// after its newline has gone to the serial port, so the test, which
+    /// waits for the serial port, can ask a moment too soon; once the
+    /// kernel has halted the screen is still.
     pub fn settled_screendump(
         &mut self,
         root: &Path,
@@ -150,16 +151,11 @@ impl Monitor {
         gap: Duration,
         tries: usize,
     ) -> Result<Vec<u8>> {
-        let mut last = self.screendump(root, path)?;
-        for _ in 0..tries {
-            std::thread::sleep(gap);
-            let next = self.screendump(root, path)?;
-            if next == last {
-                return Ok(next);
-            }
-            last = next;
-        }
-        Err(format!("the screen kept changing over {tries} pictures"))
+        settle(
+            tries,
+            || self.screendump(root, path),
+            || std::thread::sleep(gap),
+        )
     }
 
     /// Ends QEMU.
@@ -168,6 +164,28 @@ impl Monitor {
         // wait for, and a failed write means it has gone already.
         let _ = self.stream.write_all(b"quit\n");
     }
+}
+
+/// The decision behind [`Monitor::settled_screendump`]: takes a picture
+/// with `take`, then up to `tries` more, calling `wait` before each, and
+/// gives back the first that is the same as the one just before it. Fails
+/// with the first error `take` gives, or if no two in a row were the same
+/// (`tries + 1` pictures in all).
+pub fn settle(
+    tries: usize,
+    mut take: impl FnMut() -> Result<Vec<u8>>,
+    mut wait: impl FnMut(),
+) -> Result<Vec<u8>> {
+    let mut last = take()?;
+    for _ in 0..tries {
+        wait();
+        let next = take()?;
+        if next == last {
+            return Ok(next);
+        }
+        last = next;
+    }
+    Err(format!("the screen kept changing over {tries} pictures"))
 }
 
 /// A picture: its size and its pixels, three bytes each, red, green and
@@ -413,6 +431,65 @@ mod tests {
         assert_eq!(
             compare(&shorter, &expected),
             Err("the screen is 1280 by 799, not 1280 by 800".to_string())
+        );
+    }
+
+    /// What [`settle`] gives with pictures `pictures` (an `Err` for a
+    /// failed capture), and how many it took and waited.
+    fn settled(tries: usize, pictures: &[Result<u8>]) -> (Result<Vec<u8>>, usize, usize) {
+        let mut taken = 0;
+        let mut waited = 0;
+        let result = settle(
+            tries,
+            || {
+                let picture = pictures
+                    .get(taken)
+                    .cloned()
+                    .expect("asked for a picture too many");
+                taken += 1;
+                picture.map(|byte| vec![byte])
+            },
+            || waited += 1,
+        );
+        (result, taken, waited)
+    }
+
+    #[test]
+    fn the_screen_counts_as_settled_at_two_same_pictures_in_a_row() {
+        // The same twice from the start: two pictures, one wait.
+        assert_eq!(settled(20, &[Ok(1), Ok(1)]), (Ok(vec![1]), 2, 1));
+        // A change, then still: the later picture.
+        assert_eq!(settled(20, &[Ok(1), Ok(2), Ok(2)]), (Ok(vec![2]), 3, 2));
+        // The same picture twice but not in a row does not count.
+        assert_eq!(
+            settled(20, &[Ok(1), Ok(2), Ok(1), Ok(1)]),
+            (Ok(vec![1]), 4, 3)
+        );
+        // Settling on the last try allowed: `tries` pictures after the
+        // first.
+        assert_eq!(settled(2, &[Ok(1), Ok(2), Ok(2)]), (Ok(vec![2]), 3, 2));
+        // Never still within the tries: no more pictures than allowed.
+        let changing = [Ok(1), Ok(2), Ok(3), Ok(4)];
+        assert_eq!(
+            settled(3, &changing),
+            (
+                Err("the screen kept changing over 3 pictures".to_string()),
+                4,
+                3
+            )
+        );
+        // No tries: one picture, never settled.
+        assert_eq!(settled(0, &[Ok(1)]).1, 1);
+        assert!(settled(0, &[Ok(1)]).0.is_err());
+        // A capture that fails ends it with its error, first or later.
+        let failed = || Err("no picture".to_string());
+        assert_eq!(
+            settled(20, &[failed()]),
+            (failed().map(|b: u8| vec![b]), 1, 0)
+        );
+        assert_eq!(
+            settled(20, &[Ok(1), failed()]),
+            (failed().map(|b: u8| vec![b]), 2, 1)
         );
     }
 

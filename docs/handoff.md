@@ -402,8 +402,11 @@ tables above, not by the builder, so the two cannot share a mistake.
    header that must hold them, with 1.1's map rules still in force; the
    builder's 1.3 layout with and without a display, over bytes that were
    not zero, and its refusal of one without a map. A 1.3 structure the
-   builder wrote, with its minor version set to 2, stands for a 1.2
-   reader: the same map, root pointer and regions, and no display. A
+   builder wrote, with its minor version set to 2, is read by this
+   reader as a 1.2 structure: the same map, root pointer and regions, and
+   no display. That test runs this reader, not an older one; a review
+   built the 1.2, 1.1 and 1.0 readers themselves and found that each
+   reads a 1.3 structure correctly, which no test here repeats. A
    corruption test on a 1.3 structure, with the display's fields among
    the targets, checks that an accepted display comes from minor version 3
    or later, as written, and never with both address and size zero.
