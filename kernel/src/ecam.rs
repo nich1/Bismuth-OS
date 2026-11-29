@@ -235,8 +235,11 @@ impl found::Config for Config<'_> {
         let offset = found::offset_in_bus(self.at, offset)?;
         // SAFETY: the bus is one mapped whole by the walk, and that mapping
         // is its only one: the kernel's one device area refused any other
-        // over its pages, and the record holding it is lent once
-        // (`kept`). The offset lies
+        // over its pages. Nothing else drives this function through it:
+        // `config` is the one way to a `Config`, and its one caller is
+        // `storage::reach` (the record holding the mapping being lent
+        // once does not show that by itself, since `config` only borrows
+        // it). The offset lies
         // inside the function's own 4 KiB, and `read_u32` refuses one not
         // aligned or outside the bus. A dword read of configuration space
         // is one configuration read (PCI Express Base Specification, ECAM),
