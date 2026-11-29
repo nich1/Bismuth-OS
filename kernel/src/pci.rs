@@ -648,30 +648,14 @@ pub fn push_device(line: &mut Line, error: DeviceError) {
     }
 }
 
-/// The line printed when the ACPI tables list an MCFG at `at` that the
-/// reader refuses with `error`: `BISMUTH KERNEL PCI NO MCFG: ` and why. The
+/// The line printed when the ACPI tables list MCFGs and the reading refused
+/// every one, the last for `error` (`acpi::Optional::Refused`):
+/// `BISMUTH KERNEL PCI NO MCFG: ` and why, as the ACPI lines word it. The
 /// kernel does without the buses, as with none listed.
-pub fn no_mcfg_line(at: u64, error: ReaderError) -> Line {
+pub fn no_mcfg_line(error: &AcpiError) -> Line {
     let mut line = Line::new(NO_MCFG);
     line.push(": ");
-    match error {
-        ReaderError::Table(error) => acpi::push_reason(
-            &mut line,
-            &AcpiError::Table {
-                name: acpi::Name::Mcfg,
-                at,
-                error,
-            },
-        ),
-        other => {
-            line.push("the MCFG at ").push_hex(at).push(match other {
-                ReaderError::BadSignature => " has the wrong signature",
-                ReaderError::Truncated => " is shorter than its reserved bytes",
-                ReaderError::PartialEntry => " is not a whole number of entries",
-                _ => " is refused by the reader",
-            });
-        }
-    }
+    acpi::push_reason(&mut line, error);
     line
 }
 
@@ -1671,7 +1655,11 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                no_mcfg_line(0xF776000, error).as_str(),
+                no_mcfg_line(&AcpiError::Mcfg {
+                    at: 0xF776000,
+                    error
+                })
+                .as_str(),
                 format!("BISMUTH KERNEL PCI NO MCFG: {text}")
             );
         }
@@ -1763,8 +1751,19 @@ mod tests {
         table[20] ^= 1;
         let error = Mcfg::read(&table).map(|_| ()).unwrap_err();
         assert_eq!(
-            no_mcfg_line(0x1000, error).as_str(),
+            no_mcfg_line(&AcpiError::Mcfg { at: 0x1000, error }).as_str(),
             "BISMUTH KERNEL PCI NO MCFG: the MCFG at 0x1000 fails its checksum"
+        );
+        // One whose stated length runs out of ACPI memory, refused before
+        // its reader saw it.
+        assert_eq!(
+            no_mcfg_line(&AcpiError::Refused {
+                name: acpi::Name::Mcfg,
+                at: 0x1000,
+                refusal: acpi::Refusal::NotAcpi
+            })
+            .as_str(),
+            "BISMUTH KERNEL PCI NO MCFG: the MCFG at 0x1000 is not in ACPI memory"
         );
     }
 }

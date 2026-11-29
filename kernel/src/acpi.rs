@@ -2,11 +2,13 @@
 //! from the root pointer the hand-off names, the table of tables (the XSDT
 //! when the root pointer has one, else the RSDT), then the interrupt
 //! controller table (MADT) it lists, which the kernel needs, and the HPET
-//! table and the MCFG, which it can do without; a listed table it cannot
-//! read is passed over with a line of its own. Every byte of the tables is
-//! parsed by the `bismuth-acpi` library; this file decides which bytes may
-//! be read, in what order, and what the lines say (`docs/kernel.md`, "The
-//! ACPI tables").
+//! table and the MCFG, which it can do without; of each of the three the
+//! first copy listed that its reader accepts is kept, and a listed table
+//! it cannot read or that is refused is passed over with a line of its own.
+//! Every byte of the tables is parsed by the `bismuth-acpi` library, and the
+//! HPET table's and the MCFG's own fields by `bismuth-timers` and
+//! `bismuth-pci`; this file decides which bytes may be read, in what order,
+//! and what the lines say (`docs/kernel.md`, "The ACPI tables").
 //!
 //! Nothing here touches memory. The tables are read through [`Memory`],
 //! which the kernel implements over the map of physical memory and the
@@ -122,6 +124,40 @@ pub enum AcpiError {
         /// the MADT.
         skipped: u64,
     },
+    /// Every MADT listed was refused: `tried` of them, the last at `at`
+    /// for `why`.
+    NoGoodMadt {
+        /// The last one's physical address.
+        at: u64,
+        /// Why it was refused.
+        why: Why,
+        /// How many MADTs were listed and refused.
+        tried: u64,
+    },
+    /// The `bismuth-timers` reader refused the HPET table at `at`.
+    Hpet {
+        /// Its physical address.
+        at: u64,
+        /// What the reader returned.
+        error: bismuth_timers::Error,
+    },
+    /// The `bismuth-pci` reader refused the MCFG at `at`.
+    Mcfg {
+        /// Its physical address.
+        at: u64,
+        /// What the reader returned.
+        error: bismuth_pci::Error,
+    },
+}
+
+/// Why a MADT was refused: its bytes may not be read, or the reader
+/// refused them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// Its stated length runs out of what may be read.
+    Refused(Refusal),
+    /// The reader refused it.
+    Table(TableError),
 }
 
 /// A listed table the reading passed over, because it could not be read
@@ -353,9 +389,40 @@ const HPET_SIGNATURE: [u8; 4] = *b"HPET";
 /// Description").
 const MCFG_SIGNATURE: [u8; 4] = *b"MCFG";
 
+/// A table the kernel can do without, as the reading left it: the first
+/// listed copy its reader accepted, or why there is none.
+#[derive(Debug, Clone, Copy)]
+pub enum Optional<T> {
+    /// The first copy listed that its reader accepted, as the reader
+    /// returned it: nothing later reads it again.
+    Accepted(T),
+    /// Copies were listed and every one was refused: why the last one was,
+    /// so that the line saying the kernel does without it can say why even
+    /// when its skip line was past [`SKIPS_SHOWN`].
+    Refused(AcpiError),
+    /// None is listed, or none whose header could be read.
+    Unlisted,
+}
+
+impl<T> Optional<T> {
+    /// The accepted table, if there is one.
+    pub fn accepted(&self) -> Option<&T> {
+        match self {
+            Optional::Accepted(table) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// Whether no copy has been accepted yet, so that the next one listed
+    /// is to be tried.
+    fn open(&self) -> bool {
+        !matches!(self, Optional::Accepted(_))
+    }
+}
+
 /// What the kernel keeps of the ACPI tables: the MADT's summary with the
-/// reading's counts, the MADT itself, and the HPET table's and the MCFG's
-/// addresses and bytes if they are listed and could be read.
+/// reading's counts, the MADT itself, and the HPET table and the MCFG, each
+/// the first listed copy its own reader accepted, or why there is none.
 #[derive(Debug, Clone, Copy)]
 pub struct Tables<'a> {
     /// What [`summarize`] counts, and how many tables were listed, read and
@@ -363,44 +430,79 @@ pub struct Tables<'a> {
     pub summary: Summary,
     /// The MADT, checked.
     pub madt: Madt<'a>,
-    /// The first HPET table listed that could be read, its physical address
-    /// and its bytes, exactly its stated length; the `bismuth-timers`
-    /// library checks and reads it.
-    pub hpet: Option<(u64, &'a [u8])>,
-    /// The first MCFG listed that could be read, the same way; the
-    /// `bismuth-pci` library checks and reads it.
-    pub mcfg: Option<(u64, &'a [u8])>,
+    /// The HPET table, checked by the `bismuth-timers` reader.
+    pub hpet: Optional<bismuth_timers::hpet::Description<'a>>,
+    /// The MCFG, checked by the `bismuth-pci` reader.
+    pub mcfg: Optional<bismuth_pci::Mcfg<'a>>,
 }
 
 /// Reads the root pointer `handoff` names, the table of tables it names,
-/// and the header of every table that lists, in order, through `memory`;
-/// the first MADT, the first HPET table and the first MCFG are read whole.
+/// and the header of every table that lists, in order, through `memory`.
 /// Each table is read in two steps: its header, whose length says how many
 /// bytes the whole table takes, then exactly that many; the root pointer in
-/// up to three, as [`Rsdp::length`] asks. The MADT is checked by the
-/// reader and counted ([`summarize`]); the other two are only kept, for
-/// their own readers.
+/// up to three, as [`Rsdp::length`] asks. A MADT, an HPET table or an MCFG
+/// listed before one of its kind has been accepted is read whole and given
+/// to its own reader (`bismuth-acpi`'s, `bismuth-timers`' and
+/// `bismuth-pci`'s); the first copy of each kind its reader accepts is the
+/// one kept. The MADT is counted ([`summarize`]).
 ///
 /// The kernel needs the root pointer, the table of tables and the MADT: any
-/// of them that may not be read or is malformed is the error returned, and
-/// so is a list with no MADT. Any other listed table that may not be read
-/// (a header outside ACPI memory or stating a length shorter than a header,
-/// an HPET table or MCFG whose stated length runs out of ACPI memory) is
-/// handed to `skipped` and passed over: the kernel does without it. An
-/// unreadable header may hide a MADT too; it is passed over the same way,
-/// and the first MADT listed after it whose header can be read is the one
-/// read. Only when no listed MADT has a header that can be read is the
-/// error [`AcpiError::NoMadt`], with the count of tables skipped. The bodies
+/// of the first two that may not be read or is malformed is the error
+/// returned. Any listed table that may not be read (a header outside ACPI
+/// memory or stating a length shorter than a header) is handed to
+/// `skipped` and passed over, and so is a copy of a kept kind whose stated
+/// length runs out of ACPI memory or that its reader refuses: a later copy
+/// of its kind is tried instead. When no MADT is accepted the error is
+/// [`AcpiError::NoGoodMadt`], with the last one's reason and how many were
+/// tried, or, if none had a header that could be read,
+/// [`AcpiError::NoMadt`], with the count of tables skipped. An HPET table
+/// or MCFG none of whose copies is accepted is [`Optional::Refused`] with
+/// the last reason, and one not listed [`Optional::Unlisted`]. The bodies
 /// of the tables not kept are not read, so their checksums are not checked.
 pub fn read_tables<'m, M: Memory>(
     handoff: &Handoff,
     memory: &'m M,
     skipped: &mut impl FnMut(Skip),
 ) -> Result<Tables<'m>, AcpiError> {
+    let kept = keep_tables(handoff, memory, skipped)?;
+    Ok(Tables {
+        summary: Summary {
+            listed: kept.listed,
+            read: kept.read,
+            skipped: kept.skipped,
+            ..summarize(&kept.madt)
+        },
+        madt: kept.madt,
+        hpet: kept.hpet,
+        mcfg: kept.mcfg,
+    })
+}
+
+/// What [`keep_tables`] found: the tables kept, and how many tables were
+/// listed, read and skipped.
+struct Kept<'a> {
+    madt: Madt<'a>,
+    hpet: Optional<bismuth_timers::hpet::Description<'a>>,
+    mcfg: Optional<bismuth_pci::Mcfg<'a>>,
+    listed: u64,
+    read: u64,
+    skipped: u64,
+}
+
+/// The reading of [`read_tables`] up to the MADT's count. A function of its
+/// own, never inlined, so that its frame is gone before [`summarize`]'s,
+/// with its 4 KiB bitmap, is on the stack.
+#[inline(never)]
+fn keep_tables<'m, M: Memory>(
+    handoff: &Handoff,
+    memory: &'m M,
+    skipped: &mut impl FnMut(Skip),
+) -> Result<Kept<'m>, AcpiError> {
     let (name, list_at, list) = table_list(handoff, memory)?;
-    let mut madt = None;
-    let mut hpet = None;
-    let mut mcfg = None;
+    let mut madt: Optional<Madt> = Optional::Unlisted;
+    let mut hpet = Optional::Unlisted;
+    let mut mcfg = Optional::Unlisted;
+    let mut tried = 0u64;
     let (mut listed, mut read, mut skips) = (0u64, 0u64, 0u64);
     for address in list.addresses() {
         let entry = listed;
@@ -416,38 +518,81 @@ pub fn read_tables<'m, M: Memory>(
                 continue;
             }
         };
-        if signature == MADT_SIGNATURE && madt.is_none() {
-            let whole = Madt::read(table(memory, Name::Madt, address)?)
-                .map_err(|error| table_error(Name::Madt, address, error))?;
-            madt = Some(whole);
-        } else if let Some((slot, name)) = match signature {
-            HPET_SIGNATURE if hpet.is_none() => Some((&mut hpet, Name::Hpet)),
-            MCFG_SIGNATURE if mcfg.is_none() => Some((&mut mcfg, Name::Mcfg)),
-            _ => None,
-        } {
-            match table(memory, name, address) {
-                Ok(bytes) => *slot = Some((address, bytes)),
-                Err(error) => {
-                    skip(error);
-                    continue;
-                }
+        let refused = match signature {
+            MADT_SIGNATURE if madt.open() => {
+                tried = tried.saturating_add(1);
+                accept(&mut madt, memory, Name::Madt, address, |bytes| {
+                    Madt::read(bytes).map_err(|error| table_error(Name::Madt, address, error))
+                })
             }
+            HPET_SIGNATURE if hpet.open() => accept(&mut hpet, memory, Name::Hpet, address, |b| {
+                bismuth_timers::hpet::Description::read(b)
+                    .map_err(|error| AcpiError::Hpet { at: address, error })
+            }),
+            MCFG_SIGNATURE if mcfg.open() => accept(&mut mcfg, memory, Name::Mcfg, address, |b| {
+                bismuth_pci::Mcfg::read(b).map_err(|error| AcpiError::Mcfg { at: address, error })
+            }),
+            _ => None,
+        };
+        match refused {
+            Some(error) => skip(error),
+            None => read = read.saturating_add(1),
         }
-        read = read.saturating_add(1);
     }
-    let madt = madt.ok_or(AcpiError::NoMadt {
-        name,
-        at: list_at,
-        skipped: skips,
-    })?;
-    let mut summary = summarize(&madt);
-    (summary.listed, summary.read, summary.skipped) = (listed, read, skips);
-    Ok(Tables {
-        summary,
+    let madt = match madt {
+        Optional::Accepted(table) => table,
+        Optional::Refused(last) => return Err(no_good_madt(last, tried)),
+        Optional::Unlisted => {
+            return Err(AcpiError::NoMadt {
+                name,
+                at: list_at,
+                skipped: skips,
+            });
+        }
+    };
+    Ok(Kept {
         madt,
         hpet,
         mcfg,
+        listed,
+        read,
+        skipped: skips,
     })
+}
+
+/// Reads the table `name` at `at` whole through `memory` and gives it to
+/// `reader`: if it accepts, `slot` holds it; if not, or if the table may
+/// not be read, `slot` holds why, which is also returned for the skip.
+fn accept<'m, M: Memory, T>(
+    slot: &mut Optional<T>,
+    memory: &'m M,
+    name: Name,
+    at: u64,
+    reader: impl FnOnce(&'m [u8]) -> Result<T, AcpiError>,
+) -> Option<AcpiError> {
+    match table(memory, name, at).and_then(reader) {
+        Ok(table) => {
+            *slot = Optional::Accepted(table);
+            None
+        }
+        Err(error) => {
+            *slot = Optional::Refused(error);
+            Some(error)
+        }
+    }
+}
+
+/// The error when every one of `tried` MADTs was refused, the last for
+/// `last`.
+fn no_good_madt(last: AcpiError, tried: u64) -> AcpiError {
+    let at_why = |at, why| AcpiError::NoGoodMadt { at, why, tried };
+    match last {
+        AcpiError::Refused { at, refusal, .. } => at_why(at, Why::Refused(refusal)),
+        AcpiError::Table { at, error, .. } => at_why(at, Why::Table(error)),
+        // A MADT is refused only by the reading or by its reader, so no
+        // other error reaches here; it would be returned as it is.
+        other => other,
+    }
 }
 
 /// The table of tables the root pointer `handoff` names leads to: which
@@ -588,8 +733,9 @@ impl Line {
 /// The line the kernel prints once it has read the MADT: `BISMUTH KERNEL
 /// ACPI processors=<n> more=<n> lapic=<address> ioapics=<n>
 /// ioapic=<address or none> overrides=<n> pic=<0 or 1> x2nmis=<n>
-/// listed=<n> read=<n> skipped=<n>`.
-pub fn summary_line(summary: &Summary) -> Line {
+/// listed=<n> read=<n> skipped=<n> stack=<bytes>`, the last how deep below
+/// the stack's top the reading took the stack.
+pub fn summary_line(summary: &Summary, stack: u64) -> Line {
     let mut line = Line::new("BISMUTH KERNEL ACPI processors=");
     line.push_decimal(summary.processors)
         .push(" more=")
@@ -614,7 +760,9 @@ pub fn summary_line(summary: &Summary) -> Line {
         .push(" read=")
         .push_decimal(summary.read)
         .push(" skipped=")
-        .push_decimal(summary.skipped);
+        .push_decimal(summary.skipped)
+        .push(" stack=")
+        .push_decimal(stack);
     line
 }
 
@@ -632,9 +780,40 @@ pub fn skip_line(skip: &Skip) -> Line {
     line
 }
 
+/// Which skipped tables get a line: the first [`SKIPS_SHOWN`], then one
+/// line with the count of the rest. The reason a skipped HPET table or MCFG
+/// was refused is not only on its skip line: [`Optional::Refused`] keeps
+/// the last one for the line that says the kernel does without it.
+#[derive(Debug, Default)]
+pub struct SkipLines {
+    /// How many skips it has been given.
+    skipped: u64,
+}
+
+impl SkipLines {
+    /// No skips yet.
+    pub fn new() -> SkipLines {
+        SkipLines { skipped: 0 }
+    }
+
+    /// Counts `skip`, and gives its line if it is among the first
+    /// [`SKIPS_SHOWN`].
+    pub fn line(&mut self, skip: &Skip) -> Option<Line> {
+        let shown = self.skipped < SKIPS_SHOWN;
+        self.skipped = self.skipped.saturating_add(1);
+        shown.then(|| skip_line(skip))
+    }
+
+    /// Once the reading is over, `BISMUTH KERNEL ACPI SKIPPED <n> more`
+    /// with the count of the skips that had no line, if any.
+    pub fn more(&self) -> Option<Line> {
+        more_skipped_line(self.skipped)
+    }
+}
+
 /// After `skipped` tables were skipped, the line that says how many had no
 /// line of their own, `BISMUTH KERNEL ACPI SKIPPED <n> more`, if any.
-pub fn more_skipped_line(skipped: u64) -> Option<Line> {
+fn more_skipped_line(skipped: u64) -> Option<Line> {
     let more = skipped.checked_sub(SKIPS_SHOWN).filter(|&more| more > 0)?;
     let mut line = Line::new("BISMUTH KERNEL ACPI SKIPPED ");
     line.push_decimal(more).push(" more");
@@ -660,6 +839,9 @@ pub fn push_reason(line: &mut Line, error: &AcpiError) {
         AcpiError::Refused { name, at, .. }
         | AcpiError::Table { name, at, .. }
         | AcpiError::NoMadt { name, at, .. } => (name, at),
+        AcpiError::NoGoodMadt { at, .. } => (Name::Madt, at),
+        AcpiError::Hpet { at, .. } => (Name::Hpet, at),
+        AcpiError::Mcfg { at, .. } => (Name::Mcfg, at),
     };
     line.push("the ")
         .push(name.text())
@@ -667,32 +849,8 @@ pub fn push_reason(line: &mut Line, error: &AcpiError) {
         .push_hex(at)
         .push(" ");
     match *error {
-        AcpiError::Refused { refusal, .. } => {
-            line.push(match refusal {
-                Refusal::OutsideReach => "reaches past the map of physical memory",
-                Refusal::LeftOut => "is in a 2 MiB block the map leaves out",
-                Refusal::Uncovered => "is in memory the map does not cover",
-                Refusal::NotAcpi => "is not in ACPI memory",
-            });
-        }
-        AcpiError::Table { error, .. } => {
-            match error {
-                TableError::Truncated => line.push("is cut short"),
-                TableError::BadSignature => line.push("has the wrong signature"),
-                TableError::BadChecksum => line.push("fails its checksum"),
-                TableError::BadExtendedChecksum => line.push("fails its extended checksum"),
-                TableError::LengthTooShort => line.push("states a length shorter than its fields"),
-                TableError::LengthPastEnd => line.push("states a length past its bytes"),
-                TableError::NoRootTable => line.push("names no table of tables"),
-                TableError::PartialEntry => line.push("is not a whole number of entries"),
-                TableError::EntryTooShort { offset } => line
-                    .push("has an entry too short for its type at offset ")
-                    .push_decimal(offset as u64),
-                TableError::EntryPastEnd { offset } => line
-                    .push("has an entry running past its end at offset ")
-                    .push_decimal(offset as u64),
-            };
-        }
+        AcpiError::Refused { refusal, .. } => push_refusal(line, refusal),
+        AcpiError::Table { error, .. } => push_table_error(line, error),
         AcpiError::NoMadt { skipped, .. } => {
             line.push("lists no MADT");
             if skipped > 0 {
@@ -700,8 +858,72 @@ pub fn push_reason(line: &mut Line, error: &AcpiError) {
                     .push_decimal(skipped);
             }
         }
+        AcpiError::NoGoodMadt { why, tried, .. } => {
+            match why {
+                Why::Refused(refusal) => push_refusal(line, refusal),
+                Why::Table(error) => push_table_error(line, error),
+            }
+            // One tried is the MADT the line names.
+            if tried > 1 {
+                line.push("; MADTs tried: ").push_decimal(tried);
+            }
+        }
+        AcpiError::Hpet { error, .. } => match error {
+            bismuth_timers::Error::Table(error) => push_table_error(line, error),
+            bismuth_timers::Error::BadSignature => push_table_error(line, TableError::BadSignature),
+            bismuth_timers::Error::Truncated => {
+                line.push("is shorter than its 56 bytes");
+            }
+            bismuth_timers::Error::BaseNotInMemory => {
+                line.push("puts the registers outside memory");
+            }
+            _ => {
+                line.push("is refused by the reader");
+            }
+        },
+        AcpiError::Mcfg { error, .. } => match error {
+            bismuth_pci::Error::Table(error) => push_table_error(line, error),
+            bismuth_pci::Error::BadSignature => push_table_error(line, TableError::BadSignature),
+            bismuth_pci::Error::Truncated => {
+                line.push("is shorter than its reserved bytes");
+            }
+            bismuth_pci::Error::PartialEntry => push_table_error(line, TableError::PartialEntry),
+            _ => {
+                line.push("is refused by the reader");
+            }
+        },
         AcpiError::NoRoot => {}
     }
+}
+
+/// Adds why a range may not be read.
+fn push_refusal(line: &mut Line, refusal: Refusal) {
+    line.push(match refusal {
+        Refusal::OutsideReach => "reaches past the map of physical memory",
+        Refusal::LeftOut => "is in a 2 MiB block the map leaves out",
+        Refusal::Uncovered => "is in memory the map does not cover",
+        Refusal::NotAcpi => "is not in ACPI memory",
+    });
+}
+
+/// Adds what the ACPI reader refused.
+fn push_table_error(line: &mut Line, error: TableError) {
+    match error {
+        TableError::Truncated => line.push("is cut short"),
+        TableError::BadSignature => line.push("has the wrong signature"),
+        TableError::BadChecksum => line.push("fails its checksum"),
+        TableError::BadExtendedChecksum => line.push("fails its extended checksum"),
+        TableError::LengthTooShort => line.push("states a length shorter than its fields"),
+        TableError::LengthPastEnd => line.push("states a length past its bytes"),
+        TableError::NoRootTable => line.push("names no table of tables"),
+        TableError::PartialEntry => line.push("is not a whole number of entries"),
+        TableError::EntryTooShort { offset } => line
+            .push("has an entry too short for its type at offset ")
+            .push_decimal(offset as u64),
+        TableError::EntryPastEnd { offset } => line
+            .push("has an entry running past its end at offset ")
+            .push_decimal(offset as u64),
+    };
 }
 
 #[cfg(test)]
@@ -908,9 +1130,10 @@ mod tests {
         let summary = read_with(Some(ROOT), tables()).expect("read");
         assert_eq!(summary, QEMU);
         assert_eq!(
-            summary_line(&summary).as_str(),
+            summary_line(&summary, 16_328).as_str(),
             "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
-             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0"
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=6 skipped=0 \
+             stack=16328"
         );
     }
 
@@ -926,10 +1149,11 @@ mod tests {
         assert_eq!(tables.summary, QEMU);
         assert_eq!(tables.madt.table().signature(), *b"APIC");
         // Listed after the MADT, so the reading goes on past it.
-        let (at, hpet) = tables.hpet.expect("QEMU lists an HPET");
-        assert_eq!(at, 0x0F77_7000);
-        let read = bismuth_timers::hpet::Description::read(hpet).expect("an HPET table");
+        let read = tables.hpet.accepted().expect("QEMU lists an HPET");
+        assert_eq!(at_in(&memory, read.table().bytes()), 0x0F77_7000);
+        // Already read by its reader: what the clock is given.
         assert_eq!(read.base(), 0xFED0_0000);
+        assert_eq!(read.table().bytes().len(), 56);
         // Without it, none is kept and the MADT still is.
         let mut image = super::tests::tables();
         let start = (0x0F77_7000 - IMAGE) as usize;
@@ -939,7 +1163,7 @@ mod tests {
             image,
         };
         let tables = read_tables(&memory.handoff, &memory, &mut |_| {}).expect("read");
-        assert!(tables.hpet.is_none());
+        assert!(matches!(tables.hpet, Optional::Unlisted));
         assert_eq!(tables.summary, QEMU);
     }
 
@@ -1091,13 +1315,29 @@ mod tests {
         let mut skips = Vec::new();
         let read =
             read_tables(&memory.handoff, &memory, &mut |skip| skips.push(skip)).map(|tables| {
-                (
-                    tables.summary,
-                    tables.hpet.map(|(at, _)| at),
-                    tables.mcfg.map(|(at, _)| at),
-                )
+                let (hpet, mcfg) = kept_at(&memory, &tables);
+                (tables.summary, hpet, mcfg)
             });
         (read, skips)
+    }
+
+    /// The physical address of `bytes`, lent from `memory`'s image.
+    fn at_in(memory: &Captured, bytes: &[u8]) -> u64 {
+        bytes.as_ptr() as u64 - memory.image.as_ptr() as u64 + IMAGE
+    }
+
+    /// Where the HPET table and the MCFG `tables` kept lie, if it kept them.
+    fn kept_at(memory: &Captured, tables: &Tables) -> (Option<u64>, Option<u64>) {
+        (
+            tables
+                .hpet
+                .accepted()
+                .map(|hpet| at_in(memory, hpet.table().bytes())),
+            tables
+                .mcfg
+                .accepted()
+                .map(|mcfg| at_in(memory, mcfg.table().bytes())),
+        )
     }
 
     /// QEMU's tables with the XSDT's entry `entry` changed to `address`.
@@ -1233,27 +1473,35 @@ mod tests {
             kept(stating(MADT, 0)),
             none(vec![bad_skip(1, MADT, TableError::LengthTooShort)])
         );
-        // Its header read, the rest wrong: the error, with nothing skipped.
+        // Its header read, the rest wrong: skipped, as a later copy might
+        // be good, and then the error names it, the one MADT tried.
         assert_eq!(
             kept(unsummed(MADT)),
             (
-                Err(AcpiError::Table {
-                    name: Name::Madt,
+                Err(AcpiError::NoGoodMadt {
                     at: MADT,
-                    error: TableError::BadChecksum
+                    why: Why::Table(TableError::BadChecksum),
+                    tried: 1
                 }),
-                vec![]
+                vec![Skip {
+                    entry: 1,
+                    error: AcpiError::Table {
+                        name: Name::Madt,
+                        at: MADT,
+                        error: TableError::BadChecksum
+                    }
+                }]
             )
         );
         assert_eq!(
             kept(stating(MADT, 0x10_0000)),
             (
-                Err(AcpiError::Refused {
-                    name: Name::Madt,
+                Err(AcpiError::NoGoodMadt {
                     at: MADT,
-                    refusal: Refusal::NotAcpi
+                    why: Why::Refused(Refusal::NotAcpi),
+                    tried: 1
                 }),
-                vec![]
+                vec![skip(1, Name::Madt, MADT, Refusal::NotAcpi)]
             )
         );
         // A skipped table before it does not stop it from being read.
@@ -1305,21 +1553,61 @@ mod tests {
                 ),
                 "{name:?}"
             );
-            // A failing checksum is for its own reader to find: it is kept.
+            // A failing checksum, found by its own reader during the
+            // reading: skipped the same way, and its reason kept.
+            let refusal = if entry == 2 {
+                AcpiError::Hpet {
+                    at,
+                    error: bismuth_timers::Error::Table(TableError::BadChecksum),
+                }
+            } else {
+                AcpiError::Mcfg {
+                    at,
+                    error: bismuth_pci::Error::Table(TableError::BadChecksum),
+                }
+            };
             assert_eq!(
                 kept(unsummed(at)),
-                (Ok((QEMU, Some(HPET), Some(MCFG))), vec![]),
+                (
+                    missing(with_skips(1)),
+                    vec![Skip {
+                        entry,
+                        error: refusal
+                    }]
+                ),
                 "{name:?}"
             );
+            let why = refused_why(unsummed(at));
+            assert_eq!(
+                why,
+                if entry == 2 {
+                    (Some(refusal), None)
+                } else {
+                    (None, Some(refusal))
+                }
+            );
+            // An unreadable header gives no reason of its kind: it may not
+            // have been one.
+            assert_eq!(refused_why(moved(entry, RESERVED_AT)), (None, None));
         }
-        // The kept bytes with a failing checksum are refused by the
-        // readers, which is where the kernel falls back.
-        let image = unsummed(HPET);
-        let start = (HPET - IMAGE) as usize;
-        assert!(bismuth_timers::hpet::Description::read(&image[start..start + 56]).is_err());
-        let image = unsummed(MCFG);
-        let start = (MCFG - IMAGE) as usize;
-        assert!(bismuth_pci::Mcfg::read(&image[start..start + 60]).is_err());
+    }
+
+    /// Why the HPET table and the MCFG were not kept from `image`, when
+    /// they were listed and refused.
+    fn refused_why(image: Vec<u8>) -> (Option<AcpiError>, Option<AcpiError>) {
+        let bytes = handoff_bytes(Some(ROOT));
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured { handoff, image };
+        let tables = read_tables(&memory.handoff, &memory, &mut |_| {}).expect("read");
+        (why(&tables.hpet), why(&tables.mcfg))
+    }
+
+    /// The reason `optional` holds, if it was refused.
+    fn why<T>(optional: &Optional<T>) -> Option<AcpiError> {
+        match optional {
+            Optional::Refused(error) => Some(*error),
+            _ => None,
+        }
     }
 
     #[test]
@@ -1406,16 +1694,56 @@ mod tests {
         });
         assert!(longest.as_str().ends_with("physical memory"));
         assert!(longest.as_str().len() < Line::CAPACITY);
-        // At most eight lines, then one with the rest's count.
-        assert_eq!(SKIPS_SHOWN, 8);
-        assert!(more_skipped_line(0).is_none());
-        assert!(more_skipped_line(8).is_none());
-        assert_eq!(
-            more_skipped_line(9).expect("a line").as_str(),
-            "BISMUTH KERNEL ACPI SKIPPED 1 more"
-        );
         assert_eq!(
             more_skipped_line(u64::MAX).expect("a line").as_str(),
+            "BISMUTH KERNEL ACPI SKIPPED 18446744073709551607 more"
+        );
+    }
+
+    /// The lines [`SkipLines`] gives for `count` skips, entries 0 up, as
+    /// the kernel prints them: each skip's line as it comes, then the count
+    /// of the rest.
+    fn skip_lines(count: u64) -> Vec<String> {
+        let mut lines = SkipLines::new();
+        let mut printed = Vec::new();
+        for entry in 0..count {
+            if let Some(line) = lines.line(&skip(entry, Name::Listed, 0xA_0000, Refusal::Uncovered))
+            {
+                printed.push(line.as_str().to_string());
+            }
+        }
+        printed.extend(lines.more().map(|line| line.as_str().to_string()));
+        printed
+    }
+
+    #[test]
+    fn the_skip_lines_stop_at_eight_then_count_the_rest() {
+        let line = |entry: u64| {
+            format!(
+                "BISMUTH KERNEL ACPI SKIPPED entry {entry}: the table at 0xa0000 is in memory \
+                 the map does not cover"
+            )
+        };
+        let first = |count: u64| (0..count).map(line).collect::<Vec<_>>();
+        assert_eq!(SKIPS_SHOWN, 8);
+        assert_eq!(skip_lines(0), Vec::<String>::new());
+        assert_eq!(skip_lines(1), first(1));
+        assert_eq!(skip_lines(8), first(8));
+        let mut nine = first(8);
+        nine.push("BISMUTH KERNEL ACPI SKIPPED 1 more".to_string());
+        assert_eq!(skip_lines(9), nine);
+        let mut many = first(8);
+        many.push("BISMUTH KERNEL ACPI SKIPPED 9992 more".to_string());
+        assert_eq!(skip_lines(10_000), many);
+        // The count saturates rather than wrap.
+        let mut lines = SkipLines {
+            skipped: u64::MAX - 1,
+        };
+        let one = skip(0, Name::Listed, 0, Refusal::Uncovered);
+        assert!(lines.line(&one).is_none());
+        assert!(lines.line(&one).is_none());
+        assert_eq!(
+            lines.more().expect("a line").as_str(),
             "BISMUTH KERNEL ACPI SKIPPED 18446744073709551607 more"
         );
     }
@@ -1469,19 +1797,32 @@ mod tests {
     fn a_damaged_madt_is_refused() {
         // The byte the boot stage's `damage-madt` feature flips: the low
         // byte of the OEM revision, at 24.
+        // The only MADT listed, so the error names it as before.
+        let no_good = |why| {
+            Err(AcpiError::NoGoodMadt {
+                at: MADT,
+                why,
+                tried: 1,
+            })
+        };
         let mut image = tables();
         let byte = image[(MADT - IMAGE) as usize + 24] ^ 0x01;
         put(&mut image, MADT + 24, &[byte]);
+        let read = read_with(Some(ROOT), image);
+        assert_eq!(read, no_good(Why::Table(TableError::BadChecksum)));
+        // The line the `damaged-madt` scenario expects.
         assert_eq!(
-            read_with(Some(ROOT), image),
-            bad(Name::Madt, MADT, TableError::BadChecksum)
+            error_line(&read.unwrap_err()).as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
         );
         // A length past ACPI memory is refused before the whole is read.
         let mut image = tables();
         put(&mut image, MADT + 4, &0x10_0000u32.to_le_bytes());
+        let read = read_with(Some(ROOT), image);
+        assert_eq!(read, no_good(Why::Refused(Refusal::NotAcpi)));
         assert_eq!(
-            read_with(Some(ROOT), image),
-            refused(Name::Madt, MADT, Refusal::NotAcpi)
+            error_line(&read.unwrap_err()).as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 is not in ACPI memory"
         );
         // An entry whose length is zero.
         let mut image = tables();
@@ -1489,7 +1830,7 @@ mod tests {
         fix(&mut image, MADT, 120, 9);
         assert_eq!(
             read_with(Some(ROOT), image),
-            bad(Name::Madt, MADT, TableError::EntryTooShort { offset: 44 })
+            no_good(Why::Table(TableError::EntryTooShort { offset: 44 }))
         );
     }
 
@@ -1523,11 +1864,14 @@ mod tests {
             image: tables(),
         };
         let tables = read_tables(&memory.handoff, &memory, &mut |_| {}).expect("read");
-        let (at, bytes) = tables.mcfg.expect("listed");
-        assert_eq!(at, MCFG);
-        // Its stated length, exactly, from its own header.
+        let mcfg = tables.mcfg.accepted().expect("listed");
+        assert_eq!(kept_at(&memory, &tables).1, Some(MCFG));
+        // Its stated length, exactly, from its own header, already read by
+        // its reader: what the walk is given.
+        let bytes = mcfg.table().bytes();
         assert_eq!(bytes.len(), 60);
         assert_eq!(&bytes[..4], b"MCFG");
+        assert_eq!(mcfg.allocations().count(), 1);
         // Through the RSDT the same: the revision 0 root pointer.
         let mut image = super::tests::tables();
         let mut rsdp = [0u8; 20];
@@ -1541,7 +1885,7 @@ mod tests {
             image,
         };
         let tables = read_tables(&memory.handoff, &memory, &mut |_| {}).expect("read");
-        assert_eq!(tables.mcfg.map(|(at, _)| at), Some(MCFG));
+        assert_eq!(kept_at(&memory, &tables).1, Some(MCFG));
         // The MCFG's signature changed: none is listed, and that is no
         // skip.
         let mut image = super::tests::tables();
@@ -1692,7 +2036,7 @@ mod tests {
         let table = madt(3, 0, &[&local(0, 1), &nmi(u32::MAX, 1), &nmi(7, 0)]);
         let summary = summary_of(&table);
         assert_eq!((summary.x2nmis, summary.processors), (2, 1));
-        let line = summary_line(&summary);
+        let line = summary_line(&summary, 0);
         assert!(
             line.as_str().contains(" pic=0 x2nmis=2 "),
             "{}",
@@ -1729,7 +2073,7 @@ mod tests {
             summary_of(&madt(3, 0, &[&first, &second])).local,
             0x1_FEE0_0000
         );
-        let line = summary_line(&summary_of(&madt(3, 0, &[&first])));
+        let line = summary_line(&summary_of(&madt(3, 0, &[&first])), 0);
         assert!(
             line.as_str().contains(" lapic=0x1fee00000 "),
             "{}",
@@ -1765,9 +2109,9 @@ mod tests {
         );
         let none = summary_of(&madt(3, 1, &[]));
         assert_eq!(
-            summary_line(&none).as_str(),
+            summary_line(&none, 0).as_str(),
             "BISMUTH KERNEL ACPI processors=0 more=0 lapic=0xfee00000 ioapics=0 \
-             ioapic=none overrides=0 pic=1 x2nmis=0 listed=0 read=0 skipped=0"
+             ioapic=none overrides=0 pic=1 x2nmis=0 listed=0 read=0 skipped=0 stack=0"
         );
     }
 
@@ -1870,6 +2214,488 @@ mod tests {
         });
         assert!(longest.as_str().ends_with("18446744073709551615"));
         assert!(longest.as_str().len() < Line::CAPACITY);
+    }
+
+    /// Free pages of the image, between the FACP's page and the RSDT's,
+    /// where copies of tables and a new table of tables are laid out.
+    const FREE: u64 = 0x0F77_A000;
+    /// Where [`listing`] puts its table of tables: the last free page.
+    const LISTING: u64 = 0x0F77_C000;
+
+    /// QEMU's tables with `extra` laid out at their addresses, and an XSDT
+    /// listing `entries` in this order in place of QEMU's, which the root
+    /// pointer names.
+    fn listing(entries: &[u64], extra: &[(u64, Vec<u8>)]) -> Vec<u8> {
+        let mut image = tables();
+        for (at, bytes) in extra {
+            put(&mut image, *at, bytes);
+        }
+        let mut list = vec![0u8; 36];
+        list[..4].copy_from_slice(b"XSDT");
+        for at in entries {
+            list.extend_from_slice(&at.to_le_bytes());
+        }
+        let length = list.len() as u32;
+        list[4..8].copy_from_slice(&length.to_le_bytes());
+        put(&mut image, LISTING, &list);
+        fix(&mut image, LISTING, list.len(), 9);
+        put(&mut image, ROOT + 24, &LISTING.to_le_bytes());
+        fix(&mut image, ROOT, 36, 32);
+        image
+    }
+
+    /// The `length` bytes of QEMU's table at `at`.
+    fn copy_of(at: u64, length: usize) -> Vec<u8> {
+        tables()[(at - IMAGE) as usize..][..length].to_vec()
+    }
+
+    /// `bytes` with a byte past the header changed, so that only the
+    /// checksum fails.
+    fn unsummed_copy(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes[36] ^= 0x01;
+        bytes
+    }
+
+    /// `bytes` stating a length that runs out of ACPI memory from any of
+    /// the free pages.
+    fn overlong_copy(mut bytes: Vec<u8>) -> Vec<u8> {
+        bytes[4..8].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        bytes
+    }
+
+    /// The tables QEMU's XSDT lists, the kept ones by kind.
+    const QEMU_MADT: (u64, usize) = (MADT, 120);
+    const QEMU_HPET: (u64, usize) = (HPET, 56);
+    const QEMU_MCFG: (u64, usize) = (MCFG, 60);
+    const WAET: u64 = 0x0F77_5000;
+    const BGRT: u64 = 0x0F77_4000;
+
+    #[test]
+    fn a_damaged_first_madt_gives_way_to_a_good_second() {
+        // A copy of the MADT failing its checksum, listed before it.
+        let damaged = FREE;
+        let image = listing(
+            &[FACP, damaged, MADT, HPET, MCFG, WAET, BGRT],
+            &[(damaged, unsummed_copy(copy_of(MADT, 120)))],
+        );
+        let (read, skips) = kept(image);
+        let (summary, hpet, mcfg) = read.expect("the second MADT is read");
+        assert_eq!(
+            summary,
+            Summary {
+                listed: 7,
+                read: 6,
+                skipped: 1,
+                ..QEMU
+            }
+        );
+        assert_eq!((hpet, mcfg), (Some(HPET), Some(MCFG)));
+        assert_eq!(
+            skips,
+            [Skip {
+                entry: 1,
+                error: AcpiError::Table {
+                    name: Name::Madt,
+                    at: damaged,
+                    error: TableError::BadChecksum
+                }
+            }]
+        );
+    }
+
+    #[test]
+    fn a_damaged_first_hpet_table_or_mcfg_gives_way_to_a_good_second() {
+        for (at, length) in [QEMU_HPET, QEMU_MCFG] {
+            let damaged = FREE;
+            let image = listing(
+                &[FACP, MADT, damaged, HPET, MCFG, WAET, BGRT],
+                &[(damaged, unsummed_copy(copy_of(at, length)))],
+            );
+            let (read, skips) = kept(image);
+            let (summary, hpet, mcfg) = read.expect("read");
+            assert_eq!((summary.read, summary.skipped), (6, 1), "{at:#x}");
+            assert_eq!((hpet, mcfg), (Some(HPET), Some(MCFG)), "{at:#x}");
+            assert_eq!(skips.len(), 1, "{at:#x}");
+        }
+    }
+
+    /// One of the three kept kinds, for the tests of which copy is kept.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kind3 {
+        Madt,
+        Hpet,
+        Mcfg,
+    }
+
+    impl Kind3 {
+        /// QEMU's table of this kind: its address and length.
+        fn original(self) -> (u64, usize) {
+            match self {
+                Kind3::Madt => QEMU_MADT,
+                Kind3::Hpet => QEMU_HPET,
+                Kind3::Mcfg => QEMU_MCFG,
+            }
+        }
+
+        fn name(self) -> Name {
+            match self {
+                Kind3::Madt => Name::Madt,
+                Kind3::Hpet => Name::Hpet,
+                Kind3::Mcfg => Name::Mcfg,
+            }
+        }
+
+        /// How its reader refuses a copy at `at` that fails its checksum.
+        fn unsummed(self, at: u64) -> AcpiError {
+            let error = TableError::BadChecksum;
+            match self {
+                Kind3::Madt => AcpiError::Table {
+                    name: Name::Madt,
+                    at,
+                    error,
+                },
+                Kind3::Hpet => AcpiError::Hpet {
+                    at,
+                    error: bismuth_timers::Error::Table(error),
+                },
+                Kind3::Mcfg => AcpiError::Mcfg {
+                    at,
+                    error: bismuth_pci::Error::Table(error),
+                },
+            }
+        }
+    }
+
+    /// A listed copy of a kept kind: its address, its bytes if it is laid
+    /// out by the test (`None` for QEMU's own) and why it is refused, if it
+    /// is.
+    #[derive(Debug, Clone)]
+    struct Listed {
+        at: u64,
+        bytes: Option<Vec<u8>>,
+        refused: Option<AcpiError>,
+    }
+
+    /// Copies of `kind`: QEMU's own, one failing its checksum, one stating
+    /// a length that runs out of ACPI memory, a second failing its
+    /// checksum, and a good copy listed after the rest. The MADT's good
+    /// copy says there are no legacy controllers.
+    fn copies(kind: Kind3) -> [Listed; 5] {
+        let (at, length) = kind.original();
+        let original = copy_of(at, length);
+        let mut later = original.clone();
+        if kind == Kind3::Madt {
+            later[40] = 0;
+            // The checksum set again over the changed byte.
+            later[9] = 0;
+            let sum = later.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+            later[9] = sum.wrapping_neg();
+        }
+        let at_free = |n: u64| FREE + 0x200 * n;
+        [
+            Listed {
+                at,
+                bytes: None,
+                refused: None,
+            },
+            Listed {
+                at: at_free(0),
+                bytes: Some(unsummed_copy(original.clone())),
+                refused: Some(kind.unsummed(at_free(0))),
+            },
+            Listed {
+                at: at_free(1),
+                bytes: Some(overlong_copy(original.clone())),
+                refused: Some(AcpiError::Refused {
+                    name: kind.name(),
+                    at: at_free(1),
+                    refusal: Refusal::NotAcpi,
+                }),
+            },
+            Listed {
+                at: at_free(2),
+                bytes: Some(unsummed_copy(original)),
+                refused: Some(kind.unsummed(at_free(2))),
+            },
+            Listed {
+                at: at_free(3),
+                bytes: Some(later),
+                refused: None,
+            },
+        ]
+    }
+
+    /// Every order of `items`.
+    fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        if items.is_empty() {
+            return vec![vec![]];
+        }
+        let mut all = Vec::new();
+        for (i, first) in items.iter().enumerate() {
+            let mut rest = items.to_vec();
+            rest.remove(i);
+            for mut order in orders(&rest) {
+                order.insert(0, first.clone());
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    /// What the reading gives with `copies` of `kind` listed in this order,
+    /// FACP, WAET and BGRT between them, one of the other two kept kinds
+    /// before them and the other after: the result, with the kept tables as
+    /// addresses (the MADT's found from where its bytes lie), and the skips.
+    fn read_copies(
+        kind: Kind3,
+        copies: &[Listed],
+    ) -> (Result<[Option<u64>; 3], AcpiError>, Vec<Skip>, Summary) {
+        let others: Vec<Kind3> = [Kind3::Madt, Kind3::Hpet, Kind3::Mcfg]
+            .into_iter()
+            .filter(|&k| k != kind)
+            .collect();
+        let between = [FACP, WAET, BGRT];
+        let mut entries = vec![others[0].original().0];
+        for (n, copy) in copies.iter().enumerate() {
+            entries.push(between[n % 3]);
+            entries.push(copy.at);
+        }
+        entries.push(others[1].original().0);
+        let extra: Vec<(u64, Vec<u8>)> = copies
+            .iter()
+            .filter_map(|c| c.bytes.clone().map(|b| (c.at, b)))
+            .collect();
+        let image = listing(&entries, &extra);
+        let bytes = handoff_bytes(Some(ROOT));
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured { handoff, image };
+        let mut skips = Vec::new();
+        let mut summary = QEMU;
+        let read =
+            read_tables(&memory.handoff, &memory, &mut |skip| skips.push(skip)).map(|tables| {
+                summary = tables.summary;
+                let madt = at_in(&memory, tables.madt.table().bytes());
+                let (hpet, mcfg) = kept_at(&memory, &tables);
+                [Some(madt), hpet, mcfg]
+            });
+        (read, skips, summary)
+    }
+
+    /// The index of `kind` among the kept tables [`read_copies`] gives.
+    fn slot(kind: Kind3) -> usize {
+        match kind {
+            Kind3::Madt => 0,
+            Kind3::Hpet => 1,
+            Kind3::Mcfg => 2,
+        }
+    }
+
+    /// What [`read_copies`] should give for `copies` of `kind`: the first
+    /// good copy kept, every copy before it skipped with its reason, the
+    /// later ones only read; with no good copy, every copy skipped and, for
+    /// the MADT, the error naming the last and how many were tried.
+    fn expected(
+        kind: Kind3,
+        copies: &[Listed],
+    ) -> (Result<[Option<u64>; 3], AcpiError>, Vec<Skip>) {
+        let good = copies.iter().position(|c| c.refused.is_none());
+        let passed = &copies[..good.unwrap_or(copies.len())];
+        // The copies are entries 2, 4, 6, ... after the other kind first
+        // and a table between each.
+        let skips: Vec<Skip> = copies
+            .iter()
+            .enumerate()
+            .take(passed.len())
+            .map(|(n, c)| Skip {
+                entry: 2 + 2 * n as u64,
+                error: c.refused.expect("a damaged copy"),
+            })
+            .collect();
+        let mut kept = [Some(MADT), Some(HPET), Some(MCFG)];
+        kept[slot(kind)] = good.map(|g| copies[g].at);
+        let result = match (kind, good) {
+            (Kind3::Madt, None) => {
+                let last = passed.last().and_then(|c| c.refused).expect("a copy");
+                Err(no_good_madt(last, passed.len() as u64))
+            }
+            _ => Ok(kept),
+        };
+        (result, skips)
+    }
+
+    #[test]
+    fn the_first_copy_its_reader_accepts_is_kept_whatever_the_order() {
+        for kind in [Kind3::Madt, Kind3::Hpet, Kind3::Mcfg] {
+            let [good, unsummed, overlong, unsummed_again, later] = copies(kind);
+            for set in [
+                // A damaged first copy and a good second, by either damage.
+                vec![unsummed.clone(), good.clone()],
+                vec![overlong.clone(), good.clone()],
+                // Two damaged and a good third.
+                vec![unsummed.clone(), overlong.clone(), good.clone()],
+                // All damaged.
+                vec![unsummed.clone()],
+                vec![unsummed.clone(), overlong.clone()],
+                vec![unsummed.clone(), overlong.clone(), unsummed_again.clone()],
+                // Two good among damaged ones.
+                vec![
+                    unsummed.clone(),
+                    good.clone(),
+                    overlong.clone(),
+                    later.clone(),
+                ],
+            ] {
+                for order in orders(&set) {
+                    let (read, skips, summary) = read_copies(kind, &order);
+                    let (want, want_skips) = expected(kind, &order);
+                    let at: Vec<u64> = order.iter().map(|c| c.at).collect();
+                    assert_eq!((&read, &skips), (&want, &want_skips), "{kind:?} {at:#x?}");
+                    if read.is_ok() {
+                        let listed = 2 + 2 * order.len() as u64;
+                        let skipped = want_skips.len() as u64;
+                        assert_eq!(
+                            (summary.listed, summary.read, summary.skipped),
+                            (listed, listed - skipped, skipped),
+                            "{kind:?} {at:#x?}"
+                        );
+                        // The summary is of the MADT kept: the later good
+                        // copy has no legacy controllers.
+                        let first_good = order.iter().find(|c| c.refused.is_none());
+                        let later_madt =
+                            kind == Kind3::Madt && first_good.is_some_and(|c| c.at != MADT);
+                        assert_eq!(summary.legacy, !later_madt, "{kind:?} {at:#x?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_kind_with_every_copy_refused_keeps_the_last_reason() {
+        for kind in [Kind3::Hpet, Kind3::Mcfg] {
+            let [_, unsummed, overlong, ..] = copies(kind);
+            for order in orders(&[unsummed.clone(), overlong.clone()]) {
+                let last = order[1].refused;
+                let entries: Vec<u64> = [FACP, MADT, order[0].at, WAET, order[1].at, HPET, MCFG]
+                    .into_iter()
+                    .filter(|&at| at != kind.original().0)
+                    .collect();
+                let extra: Vec<(u64, Vec<u8>)> = order
+                    .iter()
+                    .map(|c| (c.at, c.bytes.clone().expect("laid out")))
+                    .collect();
+                let want = if kind == Kind3::Hpet {
+                    (last, None)
+                } else {
+                    (None, last)
+                };
+                assert_eq!(refused_why(listing(&entries, &extra)), want, "{kind:?}");
+            }
+        }
+        // Past the skip lines' limit: nine unreadable tables before a
+        // refused MCFG, whose skip line is not printed; its reason is kept.
+        let mut entries = vec![MADT, HPET];
+        entries.extend((0..9).map(|n| 0xA_0000 + n));
+        entries.push(FREE);
+        let image = listing(&entries, &[(FREE, unsummed_copy(copy_of(MCFG, 60)))]);
+        let bytes = handoff_bytes(Some(ROOT));
+        let handoff = Handoff::read(&bytes).expect("readable");
+        let memory = Captured { handoff, image };
+        let mut lines = SkipLines::new();
+        let mut printed = Vec::new();
+        let tables = read_tables(&memory.handoff, &memory, &mut |skip| {
+            printed.extend(lines.line(&skip).map(|line| line.as_str().to_string()));
+        })
+        .expect("read");
+        assert_eq!(printed.len(), 8);
+        assert!(printed.iter().all(|line| !line.contains("MCFG")));
+        assert_eq!(
+            lines.more().expect("a line").as_str(),
+            "BISMUTH KERNEL ACPI SKIPPED 2 more"
+        );
+        assert_eq!(why(&tables.mcfg), Some(Kind3::Mcfg.unsummed(FREE)));
+    }
+
+    #[test]
+    fn every_madt_refused_is_an_error_saying_how_many() {
+        let [_, unsummed, overlong, unsummed_again, _] = copies(Kind3::Madt);
+        let (read, skips, _) = read_copies(Kind3::Madt, &[unsummed, overlong, unsummed_again]);
+        assert_eq!(skips.len(), 3);
+        let error = read.expect_err("no MADT");
+        assert_eq!(
+            error_line(&error).as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf77a400 fails its checksum; MADTs \
+             tried: 3"
+        );
+        assert_eq!(
+            error_line(&AcpiError::NoGoodMadt {
+                at: FREE,
+                why: Why::Refused(Refusal::NotAcpi),
+                tried: 2
+            })
+            .as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf77a000 is not in ACPI memory; MADTs \
+             tried: 2"
+        );
+        // The only other errors pass through as they are.
+        assert_eq!(no_good_madt(AcpiError::NoRoot, 1), AcpiError::NoRoot);
+    }
+
+    #[test]
+    fn the_readers_refusals_read_as_reasons() {
+        let text = |error: AcpiError| error_line(&error).as_str().to_string();
+        let at = 0xF77_6000;
+        for (error, reason) in [
+            (
+                bismuth_pci::Error::Table(TableError::BadChecksum),
+                "fails its checksum",
+            ),
+            (bismuth_pci::Error::BadSignature, "has the wrong signature"),
+            (
+                bismuth_pci::Error::Truncated,
+                "is shorter than its reserved bytes",
+            ),
+            (
+                bismuth_pci::Error::PartialEntry,
+                "is not a whole number of entries",
+            ),
+            (
+                bismuth_pci::Error::BusOutOfRange,
+                "is refused by the reader",
+            ),
+        ] {
+            assert_eq!(
+                text(AcpiError::Mcfg { at, error }),
+                format!("BISMUTH KERNEL ACPI ERROR: the MCFG at 0xf776000 {reason}")
+            );
+        }
+        for (error, reason) in [
+            (
+                bismuth_timers::Error::Table(TableError::LengthPastEnd),
+                "states a length past its bytes",
+            ),
+            (
+                bismuth_timers::Error::BadSignature,
+                "has the wrong signature",
+            ),
+            (
+                bismuth_timers::Error::Truncated,
+                "is shorter than its 56 bytes",
+            ),
+            (
+                bismuth_timers::Error::BaseNotInMemory,
+                "puts the registers outside memory",
+            ),
+            (
+                bismuth_timers::Error::ZeroPeriod,
+                "is refused by the reader",
+            ),
+        ] {
+            assert_eq!(
+                text(AcpiError::Hpet { at, error }),
+                format!("BISMUTH KERNEL ACPI ERROR: the HPET table at 0xf776000 {reason}")
+            );
+        }
     }
 
     #[test]
