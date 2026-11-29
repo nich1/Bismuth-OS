@@ -659,6 +659,32 @@ fn module_declarations_are_read_with_their_paths() {
 }
 
 #[test]
+fn a_path_is_read_from_every_form_of_string() {
+    for (literal, path) in [
+        ("\"../../kernel/src/x.rs\"", Some("../../kernel/src/x.rs")),
+        (
+            "\"..\\\\..\\\\kernel\\\\src\\\\x.rs\"",
+            Some("../../kernel/src/x.rs"),
+        ),
+        (
+            "r\"..\\..\\kernel\\src\\x.rs\"",
+            Some("../../kernel/src/x.rs"),
+        ),
+        ("r\"a/x.rs\"", Some("a/x.rs")),
+        ("r#\"a/x.rs\"#", Some("a/x.rs")),
+        ("r##\"a/\"#x.rs\"##", Some("a/\"#x.rs")),
+        ("x", None),
+        ("r#\"a\"", None),
+    ] {
+        assert_eq!(
+            super::path_value(literal),
+            path.map(str::to_string),
+            "{literal}"
+        );
+    }
+}
+
+#[test]
 fn a_package_is_its_non_test_modules() {
     let root = crate::root();
     let packages = workspace_packages(&root).expect("reads");
@@ -871,6 +897,162 @@ fn a_file_xtask_compiles_in_is_tested_there_and_one_built_nowhere_is_refused() {
     );
 }
 
+/// A workspace of a kernel that does not build on the host and an `xtask`
+/// that compiles some of its files in, each in a way of its own. Returns
+/// the files git would see.
+fn compiled_in_workspace(folder: &Path) -> Vec<String> {
+    let mut visible = Vec::new();
+    let mut write = |name: &str, text: &str| {
+        let path = folder.join(name);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("made");
+        std::fs::write(path, text).expect("written");
+        visible.push(name.to_string());
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"kernel\", \"xtask\"]\ndefault-members = [\"xtask\"]\n",
+    );
+    write(
+        "kernel/Cargo.toml",
+        "[package]\nname = \"bismuth-kernel\"\n",
+    );
+    let kernel = [
+        "back", "rawback", "raw", "hashed", "deep", "two", "screen", "shared", "nowhere",
+    ];
+    let mut main = String::new();
+    for name in kernel {
+        main.push_str(&format!("mod {name};\n"));
+        write(
+            &format!("kernel/src/{name}.rs"),
+            "pub fn f(a: u8) -> bool { a < 1 }\n",
+        );
+    }
+    write("kernel/src/main.rs", &main);
+    write("xtask/Cargo.toml", "[package]\nname = \"xtask\"\n");
+    write(
+        "xtask/src/main.rs",
+        concat!(
+            "#[cfg(test)]\nmod helpers;\n",
+            "#[cfg(test)]\n#[path = \"..\\\\..\\\\kernel\\\\src\\\\back.rs\"]\nmod kernel_back;\n",
+            "#[cfg(test)]\n#[path = r\"..\\..\\kernel\\src\\rawback.rs\"]\nmod kernel_rawback;\n",
+            "#[cfg(test)]\n#[path = r\"../../kernel/src/raw.rs\"]\nmod kernel_raw;\n",
+            "#[cfg(test)]\n#[path = r#\"../../kernel/src/hashed.rs\"#]\nmod kernel_hashed;\n",
+            "#[cfg(test)]\n#[path = \"../../kernel/src/two.rs\"]\nmod kernel_two;\n",
+            "#[cfg(test)]\n#[path = \"../../kernel/src/two.rs\"]\nmod two_again;\n",
+            "#[path = \"../../kernel/src/screen.rs\"]\nmod kernel_screen;\n",
+            // Built outside the tests twice: still one of xtask's files.
+            "#[path = \"../../kernel/src/shared.rs\"]\nmod shared_one;\n",
+            "#[path = \"../../kernel/src/shared.rs\"]\nmod shared_two;\n",
+            "fn main() {}\n",
+        ),
+    );
+    // Reached only through a test-only module.
+    write(
+        "xtask/src/helpers.rs",
+        "#[path = \"../../kernel/src/deep.rs\"]\nmod kernel_deep;\n",
+    );
+    visible
+}
+
+/// The tests and the reason `target` gives for `file` in the workspace of
+/// [`compiled_in_workspace`] made in a scratch folder `name`, with
+/// `--package` if given.
+fn choose_in_workspace(
+    name: &str,
+    package: Option<&str>,
+    file: &str,
+) -> std::result::Result<(String, String), String> {
+    let scratch = Scratch(scratch_folder(name));
+    let visible = compiled_in_workspace(&scratch.0);
+    let options = Options {
+        package: package.map(str::to_string),
+        file: Some(scratch.0.join(file).display().to_string()),
+        ..Options::default()
+    };
+    target(&scratch.0, &options, &visible).map(|target| (target.tests.join(" "), target.why))
+}
+
+#[test]
+fn a_compiled_in_file_with_its_own_package_named_is_refused_naming_its_modules() {
+    let error = choose_in_workspace("named-own", Some("bismuth-kernel"), "kernel/src/screen.rs")
+        .expect_err("refused");
+    assert_eq!(
+        error,
+        "kernel/src/screen.rs is built only for bismuth-kernel's own target, so no test of \
+         bismuth-kernel builds it on the host; xtask compiles it in as its module \
+         kernel_screen: leave out --package, or give --package xtask"
+    );
+    let error = choose_in_workspace("named-own-two", Some("bismuth-kernel"), "kernel/src/two.rs")
+        .expect_err("refused");
+    assert!(
+        error.contains("as its modules kernel_two and two_again:"),
+        "{error}"
+    );
+    // A file compiled in nowhere is still refused as such.
+    let error =
+        choose_in_workspace("named-nowhere", None, "kernel/src/nowhere.rs").expect_err("refused");
+    assert!(error.contains("xtask compiles it in nowhere"), "{error}");
+}
+
+#[test]
+fn a_file_compiled_in_twice_runs_every_modules_tests() {
+    let (tests, why) = choose_in_workspace("twice", None, "kernel/src/two.rs").expect("chosen");
+    assert_eq!(tests, "--package xtask -- kernel_two two_again");
+    assert_eq!(
+        why,
+        "xtask compiles kernel/src/two.rs in as its modules kernel_two and two_again (#[path] \
+         modules in xtask/src/main.rs), so its tests are those modules'"
+    );
+}
+
+#[test]
+fn path_modules_behind_test_modules_in_backslashes_and_raw_strings_are_found() {
+    let scratch = Scratch(scratch_folder("compiled-in"));
+    let root = scratch.0.clone();
+    let visible = compiled_in_workspace(&root);
+    let choose = |package: Option<&str>, file: &str| {
+        let options = Options {
+            package: package.map(str::to_string),
+            file: Some(root.join(file).display().to_string()),
+            ..Options::default()
+        };
+        target(&root, &options, &visible).map(|target| (target.tests.join(" "), target.why))
+    };
+    // A path with backslashes, a raw string, one reached only through a
+    // `#[cfg(test)]` module.
+    for (file, module) in [
+        ("kernel/src/back.rs", "kernel_back"),
+        ("kernel/src/rawback.rs", "kernel_rawback"),
+        ("kernel/src/raw.rs", "kernel_raw"),
+        ("kernel/src/hashed.rs", "kernel_hashed"),
+        ("kernel/src/deep.rs", "kernel_deep"),
+    ] {
+        assert_eq!(
+            choose(None, file).map(|(tests, _)| tests),
+            Ok(format!("--package xtask {module}")),
+            "{file}"
+        );
+    }
+    let (_, why) = choose(None, "kernel/src/deep.rs").expect("chosen");
+    assert!(
+        why.contains("(a #[path] module in xtask/src/helpers.rs)"),
+        "{why}"
+    );
+    // Which files are xtask's own does not change: not those under test.
+    let packages = workspace_packages(&root).expect("reads");
+    let xtask = packages.iter().find(|p| p.name == "xtask").expect("xtask");
+    let (files, compiled) = package_files(&root, xtask).expect("lists");
+    assert_eq!(
+        files,
+        [
+            "kernel/src/screen.rs",
+            "kernel/src/shared.rs",
+            "xtask/src/main.rs"
+        ]
+    );
+    assert_eq!(compiled.len(), 10, "{compiled:?}");
+}
+
 #[test]
 fn several_line_ranges_are_accepted() {
     let ranges = |args: &[&str]| {
@@ -1013,6 +1195,24 @@ fn the_tests_and_the_lines_left_out_are_said_first() {
     assert_eq!(
         list(vec![(1, 30)])[2],
         "mutate: --lines 1-30: no other mutation of the file lies outside these lines"
+    );
+    // With --only, it counts only those kinds, and says so.
+    let options = Options {
+        list: true,
+        lines: vec![(1, 12)],
+        only: vec![Kind::Compare],
+        ..Options::default()
+    };
+    let mut said = Vec::new();
+    let visible = mirror::all_files(&fixture).expect("lists");
+    plan_and_run(&fixture, &options, &target, visible, &place, &mut |line| {
+        said.push(line.to_string())
+    })
+    .expect("lists");
+    assert_eq!(
+        said[2],
+        "mutate: --lines 1-12: 1 more mutation of the file of the kinds --only names lies \
+         outside these lines and is left out, so the run is partial"
     );
     // Without --lines there is no such line.
     let said = list(vec![]);

@@ -239,20 +239,28 @@ tests are `cargo test --package <its package>`, except for a file that
 under `#[cfg(test)]` or not (see the top of `xtask/src/main.rs`): those run
 as `--package xtask <module>`, under the module's name, which need not be
 the file's (`kernel/src/physical.rs` runs `--package xtask kernel_physical`,
-`boot/src/leave.rs` `--package xtask leave`). The command finds these by
-reading the declarations, so a new one needs no change to it. A file of a
-package that builds only for its own target (one missing from
-`default-members` in `Cargo.toml`: `boot` and `kernel`) that `xtask` does
-not compile in is refused, since no host test builds it and only the boot
-test exercises it. The first line of the output names the tests and why
+`boot/src/leave.rs` `--package xtask leave`). A file compiled in under
+several modules runs the tests of each, as `--package xtask -- <module>
+<module>` (the test program runs a test whose name holds any of them). The
+command finds these by reading the declarations in every file of `xtask`,
+its test code included, with the path in a plain or raw string and with `/`
+or `\` between names, so a new one needs no change to it; it misses one
+inside an inline `mod { ... }`, one under `cfg_attr` and a path a macro
+makes. A file of a package that builds only for its own target (one missing
+from `default-members` in `Cargo.toml`: `boot` and `kernel`) that `xtask`
+does not compile in is refused, since no host test builds it and only the
+boot test exercises it. Naming that package with `--package` for a file
+`xtask` does compile in is refused too, with the modules to use instead.
+The first line of the output names the tests and why
 they were chosen. `--test "<arguments>"` gives other arguments for `cargo
 test`, and is taken whatever the default would have been, refused file
 included. `--only` and `--lines` narrow the changes. `--lines` takes one
 range of lines or several separated by commas, and may be given more than
 once; the ranges are merged where they overlap or meet, and a range that
 is reversed, starts at 0 or ends past the file's last line is refused.
-With `--lines` the output says how many changes of the file lie outside
-the ranges, so a partial run reads as one. `--limit` with an optional
+With `--lines` the output says how many changes of the file (of the kinds
+`--only` names, if given) lie outside the ranges, so a partial run reads as
+one. `--limit` with an optional
 `--seed` (1 if not given) takes a
 sample, the same one every time for the same arguments. `--timeout` bounds
 one test run in seconds; by default the limit is five times the unchanged
