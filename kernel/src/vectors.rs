@@ -17,13 +17,16 @@
 //! `iretq`; the general-purpose registers are not saved. Their addresses go
 //! into a table, `bismuth_vector_stubs`.
 //!
-//! Two vectors return instead (`timing::returns`): the local timer's and
+//! Two vectors return instead (those [`timing::owner`] gives as
+//! `Owner::Timer` and `Owner::Spurious`, which [`stub`] maps to the
+//! returning stubs): the local timer's and
 //! the spurious interrupt's. Each has a stub of its own, which pushes its
 //! vector number and jumps to the returning path, `bismuth_returning`:
 //!
 //! 1. it pushes the nine registers a System V function may change (`rax`,
-//!    `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`) and `rbp`, which it uses;
-//!    the others (`rbx`, `rsp`, `rbp`, `r12` to `r15`) the function keeps
+//!    `rcx`, `rdx`, `rsi`, `rdi`, `r8` to `r11`), then `rbp`, which it
+//!    overwrites with the stack pointer in step 2; the others (`rbx`,
+//!    `rsp`, `r12` to `r15`) the function keeps
 //!    by the calling convention (System V AMD64 psABI, section 3.2.1);
 //!    there are no vector or x87 registers to save, since the kernel's
 //!    target uses neither (`x86_64-unknown-none` is soft-float);

@@ -1066,7 +1066,13 @@ pub const CLOCK_TOLERANCE_PERCENT: u64 = 1;
 /// disagree: a host that stalls the guest for longer than the interval
 /// timer's 16-bit count lasts (54.9 ms) between two of its readings makes
 /// it lose a turn, which one attempt alone cannot tell from a wrong clock.
-/// A wrong clock disagrees every time.
+/// A clock up to about 1% wrong is accepted by design. A clock more wrong
+/// than that can still pass: nothing limits how wide the bracket may be,
+/// so a host stall inside it widens the tolerance by the stall's length
+/// (a clock 2% wrong passes with a 100 µs stall at the wrong moment, one
+/// twice wrong with a 4.9 ms stall). That was not seen in 60 attempts in
+/// QEMU. Limiting the bracket's width, as the calibration does with
+/// [`WIDEST_BRACKET_NS`], is left for later.
 pub const CHECK_ATTEMPTS: u64 = 3;
 
 /// The HPET's and the interval timer's times over the same stretch, in

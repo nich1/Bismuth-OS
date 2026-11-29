@@ -13,9 +13,20 @@
 //! that never fires or a clock that stops ends in its own error line, never
 //! a hang.
 //!
-//! The functions that drive a device are `unsafe`: each rests on being
-//! handed the right device, which only the caller, reading the ACPI tables
-//! and mapping what they name, can know.
+//! The functions that reach a device through a mapping or address the
+//! caller hands them (`local`, `io_controller`, `reference`,
+//! `calibrate_and_tick`, `leave_running`, and the private `write`, `read`,
+//! `check_idle`, `hpet_reference`, `measure` and `stop`) are `unsafe fn`:
+//! each rests on being handed the right device, which only the caller,
+//! reading the ACPI tables and mapping what they name, can know. The rest
+//! are safe functions. `mask_legacy` and `start_pit` write only ports every
+//! PC fixes (the two 8259s, the interval timer, port 61h), so they need no
+//! device from the caller; they rely on being called as the boot order in
+//! `docs/kernel.md` gives (`mask_legacy` only when the MADT says the 8259s
+//! are there, with interrupts off), which their `unsafe` blocks state.
+//! `Reference::read` and `compare` read a `Reference`, whose HPET mapping
+//! can come only from `reference` under its contract (its source is
+//! private to this module), or the interval timer's fixed ports.
 
 use bismuth_acpi::Madt;
 use bismuth_apic::{Timer, TimerMode, Vector, io, legacy, local};

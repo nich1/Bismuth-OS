@@ -1032,7 +1032,9 @@ tested through `xtask`. In order:
    of interrupt unchanged: the spurious vector must send none
    (`vectors::check_return_path`). The path gives the registers it saved
    a pattern before restoring them, so a register it stopped saving comes
-   back wrong whatever the handler happened to leave in it. The same test
+   back wrong whatever the handler happened to leave in it. No test sets
+   the direction flag before an interrupt, so removing the path's `cld`
+   would not be noticed by any test. The same test
    runs again across a real tick once the ticks are counted ("The ticks"
    below). Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
    timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2
@@ -1143,7 +1145,14 @@ widens the bracket rather than making a disagreement. A host that stalls
 the guest for longer than one turn of the interval timer's 16-bit count
 (54.9 ms) between two of its readings makes it lose that turn, which one
 attempt cannot tell from a wrong clock, so the comparison is made up to
-`timing::CHECK_ATTEMPTS`, 3, times; a wrong clock disagrees every time.
+`timing::CHECK_ATTEMPTS`, 3, times. That does not make a wrong clock
+fail every time. A clock up to about 1% wrong is accepted by design, and
+nothing limits how wide the bracket may be, so a host stall inside it
+widens the tolerance by the stall's length and a clock more wrong can
+pass: one 2% wrong with a 100 µs stall at the wrong moment, one twice
+wrong with a 4.9 ms stall. That was not reproduced in QEMU in 60
+attempts. Limiting the bracket's width, as the calibration does with
+`timing::WIDEST_BRACKET_NS`, is left for later.
 They are emulated from the same clock in QEMU: on an idle host the
 interval timer's time was within 0.1% of the middle of the HPET's
 bracket, and on a loaded one, where stalls widen the bracket, they
@@ -1333,16 +1342,18 @@ the `PIC` line to the `TIMER` line (forcing stalls into the calibration),
 from 20.6% below to 43.5% above over 60 boots with the HPET, 31 of them
 past 5%, and from 10.2% below to 19.5% above over 30 with the interval
 timer. With the measurements of this change, on the same disk and load:
-over 210 loaded boots, from 0.12% below to 0.13% above (62,425,698 to
-62,582,468 Hz); with forced stalls, from 0.07% below to 0.07% above over
+over 210 loaded boots and 917 more, from 0.16% below to 0.19% above
+(62,401,406 to 62,620,544 Hz, the widest seen across both sets, not a
+bound); with forced stalls, from 0.07% below to 0.07% above over
 100 boots with the HPET and from 0.06% below to 0.08% above over 50 with
 the interval timer. Every boot set the first measurement aside; loaded,
 205 of the 210 took three measurements and 5 took four; with forced
 stalls most took three and some four or five, and three of the 150
 reported `agreed=0` (five measurements, four set aside, the one left
 within 0.06% of nominal). Two measurements with narrow brackets in one
-boot were never more than 0.27% apart. The ten ticks took from 96,996 to
-158,565 µs here, and up to 162 ms and 170,007 µs on loaded hosts before
+boot were never more than 0.27% apart. The ten ticks took from 91,502 to
+184,034 µs over the same 1,127 loaded boots (the widest seen, not a
+bound), and up to 162 ms and 170,007 µs on loaded hosts before
 this round, when the kernel still refused them; with even one other QEMU
 running, most boots took about 155 ms, the ticks coming about 15.5 ms
 apart. QEMU's timers follow the host's clock and fire when the host gets
@@ -1426,9 +1437,9 @@ what was running. The path's alignment adds nothing: the processor's
 five words leave the stack pointer 8 past a multiple of 16 and the
 eleven pushes bring it back to one, so its `and` never changes it; it is
 kept as a cheap safeguard, should the pushes change. The `stack=` figure
-on the `TIMER` line, from 8,928 to 9,040 bytes from the stack's top over
-the boot test's scenarios (6,720 before the register tests; 9,632 to
-9,664 since the calibration takes several measurements), includes it,
+on the `TIMER` line, from 9,632 to 9,664 bytes from the stack's top over
+the boot test's scenarios (6,720 before the register tests; 8,928 to
+9,056 while the calibration took one measurement), includes it,
 and the boot test holds it to 16 KiB.
 
 **A fault inside the handler, or with interrupts on.** A fault is

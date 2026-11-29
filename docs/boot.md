@@ -836,8 +836,8 @@ HPET, longer by however long a loaded host makes it last; 10,015,500 to
 16,101,100 ns of the HPET seen); and `BISMUTH KERNEL TIMER clock=hpet
 lapic=... measured=... wide=... agreed=... divide=16 asked=100 count=...
 ticks=10 elapsed=...us stack=...` with the rate within 5% of 62,500,000 Hz
-(59,375,000 to 65,625,000; 62,425,698 to 62,582,468 seen on a loaded
-host, against 62,105,555 to 66,035,689 with the single measurement
+(59,375,000 to 65,625,000; 62,401,406 to 62,620,544 seen over 1,127
+loaded boots, the widest seen and not a bound, against 62,105,555 to 66,035,689 with the single measurement
 before, whose highest, 5.7% above, failed the test once in twelve runs:
 `docs/kernel.md`, "Calibrating the timer", "Measured"), from 2 to 5 measurements, any number of them set
 aside, and whether two agreed either way (with none agreeing the kernel
@@ -845,7 +845,8 @@ reports their median, still held to the 5%), the
 periodic count the same range over 100, exactly 10 ticks, from 70,000 to
 2,000,000 µs for them (from below the kernel's own floor of 70%; from
 above only loosely, since under QEMU without acceleration their time
-depends on the host: 96,996 to 158,565 µs seen), and from 1 to 16,384 bytes
+depends on the host: 91,502 to 184,034 µs seen over the same boots, not
+a bound), and from 1 to 16,384 bytes
 of stack (8,928 to 9,056 seen with one measurement, 9,632 to 9,664
 with several).
 
