@@ -3168,8 +3168,10 @@ and the Metadata Pointer are 0 in every command and name nothing: no
 transfer crosses a page, and the format in use has no metadata as
 NVM Express 1.4 reads it (MS 0 in the entry FLBAS bits 3:0 name), and
 nothing that 1.4 reserves in FLBAS, that entry or DPS is set, nor more
-than 16 formats listed, so the namespace cannot have metadata a later
-revision's wider index would find ("The namespace"). All four
+than 16 formats listed, so, as far as the format in use is the one
+1.4 defines, the namespace has no metadata; a later revision's wider
+index, as recalled and not read here, would need one of those bits or
+more formats ("The namespace"). All four
 frames are ones the tracker handed the kernel and the driver keeps for
 good, so the argument of the bring-up still holds: every address the
 controller holds is one of the kernel's frames, none the firmware's,
