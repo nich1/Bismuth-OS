@@ -1079,10 +1079,58 @@ fn with_nvme(scenario: &mut Scenario, hpet: bool, buses: u64, frames: u64) -> Re
          enabled=1 ready=1 fatal=0 frames={taken} in-use=[=inuse+{in_use}]"
     );
     scenario.lines.insert(line + 1, NVME_RESET.to_string());
+    let in_use = in_use + NVME_ADMIN_FRAMES;
+    scenario.lines.insert(line + 2, nvme_enable_line(in_use));
+    scenario.lines.insert(line + 3, NVME_IDENTIFY.to_string());
     let screen = line_starting(scenario, "BISMUTH KERNEL SCREEN ")?;
     scenario.lines[screen] = screen_line(before + QEMU_NVME_BYTES, in_use);
     Ok(())
 }
+
+/// The frames the NVMe driver keeps for good once it has brought the
+/// controller up: its admin submission queue, its admin completion queue
+/// and the buffer of its Identify data (`kernel/src/storage.rs`).
+const NVME_ADMIN_FRAMES: u64 = 3;
+
+/// The kernel's line once QEMU's controller is enabled with the kernel's
+/// admin queues (`kernel/src/nvme.rs`): MSI and MSI-X each absent or off,
+/// which is all the kernel requires (QEMU 11.1.0's controller has MSI-X,
+/// off as the firmware leaves it, and no MSI; what another QEMU version
+/// lists was not established, so either is allowed); the three frames
+/// anywhere the tracker
+/// gives them; AQA with 64 submission and 256 completion entries; the
+/// command register with bus mastering and Interrupt Disable on besides
+/// decoding; CC with 64- and 16-byte entries, 4 KiB pages, round robin,
+/// the NVM command set and EN; ready, no fatal status; the wait for ready
+/// held only to CAP.TO's 7.5 s, which the kernel enforces itself, as the
+/// reset's is; and the frames in use with the three taken.
+fn nvme_enable_line(in_use: u64) -> String {
+    format!(
+        "BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=[none|0] msix=[none|0] asq=[hex] acq=[hex] data=[hex] \
+         aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 waited=[1..=7500000]us \
+         in-use=[=inuse+{in_use}]"
+    )
+}
+
+/// What QEMU's controller says of itself (`kernel/src/nvme.rs`), held only
+/// to what does not depend on which QEMU runs the test: the model and the
+/// firmware revision as any printable string that fits their fields (40
+/// and 8 bytes), since QEMU's defaults for them (its model string, its own
+/// version) differ by version and the CI's QEMU (Ubuntu 24.04's 8.2.2) is
+/// not the 11.1.0 this was written against; the serial exactly, as the
+/// test gives it on the command line (`serial=bismuth0`); the namespaces
+/// (NN) as at least 1, since one namespace is attached and QEMU's NN is
+/// documented in neither version; the largest transfer exactly, MDTS 7 of
+/// 4 KiB pages, 512 KiB, since the test gives `mdts=7` on the command line
+/// too (a parameter QEMU 8.2.2's and 11.1.0's documentation both list) and
+/// the controller's line holds its pages from 4 KiB; the wait for the
+/// completion held only to the bound the kernel enforces, CAP.TO's 7.5 s;
+/// and the state it is left in. `docs/kernel.md`, "Reaching a device",
+/// has what QEMU 11.1.0 gave.
+const NVME_IDENTIFY: &str = "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] \
+                             serial=\"bismuth0\" firmware=[str:8] replaced=0 \
+                             namespaces=[1..=4294967295] \
+                             max-transfer=524288 waited=[1..=7500000]us left=enabled";
 
 /// The legacy controllers' line on QEMU's machines, which have them
 /// (`pic=1`): moved to vector 32 and both masks read back all ones.
@@ -1220,7 +1268,11 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// number less `n`, where `n` is a decimal number or the name of a number
 /// recorded on an earlier line or earlier on this one; `[hex]` matches `0x` and
 /// every lowercase hexadecimal digit that follows, so it cannot be
-/// followed directly by text that starts with such a digit.
+/// followed directly by text that starts with such a digit; `[str:<n>]`
+/// matches a double-quoted string of at most `n` printable ASCII bytes
+/// (20h to 7Eh) without a double quote inside; and `[<a>|<b>|...]` matches
+/// one of the texts given, the longest that fits tried first and no other
+/// tried after it.
 /// Everything else must be the same.
 fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool {
     if let Some(start) = expected.strip_suffix(BIT) {
@@ -1238,6 +1290,40 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         let Some((bounds, rest)) = range[1..].split_once(']') else {
             return false;
         };
+        // `[str:<n>]`: a double-quoted string of at most `n` bytes, each a
+        // printable ASCII byte but the double quote (20h to 7Eh), for text
+        // a device gives that the test cannot know, as the kernel prints it.
+        if let Some(length) = bounds.strip_prefix("str:") {
+            let Ok(most) = length.parse::<usize>() else {
+                return false;
+            };
+            let Some(inside) = after.strip_prefix('"') else {
+                return false;
+            };
+            let text = inside.len()
+                - inside
+                    .trim_start_matches(|c: char| (' '..='~').contains(&c) && c != '"')
+                    .len();
+            let Some(left) = inside[text..].strip_prefix('"') else {
+                return false;
+            };
+            if text > most {
+                return false;
+            }
+            (expected, printed) = (rest, left);
+            continue;
+        }
+        // `[<a>|<b>|...]`: one of the texts given, the longest tried first,
+        // for a value the test allows a choice of.
+        if bounds.contains('|') {
+            let mut choices: Vec<&str> = bounds.split('|').filter(|c| !c.is_empty()).collect();
+            choices.sort_by_key(|choice| std::cmp::Reverse(choice.len()));
+            let Some(left) = choices.iter().find_map(|choice| after.strip_prefix(choice)) else {
+                return false;
+            };
+            (expected, printed) = (rest, left);
+            continue;
+        }
         // `[hex]`: `0x` and one or more lowercase hexadecimal digits, for
         // an address the test cannot know.
         if bounds == "hex" {
@@ -2759,7 +2845,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
             "-drive",
             &nvme_drive,
             "-device",
-            "nvme,serial=bismuth0,drive=nv0,addr=0x5",
+            "nvme,serial=bismuth0,mdts=7,drive=nv0,addr=0x5",
         ],
         &[
             DEFAULT_FUNCTIONS[0],
@@ -2833,6 +2919,39 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     )?;
     host.image = Some(host_image);
     Ok(vec![devices, bridge, host])
+}
+
+/// The kernel file built with its `nvme-stale-frames` feature, `stale`, on
+/// `pci-devices`'s machine: before the NVMe driver takes its three frames,
+/// the kernel fills the frames the tracker hands out next with a completion
+/// entry repeated (phase tag 1, the first command's identifiers, and
+/// `0xA5` bytes besides: `kernel/src/dma.rs`, `STALE`) and gives them back,
+/// so the driver takes those. The lines are `pci-devices`'s, with
+/// `BISMUTH KERNEL NVME STALE frames=3` before the bring-up's: a lend that
+/// clears the frames and reads them back zero changes nothing else. One
+/// that did not clear them is refused by its read-back, so the `ENABLE`
+/// line becomes an error line, and this scenario and `pci-devices` fail.
+/// With the read-back gone too, nothing here fails: QEMU writes the
+/// Identify's data and its completion into slot 0 before the kernel's first
+/// poll, so the line is right, while slots 1 to 255 keep the stale
+/// entries, and the next command's completion slot would already read as
+/// complete. The read-back is what makes a missing clearing visible
+/// (`docs/kernel.md`, "Reaching a device", "Memory the controller writes").
+fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
+    let mut scenario = pci_scenarios(stale)?.remove(0);
+    scenario.name = "nvme-stale-frames";
+    let image = format!("{SCENARIO_DISKS}/nvme-stale-frames.img");
+    for device in &mut scenario.devices {
+        if device.starts_with("if=none,id=nv0,") {
+            *device = format!("if=none,id=nv0,format=raw,file={image}");
+        }
+    }
+    scenario.image = Some(image);
+    let enable = line_starting(&scenario, "BISMUTH KERNEL NVME ENABLE ")?;
+    scenario
+        .lines
+        .insert(enable, "BISMUTH KERNEL NVME STALE frames=3".to_string());
+    Ok(scenario)
 }
 
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
@@ -3000,6 +3119,10 @@ fn test(update: bool) -> Result<()> {
     all.push(screen_fault_scenario(shown_fault, &waiting)?);
     fs::create_dir_all(root().join(SCREEN_CAPTURES))
         .map_err(|error| format!("could not create {SCREEN_CAPTURES}: {error}"))?;
+    let stale = build_kernel(&["qemu-exit", "nvme-stale-frames"])?;
+    let stale = fs::read(&stale)
+        .map_err(|error| format!("could not read the nvme-stale-frames kernel file: {error}"))?;
+    all.push(stale_frames_scenario(&stale)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -5242,7 +5365,7 @@ mod tests {
                 "-drive",
                 "if=none,id=nv0,format=raw,file=target/boot-scenarios/pci-devices.img",
                 "-device",
-                "nvme,serial=bismuth0,drive=nv0,addr=0x5",
+                "nvme,serial=bismuth0,mdts=7,drive=nv0,addr=0x5",
             ]
         );
         assert_eq!(
@@ -5263,7 +5386,7 @@ mod tests {
         }
         // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
         // the NVMe controller (01, 08, 02) among the machine's own five.
-        assert_eq!(devices.lines.len(), 36);
+        assert_eq!(devices.lines.len(), 38);
         assert!(
             devices.lines[26].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
@@ -5292,11 +5415,29 @@ mod tests {
              enabled=0 ready=0 fatal=0 waited=[1..=7500000]us was-master=1 master=0 \
              command=0x3"
         );
-        // Then the screen 16 KiB further on, from 0x107000, in the same
-        // tables as on the normal boot.
+        // Then brought up with the kernel's admin queues, three frames more
+        // in use, and asked who it is.
         assert_eq!(
             devices.lines[34],
-            normal.lines[31].replace("at=0xffff808000103000", "at=0xffff808000107000")
+            "BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=[none|0] msix=[none|0] asq=[hex] acq=[hex] \
+             data=[hex] aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 \
+             waited=[1..=7500000]us in-use=[=inuse+7]"
+        );
+        assert_eq!(
+            devices.lines[35],
+            "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] \
+             serial=\"bismuth0\" firmware=[str:8] replaced=0 namespaces=[1..=4294967295] \
+             max-transfer=524288 \
+             waited=[1..=7500000]us left=enabled"
+        );
+        // Then the screen 16 KiB further on, from 0x107000, in the same
+        // tables as on the normal boot, with the driver's three frames in
+        // use besides.
+        assert_eq!(
+            devices.lines[36],
+            normal.lines[31]
+                .replace("at=0xffff808000103000", "at=0xffff808000107000")
+                .replace("in-use=[=inuse+6]", "in-use=[=inuse+9]")
         );
         // Behind the root port and the bridge behind it, buses 1 and 2, and
         // one more table frame, in use after the walk.
@@ -5740,6 +5881,90 @@ mod tests {
         let mixed = "T at=[hex] n=[n:1..=9]";
         assert!(super::line_matches(mixed, "T at=0x1f n=3"));
         assert!(!super::line_matches(mixed, "T at=0x1f n=10"));
+    }
+
+    #[test]
+    fn the_stale_frames_scenario_is_pci_devices_with_its_line_and_disk() {
+        let kernel = two_segment_kernel();
+        let devices = pci_scenarios(&kernel).expect("scenarios").remove(0);
+        let stale = super::stale_frames_scenario(&kernel).expect("scenario");
+        assert_eq!(stale.name, "nvme-stale-frames");
+        assert_eq!(
+            stale.image.as_deref(),
+            Some("target/boot-scenarios/nvme-stale-frames.img")
+        );
+        assert!(
+            stale.devices.contains(
+                &"if=none,id=nv0,format=raw,file=target/boot-scenarios/nvme-stale-frames.img"
+                    .to_string()
+            )
+        );
+        assert_eq!(stale.devices.len(), devices.devices.len());
+        // The same lines, and the stale line just before the bring-up's.
+        let at = stale
+            .lines
+            .iter()
+            .position(|line| line == "BISMUTH KERNEL NVME STALE frames=3")
+            .expect("the stale line");
+        assert!(stale.lines[at + 1].starts_with("BISMUTH KERNEL NVME ENABLE "));
+        let mut without = stale.lines.clone();
+        without.remove(at);
+        assert_eq!(without, devices.lines);
+        assert_eq!(stale.exit_code, devices.exit_code);
+    }
+    #[test]
+    fn a_quoted_string_in_an_expected_line_matches_only_printable_text_up_to_its_length() {
+        let expected = "M model=[str:8] END";
+        for (printed, passes) in [
+            ("M model=\"\" END", true),
+            ("M model=\"11.1.0\" END", true),
+            ("M model=\"8.2.2\" END", true),
+            // Exactly 8, every printable byte the kernel shows, `?` among
+            // them.
+            ("M model=\"a ~?Z09!\" END", true),
+            ("M model=\"123456789\" END", false),
+            ("M model=11.1.0 END", false),
+            ("M model=\"11.1.0 END", false),
+            ("M model=\"11\"1\" END", false),
+            ("M model=\"1\t1\" END", false),
+            ("M model=\"\u{e9}\" END", false),
+            ("M model=\"11.1.0\" ENDS", false),
+            ("M model=[str:8] END", false),
+        ] {
+            assert_eq!(super::line_matches(expected, printed), passes, "{printed}");
+        }
+        // A length that is not a number matches nothing.
+        assert!(!super::line_matches("M [str:x]", "M \"a\""));
+        // It mixes with the other forms.
+        let mixed = "T m=[str:40] at=[hex] n=[1..=9]";
+        assert!(super::line_matches(
+            mixed,
+            "T m=\"QEMU NVMe Ctrl\" at=0x1f n=3"
+        ));
+        assert!(!super::line_matches(
+            mixed,
+            "T m=\"QEMU NVMe Ctrl\" at=0x1f n=10"
+        ));
+    }
+
+    #[test]
+    fn alternatives_in_an_expected_line_match_only_one_of_them() {
+        let expected = "I msi=[none|0] msix=[none|0] END";
+        for (printed, passes) in [
+            ("I msi=none msix=0 END", true),
+            ("I msi=0 msix=none END", true),
+            ("I msi=0 msix=0 END", true),
+            ("I msi=1 msix=0 END", false),
+            ("I msi=none msix=1 END", false),
+            ("I msi=nonee msix=0 END", false),
+            ("I msi= msix=0 END", false),
+            ("I msi=none msix=0 ENDS", false),
+        ] {
+            assert_eq!(super::line_matches(expected, printed), passes, "{printed}");
+        }
+        // One alternative the prefix of another: the longer is tried first.
+        assert!(super::line_matches("A [0|01] B", "A 01 B"));
+        assert!(super::line_matches("A [0|01] B", "A 0 B"));
     }
 
     #[test]

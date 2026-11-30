@@ -34,6 +34,8 @@
     clippy::fallible_impl_from
 )]
 
+pub mod queue;
+
 #[cfg(test)]
 mod tests;
 
@@ -142,6 +144,18 @@ pub struct Capabilities {
     pub doorbell_stride: u8,
     /// CSS bit 37: the NVM command set is supported.
     pub nvm_command_set: bool,
+    /// BPS, bit 45: the controller supports boot partitions, which it can
+    /// copy into a host buffer named by BPMBL (Base 1.4, 3.1.1, 3.1.13 to
+    /// 3.1.15).
+    pub boot_partitions: bool,
+    /// PMRS, bit 56: the controller supports a persistent memory region,
+    /// whose memory space control (PMRMSC) a Controller Reset does not
+    /// reset (Base 1.4, 3.1.1, 3.1.23, 7.3.2).
+    pub persistent_region: bool,
+    /// CMBS, bit 57: the controller supports a controller memory buffer,
+    /// whose memory space control (CMBMSC) neither a Controller Reset nor
+    /// a Function Level Reset resets (Base 1.4, 3.1.1, 3.1.16, 7.3.2).
+    pub memory_buffer: bool,
     /// 12 + MPSMIN (bits 51:48): the smallest memory page is 2 ^ this.
     pub min_page_shift: u8,
     /// 12 + MPSMAX (bits 55:52): the largest memory page is 2 ^ this.
@@ -159,6 +173,9 @@ impl Capabilities {
             timeout: (value >> 24) as u8,
             doorbell_stride: nibble(value, 32),
             nvm_command_set: value & 1 << 37 != 0,
+            boot_partitions: value & 1 << 45 != 0,
+            persistent_region: value & 1 << 56 != 0,
+            memory_buffer: value & 1 << 57 != 0,
             min_page_shift: page(48),
             max_page_shift: page(52),
         }
@@ -1104,6 +1121,30 @@ pub fn trim_spaces(text: &[u8]) -> &[u8] {
     text
 }
 
+/// `byte` as a line may show it: itself if it is one of the code values an
+/// ASCII string of the specification may hold, 20h to 7Eh (Base 1.4, 1.5,
+/// "ASCII strings"), but for the double quote, which a line puts around such
+/// a string; `?` for the double quote and anything else. Identify strings
+/// are bytes from a device, so nothing in them is trusted.
+pub fn printable(byte: u8) -> u8 {
+    match byte {
+        b'"' => b'?',
+        0x20..=0x7E => byte,
+        _ => b'?',
+    }
+}
+
+/// The largest transfer a command may move (MDTS with CAP.MPSMIN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferLimit {
+    /// MDTS 0: no limit.
+    None,
+    /// This many bytes.
+    Bytes(u64),
+    /// 2 ^ this many bytes, past what 64 bits hold.
+    PowerOfTwo(u32),
+}
+
 /// The Identify Controller data (Base 1.4, "Identify Controller Data
 /// Structure"), in a buffer of at least 4096 bytes.
 #[derive(Debug, Clone, Copy)]
@@ -1140,6 +1181,22 @@ impl<'a> IdentifyController<'a> {
     pub fn max_transfer_shift(&self) -> Option<u8> {
         let [shift] = take(self.0, 77);
         (shift != 0).then_some(shift)
+    }
+
+    /// The largest transfer, in bytes: 2 ^ MDTS pages of CAP's smallest
+    /// page, 2 ^ (12 + MPSMIN) bytes (Base 1.4, Figure 247, MDTS: "in units
+    /// of the minimum memory page size (CAP.MPSMIN) and ... reported as a
+    /// power of two"), for the controller whose CAP reads `cap`.
+    pub fn max_transfer(&self, cap: &Capabilities) -> TransferLimit {
+        let Some(shift) = self.max_transfer_shift() else {
+            return TransferLimit::None;
+        };
+        // At most 255 + 27.
+        let power = u32::from(shift).wrapping_add(u32::from(cap.min_page_shift));
+        match 1u64.checked_shl(power) {
+            Some(bytes) => TransferLimit::Bytes(bytes),
+            None => TransferLimit::PowerOfTwo(power),
+        }
     }
 
     /// SQES bits 3:0, byte 512: the submission entry size required.
