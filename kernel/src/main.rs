@@ -27,6 +27,7 @@ mod controllers;
 mod cpu;
 mod deliberate;
 mod device;
+mod disk;
 mod dma;
 mod ecam;
 mod entry;

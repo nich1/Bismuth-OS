@@ -1,6 +1,6 @@
 boot image bytes: 217600
-kernel file bytes: 622165
-kernel loaded pages: 177
+kernel file bytes: 716277
+kernel loaded pages: 204
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -47,6 +47,7 @@ unsafe attributes in kernel/src/controllers.rs: 0
 unsafe attributes in kernel/src/cpu.rs: 2
 unsafe attributes in kernel/src/deliberate.rs: 0
 unsafe attributes in kernel/src/device.rs: 0
+unsafe attributes in kernel/src/disk.rs: 0
 unsafe attributes in kernel/src/dma.rs: 0
 unsafe attributes in kernel/src/ecam.rs: 0
 unsafe attributes in kernel/src/entry.rs: 0
@@ -129,6 +130,7 @@ unsafe blocks in kernel/src/controllers.rs: 38
 unsafe blocks in kernel/src/cpu.rs: 14
 unsafe blocks in kernel/src/deliberate.rs: 12
 unsafe blocks in kernel/src/device.rs: 3
+unsafe blocks in kernel/src/disk.rs: 3
 unsafe blocks in kernel/src/dma.rs: 7
 unsafe blocks in kernel/src/ecam.rs: 5
 unsafe blocks in kernel/src/entry.rs: 0
@@ -211,6 +213,7 @@ unsafe extern blocks in kernel/src/controllers.rs: 0
 unsafe extern blocks in kernel/src/cpu.rs: 0
 unsafe extern blocks in kernel/src/deliberate.rs: 0
 unsafe extern blocks in kernel/src/device.rs: 0
+unsafe extern blocks in kernel/src/disk.rs: 0
 unsafe extern blocks in kernel/src/dma.rs: 0
 unsafe extern blocks in kernel/src/ecam.rs: 0
 unsafe extern blocks in kernel/src/entry.rs: 0
@@ -293,6 +296,7 @@ unsafe fn declarations in kernel/src/controllers.rs: 11
 unsafe fn declarations in kernel/src/cpu.rs: 3
 unsafe fn declarations in kernel/src/deliberate.rs: 0
 unsafe fn declarations in kernel/src/device.rs: 3
+unsafe fn declarations in kernel/src/disk.rs: 1
 unsafe fn declarations in kernel/src/dma.rs: 3
 unsafe fn declarations in kernel/src/ecam.rs: 1
 unsafe fn declarations in kernel/src/entry.rs: 0
@@ -304,7 +308,7 @@ unsafe fn declarations in kernel/src/lend.rs: 0
 unsafe fn declarations in kernel/src/load.rs: 5
 unsafe fn declarations in kernel/src/main.rs: 0
 unsafe fn declarations in kernel/src/mirror.rs: 0
-unsafe fn declarations in kernel/src/nvme.rs: 3
+unsafe fn declarations in kernel/src/nvme.rs: 2
 unsafe fn declarations in kernel/src/pci.rs: 0
 unsafe fn declarations in kernel/src/physical.rs: 8
 unsafe fn declarations in kernel/src/port.rs: 2
@@ -375,6 +379,7 @@ unsafe impls in kernel/src/controllers.rs: 0
 unsafe impls in kernel/src/cpu.rs: 0
 unsafe impls in kernel/src/deliberate.rs: 0
 unsafe impls in kernel/src/device.rs: 0
+unsafe impls in kernel/src/disk.rs: 0
 unsafe impls in kernel/src/dma.rs: 0
 unsafe impls in kernel/src/ecam.rs: 0
 unsafe impls in kernel/src/entry.rs: 0

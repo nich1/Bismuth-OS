@@ -1262,9 +1262,30 @@ impl<'a> IdentifyNamespace<'a> {
         u64_at(self.0, 8)
     }
 
+    /// NLBAF, byte 25, plus one: how many LBA formats the namespace lists
+    /// (Base 1.4, Figure 245: zero-based, at most 16 meant; a format past
+    /// this count is not supported). Any byte is read, so up to 256.
+    pub fn format_count(&self) -> u16 {
+        u16::from(take::<1>(self.0, 25)[0]).wrapping_add(1)
+    }
+
     /// FLBAS bits 3:0, byte 26: which of the 16 LBA formats is in use.
     pub fn format_index(&self) -> u8 {
         take::<1>(self.0, 26)[0] & 0xF
+    }
+
+    /// FLBAS bit 4, byte 26: the metadata is transferred at the end of each
+    /// block's data, making an extended block; clear, it is transferred as a
+    /// separate buffer that the Metadata Pointer names (Base 1.4, Figure
+    /// 245). It means nothing without metadata.
+    pub fn metadata_extended(&self) -> bool {
+        take::<1>(self.0, 26)[0] & 0x10 != 0
+    }
+
+    /// DPS bits 2:0, byte 29: 0 if protection information is not enabled,
+    /// otherwise its type, 1 to 3 (4 to 7 reserved: Base 1.4, Figure 245).
+    pub fn protection(&self) -> u8 {
+        take::<1>(self.0, 29)[0] & 0x7
     }
 
     /// The LBA format in use, from the table at byte 128, four bytes each:

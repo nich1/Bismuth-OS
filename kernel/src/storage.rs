@@ -7,19 +7,22 @@
 //! then it is brought up under the kernel's ownership: three frames lent to
 //! it for its admin queues and one buffer, the queue registers written,
 //! bus mastering back on, the controller enabled and asked who it is, and
-//! that printed (`docs/kernel.md`, "Reaching a device"). What is decided
-//! and printed is in `nvme` and `found`, which have no hardware code, and
-//! the queues' bookkeeping in the `bismuth-nvme` library; this file takes
-//! the steps and keeps what the driver keeps. Every failure is a line, and
-//! the kernel carries on.
+//! that printed; then its first namespace identified, one I/O queue pair
+//! made in three frames more, and the disk's partition table read and
+//! printed (`docs/kernel.md`, "Reaching a device"). What is decided and
+//! printed is in `nvme`, `disk` and `found`, which have no hardware code,
+//! and the queues' bookkeeping in the `bismuth-nvme` library; this file
+//! takes the steps and keeps what the driver keeps. Every failure is a
+//! line, and the kernel carries on.
 
 use bismuth_nvme::queue::Pair;
 
 use crate::controllers::Timekeeper;
+use crate::disk::{self, TABLE_BYTES};
 use crate::dma::{DeviceFrame, Refused};
 use crate::found::{self, Kept};
 use crate::lend::LendOnce;
-use crate::nvme::{self, AdminMemory, Left, NoFrames, NvmeError, Reached, Taken};
+use crate::nvme::{self, AdminMemory, Identity, Left, NoFrames, NvmeError, Queues, Reached, Taken};
 use crate::pci::Location;
 use crate::physical::Physical;
 use crate::space::{DeviceArea, DeviceError};
@@ -29,28 +32,52 @@ use crate::{Memory, cpu, device, ecam, pci, serial};
 /// What the NVMe driver keeps for as long as the kernel runs: once the
 /// controller has been given its frames, the controller's mapping, the
 /// admin queues' bookkeeping and the three frames, whether the bring-up
-/// succeeded or not, so that a frame the controller was given is never
-/// freed (`docs/kernel.md`, "Reaching a device", "Memory the controller
-/// writes").
+/// succeeded or not, and once it has been given the I/O queues' three
+/// frames, those and their bookkeeping, whatever came of the rest, so that
+/// a frame the controller was given is never freed (`docs/kernel.md`,
+/// "Reaching a device", "Memory the controller writes").
 pub struct Driver {
     pub admin: Option<Admin>,
+    pub io: Option<IoQueue>,
 }
 
 /// The controller brought up, or tried: what the next step builds on.
-// Kept, not read yet: the next step (the I/O queues and a read) reads it.
+// Kept, not read yet: a later step reads it.
 #[allow(dead_code)]
 pub struct Admin {
     pub at: Location,
     pub registers: device::Registers,
     pub pair: Pair,
-    pub frames: AdminFrames,
-    /// Whether it was left enabled with these queues (`nvme::Left::Enabled`).
+    pub frames: QueueFrames,
+    /// Whether it was left enabled with these queues: by the bring-up
+    /// (`nvme::Left::Enabled`), and by the read after it
+    /// (`disk::Left::Admin` or `disk::Left::Io`).
     pub enabled: bool,
+    /// What it said of itself, if it was asked.
+    pub identity: Option<Identity>,
+}
+
+/// I/O queue pair 1, made or tried, in its three frames.
+// Kept, not read yet: a later step reads it.
+#[allow(dead_code)]
+pub struct IoQueue {
+    pub pair: Pair,
+    pub frames: QueueFrames,
+    /// Whether the controller was left enabled with it (`disk::Left::Io`).
+    pub made: bool,
 }
 
 /// The driver's record, in static memory rather than in `kernel_main`'s
 /// frame. Empty until the controller is given its frames.
-static DRIVER: LendOnce<Driver> = LendOnce::new(Driver { admin: None });
+static DRIVER: LendOnce<Driver> = LendOnce::new(Driver {
+    admin: None,
+    io: None,
+});
+
+/// The kernel's copy of the blocks the GPT reader asks for, which it is
+/// handed whole: 16 KiB of zeroed static data, out of every frame, lent
+/// once, to the first read of a disk.
+static TABLE: LendOnce<[u8; TABLE_BYTES]> = LendOnce::new([0; TABLE_BYTES]);
 
 /// The NVMe driver's record, the first time it is asked for; `None` every
 /// time after.
@@ -163,8 +190,23 @@ fn reach<'a>(
     // 3.1.23), and its control register (CMBMSC, PMRMSC) is not reset by a
     // Controller Reset (7.3.2), so a controller with either is not brought
     // up. So none is the firmware's, and each is host memory, when bus
-    // mastering comes on. With Interrupt Disable it asserts no pin
-    // interrupt. On a failure after that, the bit is cleared again
+    // mastering comes on. After that the controller is given host
+    // addresses only in commands, and only by the bring-up and the first
+    // read (`disk::read`): the Identify buffer, the frame the tracker
+    // handed the kernel with the admin queues', as PRP1 of the Identify
+    // commands; the I/O completion and submission queues' frames, as PRP1
+    // of Create I/O Completion Queue and Create I/O Submission Queue
+    // (5.3, 5.4), which the controller keeps as the queues' bases; and
+    // the I/O buffer, as PRP1 of each Read (6.9). Those three are frames
+    // the tracker handed the kernel, lent as `DeviceFrame`s and kept in
+    // the driver's record for good once lent, whatever comes of the rest;
+    // PRP2 and the Metadata Pointer are 0 in every command (no transfer
+    // crosses a page, and no namespace with metadata is read: `disk`'s
+    // refusals), and Set Features names no memory. So every address the
+    // controller holds stays one of the kernel's frames, never freed, and
+    // host memory. The I/O completion queue is made with interrupts
+    // disabled (IEN 0), so it names no vector. With Interrupt Disable it
+    // asserts no pin interrupt. On a failure after that, the bit is cleared again
     // (`found::stop_bus_mastering`), after a second reset if the
     // controller was enabled. So boot-services memory may be given out as
     // far as this controller goes once its reset line shows bus mastering
@@ -217,11 +259,11 @@ fn take(
     nvme::take(&mut Controller(registers), config, reached, &Clock(clock))
 }
 
-/// Three frames from the tracker, lent for the admin submission queue, the
-/// admin completion queue and the buffer, in that order; each zeroed. On a
-/// failure the frames not lent yet are given back (no device has their
-/// addresses); a frame already lent stays in use.
-fn admin_frames(memory: &mut Memory, physical: &Physical) -> Result<AdminFrames, NoFrames> {
+/// Three frames from the tracker, lent for a submission queue, a completion
+/// queue and a data buffer, in that order (the admin queues', or I/O queue
+/// pair 1's); each zeroed. On a failure the frames not lent yet are given
+/// back (no device has their addresses); a frame already lent stays in use.
+fn queue_frames(memory: &mut Memory, physical: &Physical) -> Result<QueueFrames, NoFrames> {
     let first = memory.tracker.allocate().ok_or(NoFrames::Free)?;
     let Some(second) = memory.tracker.allocate() else {
         let _ = memory.tracker.free(first);
@@ -257,7 +299,7 @@ fn admin_frames(memory: &mut Memory, physical: &Physical) -> Result<AdminFrames,
         }
     }
     match lent {
-        [Some(submission), Some(completion), Some(data)] => Ok(AdminFrames {
+        [Some(submission), Some(completion), Some(data)] => Ok(QueueFrames {
             submission,
             completion,
             data,
@@ -304,7 +346,7 @@ fn bring_up(
         line.push_decimal(filled as u64);
         crate::print_line(serial, &line);
     }
-    let mut frames = match admin_frames(memory, physical) {
+    let mut frames = match queue_frames(memory, physical) {
         Ok(frames) => frames,
         Err(error) => {
             crate::print_line(serial, &nvme::frames_error_line(reached.at, error));
@@ -332,24 +374,108 @@ fn bring_up(
         };
         crate::print_line(serial, &nvme::reset_line(&taken));
     }
-    driver.admin = Some(Admin {
+    let identity = match brought.identity {
+        Some(Ok(identity)) if brought.left == Left::Enabled => Some(identity),
+        _ => None,
+    };
+    let mut admin = Admin {
         at: reached.at,
         registers,
         pair,
         frames,
         enabled: brought.left == Left::Enabled,
+        identity,
+    };
+    if let Some(identity) = identity {
+        read_disk(
+            memory, physical, reached, &mut admin, config, &identity, clock, driver, serial,
+        );
+    }
+    driver.admin = Some(admin);
+}
+
+/// The fourth step (`disk::read`), on the controller `admin` holds,
+/// enabled with its admin queues: its first namespace, I/O queue pair 1 in
+/// three frames more, and the disk's partition table read into the
+/// kernel's copy and printed; the I/O queues' frames and bookkeeping kept
+/// in `driver` for good once taken.
+#[allow(clippy::too_many_arguments)]
+fn read_disk(
+    memory: &mut Memory,
+    physical: &Physical,
+    reached: &Reached,
+    admin: &mut Admin,
+    config: &mut ecam::Config<'_>,
+    identity: &Identity,
+    clock: &Timekeeper,
+    driver: &mut Driver,
+    serial: &serial::Com1,
+) {
+    let Some(buffer) = TABLE.take() else {
+        let mut line = crate::acpi::Line::new("BISMUTH KERNEL GPT ERROR: ");
+        pci::push_location(&mut line, reached.at)
+            .push(" the kernel's copy of the table was lent before");
+        crate::print_line(serial, &line);
+        return;
+    };
+    let (mut read, io) = disk::read(
+        &mut Controller(&admin.registers),
+        config,
+        &mut admin.frames,
+        &mut admin.pair,
+        || queue_frames(memory, physical),
+        buffer,
+        reached,
+        identity,
+        &Clock(clock),
+    );
+    read.in_use = memory.tracker.counts().in_use;
+    crate::print_line(serial, &disk::namespace_line(&read));
+    if let Some(line) = disk::queues_line(&read) {
+        crate::print_line(serial, &line);
+    }
+    disk::table_lines(&read, &buffer[..], &mut |line| {
+        crate::print_line(serial, line);
+    });
+    crate::print_line(serial, &disk::left_line(&read));
+    admin.enabled = matches!(read.left, disk::Left::Admin | disk::Left::Io);
+    if let disk::Left::Disabled { reset, master } = read.left {
+        let taken = Taken {
+            at: reached.at,
+            reset,
+            master,
+        };
+        crate::print_line(serial, &nvme::reset_line(&taken));
+    }
+    driver.io = io.map(|(frames, pair)| IoQueue {
+        pair,
+        frames,
+        made: read.left == disk::Left::Io,
     });
 }
 
-/// The three frames lent to the controller: its admin submission queue,
-/// its admin completion queue and the buffer its Identify data goes to.
-pub struct AdminFrames {
+/// Three frames lent to the controller: a submission queue, a completion
+/// queue and the buffer its commands' data goes to: the admin queues' and
+/// the Identify data's, or I/O queue pair 1's and its reads'.
+pub struct QueueFrames {
     pub submission: DeviceFrame,
     pub completion: DeviceFrame,
     pub data: DeviceFrame,
 }
 
-impl AdminMemory for AdminFrames {
+impl AdminMemory for QueueFrames {
+    fn data_buffer(&self) -> u64 {
+        self.data.physical()
+    }
+
+    unsafe fn data(&self) -> &[u8; 4096] {
+        // SAFETY: the trait's contract, which the caller keeps: the
+        // controller writes the buffer no more while the reference lives.
+        unsafe { self.data.settled() }
+    }
+}
+
+impl Queues for QueueFrames {
     fn submission_queue(&self) -> u64 {
         self.submission.physical()
     }
@@ -358,36 +484,38 @@ impl AdminMemory for AdminFrames {
         self.completion.physical()
     }
 
-    fn data_buffer(&self) -> u64 {
-        self.data.physical()
-    }
-
     fn write_submission(&mut self, slot: u16, entry: &[u8; 64]) -> Option<()> {
-        let start = usize::from(slot).checked_mul(64)?;
-        // The whole entry or nothing: a slot's 64 bytes start on a multiple
-        // of 64, so they lie wholly inside the frame or wholly outside it.
-        start.checked_add(64).filter(|&end| end <= 4096)?;
-        let (dwords, _) = entry.as_chunks::<4>();
-        for (at, dword) in (start..).step_by(4).zip(dwords) {
-            self.submission.write_u32(at, u32::from_le_bytes(*dword))?;
-        }
-        Some(())
+        write_entry(&mut self.submission, slot, entry)
     }
 
     fn read_completion_dword(&mut self, slot: u16, dword: usize) -> u32 {
-        // One aligned volatile load; the order of the four is
-        // `nvme::read_completion`'s.
-        usize::from(slot)
-            .checked_mul(16)
-            .filter(|_| dword < 4)
-            .and_then(|start| self.completion.read_u32(start + dword * 4))
-            .unwrap_or(0)
+        read_dword(&self.completion, slot, dword)
     }
-    unsafe fn data(&self) -> &[u8; 4096] {
-        // SAFETY: the trait's contract, which the caller keeps: the
-        // controller writes the buffer no more while the reference lives.
-        unsafe { self.data.settled() }
+}
+
+/// Writes `entry` into submission slot `slot` of `queue`, sixteen aligned
+/// volatile stores; `None`, and nothing written, outside the frame.
+fn write_entry(queue: &mut DeviceFrame, slot: u16, entry: &[u8; 64]) -> Option<()> {
+    let start = usize::from(slot).checked_mul(64)?;
+    // The whole entry or nothing: a slot's 64 bytes start on a multiple
+    // of 64, so they lie wholly inside the frame or wholly outside it.
+    start.checked_add(64).filter(|&end| end <= 4096)?;
+    let (dwords, _) = entry.as_chunks::<4>();
+    for (at, dword) in (start..).step_by(4).zip(dwords) {
+        queue.write_u32(at, u32::from_le_bytes(*dword))?;
     }
+    Some(())
+}
+
+/// Dword `dword` of completion slot `slot` of `queue`: one aligned volatile
+/// load, 0 outside the frame; the order of the four is
+/// `nvme::read_completion`'s.
+fn read_dword(queue: &DeviceFrame, slot: u16, dword: usize) -> u32 {
+    usize::from(slot)
+        .checked_mul(16)
+        .filter(|_| dword < 4)
+        .and_then(|start| queue.read_u32(start + dword * 4))
+        .unwrap_or(0)
 }
 
 /// The controller's register block, mapped; read by
@@ -399,9 +527,10 @@ impl nvme::Controller for Controller<'_> {
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError> {
         // SAFETY: the registers are the controller's block, mapped whole
         // from its sized first address register, with memory decoding on.
-        // Only the steps of `nvme` read through this: CAP (two 32-bit
-        // halves), VS, CC, CSTS, AQA and ASQ and ACQ (each as two 32-bit
-        // halves), as aligned 32-bit reads, which NVM Express 1.4, section
+        // Only the steps of `nvme` and `disk` read through this: CAP (two
+        // 32-bit halves), VS, CC, CSTS, AQA and ASQ and ACQ (each as two
+        // 32-bit halves); `disk` only CSTS, and CC and CSTS in a second
+        // reset; as aligned 32-bit reads, which NVM Express 1.4, section
         // 3, "Controller Registers", allows for every register. Their
         // fields are read-only, read and written by software, or, in CSTS,
         // cleared by writing ones; none is cleared by reading (the same
@@ -439,8 +568,15 @@ impl nvme::Controller for Controller<'_> {
         // and the admin completion queue's head doorbell with the head
         // after the one entry it consumed (3.1.24, 3.1.25): values inside
         // the queues the controller was given, so no write names a slot
-        // that is not the kernel's. `write_u32` refuses an offset outside
-        // the block or unaligned. Nothing else drives the controller.
+        // that is not the kernel's. `disk::read` (through `disk::send`)
+        // writes only doorbells: the admin pair's and, once Create I/O
+        // Submission Queue has completed, I/O pair 1's (1008h and 100Ch with
+        // CAP.DSTRD's stride), each tail after the one entry placed and
+        // each head after the one entry consumed, with the pair's
+        // bookkeeping, inside the queues' sizes the Create commands gave;
+        // and, after a failed command, CC once through `nvme::reset`, as
+        // above. `write_u32` refuses an offset outside the block or
+        // unaligned. Nothing else drives the controller.
         unsafe { self.0.write_u32(offset, value) }
     }
 }

@@ -1126,6 +1126,35 @@ fn identify_namespace_fields_are_read() {
 }
 
 #[test]
+fn identify_namespace_formats_metadata_and_protection_are_read() {
+    // Base 1.4, Figure 245: NLBAF at byte 25, zero-based; FLBAS bit 4 at 26,
+    // metadata at the end of each block; DPS bits 2:0 at 29, the protection
+    // information type enabled.
+    let mut bytes = namespace_data();
+    let ns = IdentifyNamespace::read(&bytes).unwrap();
+    assert_eq!(ns.format_count(), 2);
+    assert!(!ns.metadata_extended());
+    assert_eq!(ns.protection(), 0);
+    bytes[25] = 15;
+    bytes[26] = 0x11;
+    bytes[29] = 0x0B;
+    let ns = IdentifyNamespace::read(&bytes).unwrap();
+    assert_eq!(ns.format_count(), 16);
+    assert!(ns.metadata_extended());
+    // Bit 3, where the protection information goes, is not the type.
+    assert_eq!(ns.protection(), 3);
+    // The reserved bits of each byte are not read.
+    bytes[25] = 0xFF;
+    bytes[26] = 0xE1;
+    bytes[29] = 0xF8;
+    let ns = IdentifyNamespace::read(&bytes).unwrap();
+    assert_eq!(ns.format_count(), 256);
+    assert!(!ns.metadata_extended());
+    assert_eq!(ns.protection(), 0);
+    assert_eq!(ns.format_index(), 1);
+}
+
+#[test]
 fn refuses_a_block_size_shift_outside_512_bytes_to_64_kib() {
     let mut bytes = namespace_data();
     for shift in [0, 8, 17, 0xFF] {
