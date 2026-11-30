@@ -54,10 +54,14 @@ dependencies = [
  "bismuth-acpi",
  "bismuth-apic",
  "bismuth-descriptors",
+ "bismuth-display",
  "bismuth-elf",
  "bismuth-frames",
  "bismuth-handoff",
+ "bismuth-nvme",
  "bismuth-paging",
+ "bismuth-pci",
+ "bismuth-timers",
 ]
 
 [[package]]
@@ -89,8 +93,12 @@ dependencies = [
  "bismuth-acpi",
  "bismuth-apic",
  "bismuth-descriptors",
+ "bismuth-display",
  "bismuth-elf",
  "bismuth-frames",
  "bismuth-handoff",
+ "bismuth-nvme",
  "bismuth-paging",
+ "bismuth-pci",
+ "bismuth-timers",
 ]

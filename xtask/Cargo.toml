@@ -10,16 +10,23 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# Part of this repository, not a third-party package.
+# Part of this repository, not a third-party package. The display library
+# renders the kernel's lines on the host, for the boot test's comparison
+# with QEMU's screen; it reads the rendered pixels back, so it turns on
+# the library's `read-back` feature, which the kernel leaves off.
+bismuth-display = { path = "../display", features = ["read-back"] }
 bismuth-elf = { path = "../elf" }
 bismuth-handoff = { path = "../handoff" }
 bismuth-paging = { path = "../paging" }
 
 [dev-dependencies]
 # Part of this repository: the kernel's fault report, its reading of the
-# ACPI tables, what it gives the frame tracker and the layout of its half
-# of the address range, tested here, use them.
+# ACPI tables, what it gives the frame tracker, the layout of its half
+# of the address range and its timer's calibration, tested here, use them.
 bismuth-acpi = { path = "../acpi" }
 bismuth-apic = { path = "../apic" }
 bismuth-descriptors = { path = "../descriptors" }
 bismuth-frames = { path = "../frames" }
+bismuth-nvme = { path = "../nvme" }
+bismuth-pci = { path = "../pci" }
+bismuth-timers = { path = "../timers" }

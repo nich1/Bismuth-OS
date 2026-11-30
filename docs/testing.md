@@ -10,8 +10,8 @@ agent and the pull request checks all run exactly the same thing.
 |---|---|---|---|
 | Compiler and lints | Type errors, undocumented unsafe code | Every build | In place |
 | Unit tests on the development machine | Logic bugs in code that needs no hardware | Every pull request | In place for `xtask`, every library, and the parts of the boot stage and the kernel that need no hardware |
-| Boot scenarios in QEMU | The system not working end to end | Every pull request | Thirty-five scenarios, below |
-| Before-and-after snapshots | Growth nobody explained | Every pull request | One snapshot, footprint; the rest planned |
+| Boot scenarios in QEMU | The system not working end to end | Every pull request | The scenarios below, three of which compare a picture of the screen |
+| Before-and-after snapshots | Growth nobody explained | Every pull request | Two snapshots, the footprint and the stack figures; the rest planned |
 | Mutation testing | Tests that still pass when the code is broken | On changed code, by the implementer and the verifier; nightly planned | `cargo xtask mutate`, below; not a step of `check` |
 | Miri | Undefined behaviour in unsafe code | Every pull request | Planned, with the first unsafe data structure |
 | Fuzzing | Crashes on hostile input | Nightly | Planned. The ELF reader, the hand-off reader, the ACPI reader and the GPT reader each have a fixed-seed corruption test among their unit tests |
@@ -34,44 +34,220 @@ the same kernel file on the development machine: its entry point, its
 segments, its size and the checksum of its pages; and from the memory
 QEMU is given: the map of physical memory's reach, pages and tables, and
 the range the usable pages must fall in; and from QEMU's machine: the
-interrupt hardware its ACPI tables describe.
+interrupt hardware its ACPI tables describe, what its interrupt
+controllers read back, and its timer's rate within a tolerance chosen
+from measured runs.
 
-There are thirty-five scenarios: a good boot, kernel files that are
+There are fifty-two scenarios: the forty rows of the table in
+`docs/boot.md`, "How it is tested", and the twelve fault scenarios after
+it. The boot test fails before it boots if this count, or the one in
+`docs/boot.md`, is not the number it runs, and after, if the stack
+figures are not `snapshots/stack.txt`'s ("Stack figures", below). They
+are a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
 no-execute pages, a kernel that panics, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
-processors and room for four, five where the kernel cannot read the ACPI
+processors and room for four, a good boot whose table of tables names a
+table the kernel may not read, which it skips, one whose MCFG fails its
+checksum, which it skips before doing without the PCI buses, one whose
+HPET table fails its checksum, which it skips before falling back to the
+interval timer, one that
+lists a damaged copy of the MADT before the good one, which it skips
+before reading the good one, one whose table of tables names nine tables
+the kernel may not read, of which it prints eight skip lines and then
+the count of the rest, three with devices added
+to the machine (an
+NVMe and a USB controller; a USB controller behind a bridge behind a
+root port; a second host bridge with a root port and an NVMe controller
+on the buses it roots), a good boot on a machine with no display
+device, one whose only display is a frame buffer the kernel refuses,
+three whose screen the test captures and compares (a good boot, one
+that prints enough to scroll, and a fault, below), five where the
+kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
 a MADT with one bit flipped), a kernel that finds no usable range
-large enough for its frame tracker's bitmap, and eleven deliberate
-faults, all made on the kernel's own address table, two of them through
-the map of physical memory, one at a lower-half address the firmware had
-mapped and one into the kernel's first device mapping. Three run with 5 GiB,
+large enough for its frame tracker's bitmap, a machine without an HPET
+(the timer is measured against the interval timer), one without an HPET
+or an interval timer, a kernel whose timer never fires, and the
+deliberate faults, all made on the kernel's own address table, two of
+them through the map of physical memory, one at a lower-half address the
+firmware had mapped, one into the kernel's first device mapping and one
+with interrupts on. Three run with 5 GiB,
 `large-memory`, `acpi-root-in-hole` and the fault `fault-read-hole`; the
 rest, among them `fault-run-map`, run with 256 MiB. Every scenario whose
 kernel ends normally, and every fault scenario, expects its ACPI line, its
 frame tracker's line, the line for its switch to its own address table,
 the line for its first device mapping and its leak test's line, with the
-frames the tables took held to the tracker's counts. `docs/boot.md`, "How it is
+frames the tables took held to the tracker's counts, then its interrupt
+controllers' lines and its timer's line: the HPET and the interval timer
+agreeing, the tick count exact, the timer's rate within 5% of QEMU's
+with from 2 to 5 measurements behind it, agreeing or not, and the ticks'
+time held from below to the kernel's own floor of 70% and from above
+only to 2 s, since under QEMU without acceleration how late the ticks
+arrive depends on the host, not the kernel (over twelve boot test runs,
+seven of them with three more QEMU boots and a release build running
+alongside: rate 0.6% below to 5.7% above nominal with the calibration's
+single measurement of then, the highest once past the 5% and failing
+that run under load; 0.12% below to 0.13% above over 210 loaded boots
+with its measurements now; ten ticks from 97 to 159 ms, every
+comparison of the clocks agreeing on its first attempt;
+`docs/kernel.md`, "Calibrating the timer"), then the lines of its walk
+of the PCI buses, one per function QEMU's monitor lists for the machine,
+with the frames the buses' mappings took held to the tracker's counts
+too, then its NVMe line: the none line on every machine but
+`pci-devices`, whose controller's line gives its first address register
+sized at the 16 KiB QEMU's monitor gives (`info pci`), its registers as
+the capture stored with the NVMe library has them
+(`nvme/tests/data/qemu-registers.md`), and its mapping's table frames
+held to the tracker's counts, then its reset's line: found enabled and
+ready, CC written, disabled and not ready after, no fatal status, bus
+mastering found on and left off, and the wait's time held from above
+only to the controller's own bound, 7.5 s (CAP.TO), which the kernel
+enforces itself, so that a loaded host cannot fail it, and from below
+to 1 us, which a clock that moves at all gives (60 to 120 us measured across runs), the
+only guard on which way the kept clock's counter moves, and not a tight
+one (`docs/kernel.md`, "Reaching a device", "Not tested"); then its
+screen's line, with the frame
+buffer's place in the device area and its table frames worked out from
+what was mapped there before it (the NVMe controller's 16 KiB among it)
+and held to the tracker's counts as well; and every scenario that
+reaches the kernel expects the boot stage's display line, whose
+resolution the screen's line repeats. `docs/boot.md`, "How it is
 tested", lists them with their lines, and `docs/kernel.md` describes the
-fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 2 s
-on the development machine and a 5 GiB one about 4 s; the code host's
+fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)
+on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
 
+**What the expected lines depend on.** Most expected lines hold what
+the boot test controls: the kernel file, the memory, the processors and
+the devices it adds. Two things it does not control shape the PCI lines.
+Which functions the machine has, where they are, their IDs, classes,
+header types and which address registers each has, of what kind, come
+from QEMU's machine type, `q35`, and its version (the boot test was
+written against QEMU 11.1.0); those are expected exactly, and a QEMU
+that changes its machine's devices fails them. The addresses in the
+address registers are placed by the firmware, so another firmware build,
+or another processor address width that makes it place 64-bit windows
+elsewhere, moves them; those are expected as any address (`[hex]`), in
+every function line of every scenario. None of the registers listed is
+at an address the machine fixes. The MCFG entry's base and buses on the
+`ECAM` line are what the firmware wrote into the table and are still
+expected exactly (`0xe0000000`, buses 00 to ff, which QEMU's firmware
+has used for this machine); a firmware that moves its window fails that
+line, and only that line, in each scenario that walks.
+
 Exit code 65 means the kernel ran and printed its line, 67 that it
-panicked, refused its entry state or the hand-off structure, found the
+panicked, refused its entry state or the hand-off structure, found a
+record it keeps for the whole run lent before (no scenario does), found the
 map of physical memory wrong, could not read the ACPI tables, could not
 track its free memory, could not switch to its own address table or map
-the local interrupt controller, failed its leak test, or reported a
-fault; 35 means the boot stage reported a failure. All come from the
+the local interrupt controller, failed its leak test, could not set up
+its interrupt controllers, measure its timer or get its ticks, could not
+walk the PCI buses, or reported a fault; 35 means the boot stage reported a failure. All come from the
 `isa-debug-exit` device, so a failing scenario ends in seconds instead of
 waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
 boot printed them, so where an expected line has a range or a `?`, the
 value seen is shown.
+
+## The screen
+
+Three scenarios look at QEMU's screen, not only the serial port. Their
+kernel files are built with the `wait-at-end` feature, which makes the
+kernel halt at its last line instead of making QEMU exit, so that the
+screen stays as it was drawn: `screen`, a normal boot; `screen-scroll`,
+a normal boot whose kernel is built with `screen-scroll` too and prints
+forty lines more just before its last (`screen::scroll_line`, every
+fifth 200 characters long, so that it wraps), so that with the boot's
+own lines the 50 rows scroll many times; and `screen-fault`, the
+`fault-invalid-opcode` fault, whose `FAULT` line must be on the screen
+as well. QEMU runs with no window, as always; the test
+listens on a free port of the loopback address and starts QEMU with
+`-monitor tcp:127.0.0.1:<port>`, so QEMU's monitor connects to the test
+and no port has to be guessed free. Once the serial output has the
+scenario's last line (`BISMUTH KERNEL OK`, or the `FAULT` line), the test
+asks the monitor for `screendump`, which writes the display as a binary
+PPM file, until two pictures in a row, 0.3 s apart, are the same, at most
+20 times after the first (the kernel draws a line just after its newline
+has gone to the serial port, so the first can be a moment early); that
+decision, `screen::settle`, has a unit test of its own. Then it sends
+`quit`; QEMU then exits with 0, which those three
+scenarios expect. The picture is kept in `target/screen/<scenario>.ppm`
+for a person to look at.
+
+The test then renders, on the development machine, everything the kernel
+printed on the serial port from `BISMUTH KERNEL TABLES OK` on, carriage
+returns taken out and what came before the `SCREEN` line cut as the
+kernel cuts its early text (`as_drawn`, through the kernel's own
+`screen::Early`: none is cut today, the `SCREEN` line's `lost=0` holds
+that), with the `display` library's `ReadingConsole`, in QEMU's mode
+(1280 by 800, blue-green-red), at the scale and in the colours
+`kernel/src/screen.rs` picks (it is compiled into `xtask` for that), on a
+cleared console, and compares the two pictures over every pixel of the
+screen, exactly: the format has eight bits for each colour, so nothing is
+lost between the frame buffer and the picture. On a difference it says how
+many pixels differ and where the first is, and writes the expected
+picture beside the captured one as `<scenario>-expected.ppm`. Both sides
+use the same scale and colours, so the comparison does not check that
+choice, which is the owner's; it checks that the kernel draws exactly its
+lines, in order, from the top left, the ones printed before the screen
+was ready included, and nothing else. The reading console is the console
+as it was before it kept a grid of cells (`display/src/reading.rs`): it
+draws each glyph its own way, one filled square for each of its pixels,
+and scrolls by moving the pixels of the cells up, so it shares no code
+with the kernel's console's grid, scroll or glyph drawing, and a mistake
+there is in the captured picture and not in the expected one. It exists
+only with the library's `read-back` feature, which the kernel does not
+turn on. Broken on purpose so that the kernel
+drew its early text without its first character, the `screen` scenario
+failed (`xtask/src/screen.rs` holds the reading, rendering and comparison,
+with unit tests of their own).
+
+The `no-display` scenario boots the normal kernel on a machine with
+`-vga none`: QEMU's firmware then has no Graphics Output Protocol, the boot
+stage's line says so, and the kernel says it has no display and ends
+normally on the serial port. The `ramfb` scenario boots it with `-vga none
+-device ramfb`: the firmware's frame buffer is then in the machine's
+memory, in a 2 MiB block the map of physical memory maps, so the kernel
+prints its `SCREEN ERROR` line for that refusal and ends normally on the
+serial port only; it is the one scenario that reaches a `SCREEN ERROR`
+line.
+
+The screen comparison did not change with the line buffer (the mirror
+now draws a line only once it is whole on the serial port): the kernel's
+lines all end in a newline before the capture, so the same text reaches
+the console, and both `screen` and `screen-fault` compared equal.
+
+Nor did it change as the timer's, the PCI walk's and the NVMe lines came
+before the screen: a normal boot's lines from the tables' line on fit
+the 160 by 50 cells without wrapping or scrolling (`screen-fault` adds
+its `FAULT` line, still inside the 50 rows), and what it replays from
+before the screen was ready fits the 4 KiB buffer, none lost. How many
+bytes each boot replayed is its `SCREEN` line's `replayed=`, which the
+boot test's output shows; it is not in a snapshot, since it moves by one
+between runs of the same build, as the digits of the timer's line do.
+
+With the console's grid (`docs/kernel.md`, "The screen") the kernel no
+longer reads the frame buffer, and `screen-scroll` was added so that a
+compared picture has scrolled. Counted from a run with the NVMe line and
+the `ACPI` line's new fields merged in: it draws 64 lines from the
+tables' line on, the boot's 24 and its forty, of which the eight of 200
+characters wrap once, so 72 rows of the 50 and 23 scrolls. All three
+compared equal, `screen` in 3.0 s, `screen-scroll` in 11.8 s and
+`screen-fault` in 2.9 s. The display library's unit tests hold the
+console's picture, over 400 random texts and some chosen ones, to the one
+the reading console gives, byte for byte.
+
+The expected picture was at first drawn with the same console the kernel
+uses, so a mistake in its scroll was in both pictures: a review broke the
+scroll three ways (rows moved up two, the bottom row not blanked, the
+changed cells not drawn) and `screen-scroll` passed each time. Drawn with
+the reading console, it failed each time, with 102,143, 29,513 and
+105,599 pixels different; `screen` and `screen-fault`, which do not
+scroll, passed, as they should.
 
 ## The kernel file
 
@@ -97,7 +273,7 @@ changes it cannot make (see "What it cannot do") are still made by hand.
 
 ```sh
 cargo xtask mutate --package bismuth-timers               # a library's own tests
-cargo xtask mutate --file gpt/src/lib.rs --lines 400-460  # only the new lines
+cargo xtask mutate --file gpt/src/lib.rs --lines 400-460,520-530  # only the new lines
 cargo xtask mutate --file kernel/src/physical.rs          # tested through xtask
 cargo xtask mutate --package bismuth-gpt --only compare,guard --limit 30 --seed 4
 cargo xtask mutate --package bismuth-gpt --list           # what it would change
@@ -106,12 +282,37 @@ cargo xtask mutate --package bismuth-gpt --list           # what it would change
 `--package` takes a package's source files: those its crate roots reach
 through `mod` declarations, without `#[cfg(test)]` modules, `tests.rs`
 files and anything in a `tests` folder; `--file` takes one of them. The
-tests are `cargo test --package <its package>`, except for a file of the
-boot stage or the kernel that `xtask` compiles in as a test module (see the
-top of `xtask/src/main.rs`): those run as `--package xtask <module>`, for
-example `--package xtask kernel_physical`. `--test "<arguments>"` gives
-other arguments for `cargo test`. `--only` and `--lines` narrow the
-changes; `--limit` with an optional `--seed` (1 if not given) takes a
+tests are `cargo test --package <its package>`, except for a file that
+`xtask` compiles in through a `#[path = "..."] mod <module>;` declaration,
+under `#[cfg(test)]` or not (see the top of `xtask/src/main.rs`): those run
+as `--package xtask <module>`, under the module's name, which need not be
+the file's (`kernel/src/physical.rs` runs `--package xtask kernel_physical`,
+`boot/src/leave.rs` `--package xtask leave`). A file compiled in under
+several modules runs the tests of each, as `--package xtask -- <module>
+<module>` (the test program runs a test whose name holds any of them). The
+command finds these by reading the declarations in every file of `xtask`,
+its test code included, with the path in a plain or raw string and with `/`
+or `\` between names, so a new one needs no change to it; it misses one
+inside an inline `mod { ... }`, one under `cfg_attr`, and a path or a
+whole declaration a macro makes. A file whose only declaration is one of
+those is refused as compiled in nowhere that the command can see; a file
+with another declaration it does read runs that module's tests and leaves
+the missed module's out, without saying so. A file of a package that builds only for its own target (one missing
+from `default-members` in `Cargo.toml`: `boot` and `kernel`) that `xtask`
+does not compile in is refused, since no host test builds it and only the
+boot test exercises it. Naming that package with `--package` for a file
+`xtask` does compile in is refused too, with the modules to use instead.
+The first line of the output names the tests and why
+they were chosen. `--test "<arguments>"` gives other arguments for `cargo
+test`, and is taken whatever the default would have been, refused file
+included. `--only` and `--lines` narrow the changes. `--lines` takes one
+range of lines or several separated by commas, and may be given more than
+once; the ranges are merged where they overlap or meet, and a range that
+is reversed, starts at 0 or ends past the file's last line is refused.
+With `--lines` the output says how many changes of the file (of the kinds
+`--only` names, if given) lie outside the ranges, so a partial run reads as
+one. `--limit` with an optional
+`--seed` (1 if not given) takes a
 sample, the same one every time for the same arguments. `--timeout` bounds
 one test run in seconds; by default the limit is five times the unchanged
 run's time, and at least 10 seconds. `--stop-at-first-failure` takes the
@@ -373,8 +574,8 @@ report is stored in the repository; every pull request shows the difference,
 and each changed line has to be explained. Growth nobody explained fails the
 check.
 
-The footprint snapshot exists; every other snapshot below is planned, and
-each arrives with the feature it measures.
+The footprint and stack figures snapshots exist; every other snapshot
+below is planned, and each arrives with the feature it measures.
 
 ### Footprint (in place)
 
@@ -429,6 +630,59 @@ Limits to know about:
   of code that generates code) is not seen.
 - Planned: the work needed to reach the first line of output. It is not
   measured yet.
+
+### Stack figures (in place)
+
+Four of the kernel's lines say how deep below its top its 64 KiB stack
+went during one step, as `stack=<bytes>`: `PHYSICAL MAP` (the proof of
+the map), `ACPI` (the reading of the ACPI tables), `TIMER` (from the
+calibration to the last tick, interrupt frames included) and `PCI WALK`
+(the walk of the PCI buses); `docs/kernel.md`, "How deep the stack
+goes", says how. Each includes `kernel_main`'s own frame, so a change to
+what that function keeps usually moves all four, though not always by
+the same amount. The boot test holds each to a
+bound well above it (`PROOF_STACK_LIMIT`, `ACPI_STACK_LIMIT`,
+`TIMER_STACK_LIMIT` and `WALK_STACK_LIMIT` in `xtask/src/main.rs`), so
+that only a step that grows much deeper fails there.
+
+The figures are in `snapshots/stack.txt`, which `cargo xtask test
+--update` writes once every scenario has passed. For each figure it
+gives the value most scenarios share, then each scenario whose figure
+differs, by name (the `fault-read-hole` and `screen-scroll` kernels are
+builds of their own, most likely with a slightly different
+`kernel_main` frame), then
+the deepest, where it was seen and how far it is under its bound; then
+each scenario with the figures it prints (`all`, `none`, or their
+names). A build gives the same figures on every run. A separate file and
+not lines of `snapshots/footprint.txt`: the footprint is measured from a
+build, without QEMU, and these only by booting.
+
+`cargo xtask test`, and so `cargo xtask check`, compares them once every
+scenario has passed, and fails with a line for each figure that moved:
+
+```text
+check: boot test: FAILED: the stack figures differ from snapshots/stack.txt:
+check: boot test: TIMER stack in screen-scroll: <bytes> in snapshots/stack.txt, <bytes> now (+32)
+```
+
+When the value most scenarios share moved, that is one line (`ACPI
+stack, the value most scenarios share: ...`), and after it a scenario is
+named whenever its own figure moved by another amount than the shared
+value did, with its old and new figure, or, if its figure stayed where
+it was, saying it did not move; a scenario whose figure moved by exactly
+the shared value's amount is not named, so a change that moves every
+figure alike prints one line a figure. When the shared value did not
+move, a scenario is named if its figure moved. A scenario added or gone,
+or a figure a scenario started or stopped printing, is a line of its
+own. A
+failure says the stack use changed, not that it is too deep, which is
+what the bounds catch. If the change is intended, run `cargo xtask test
+--update`, commit `snapshots/stack.txt` and say in the pull request why
+each figure moved; if it is not, find what grew.
+
+The `SCREEN` line's `replayed=` is not in the snapshot: it moves by one
+between runs of the same build. The boot test holds it from 1 to the
+4 KiB buffer and shows each boot's value.
 
 ### Performance
 

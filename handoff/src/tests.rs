@@ -104,6 +104,43 @@ fn encode_acpi(
     bytes
 }
 
+/// A display for the tests: the frame buffer's address, its size and the
+/// mode information's 36 bytes.
+type RawDisplay = (u64, u64, [u8; 36]);
+
+/// No display: every field zero.
+const NO_DISPLAY: RawDisplay = (0, 0, [0; 36]);
+
+/// The mode information of a 1280 by 800 mode in blue-green-red format
+/// with 1280 pixels a line, written field by field from UEFI 2.10,
+/// section 12.9: version, width, height, format, four masks, pixels per
+/// line.
+fn mode_bytes() -> [u8; 36] {
+    let mut mode = [0; 36];
+    for (i, value) in [0u32, 1280, 800, 1, 0, 0, 0, 0, 1280].iter().enumerate() {
+        put32(&mut mode, 4 * i, *value);
+    }
+    mode
+}
+
+/// As [`encode_acpi`] for version 1.3 or later with a header of
+/// `header_size` bytes, at least 104: the frame buffer's address at 48,
+/// its size at 56 and the mode's 36 bytes at 64; bytes 100 to 103 zero.
+fn encode_display(
+    minor: u16,
+    header_size: u32,
+    root: u64,
+    (frame_buffer, size, mode): RawDisplay,
+    regions: &[Raw],
+) -> Vec<u8> {
+    let mut bytes = encode_acpi(minor, header_size, MAP_BASE, TWO_MIB, root, regions);
+    put64(&mut bytes, 48, frame_buffer);
+    put64(&mut bytes, 56, size);
+    put(&mut bytes, 64, &mode);
+    put32(&mut bytes, 100, 0);
+    bytes
+}
+
 /// Three regions of version 1.1, under a map reaching 2 MiB.
 fn three_mapped() -> Vec<u8> {
     encode_map(
@@ -751,12 +788,15 @@ fn refuses_another_major_version() {
 
 #[test]
 fn accepts_a_newer_minor_version_and_skips_what_it_added() {
-    // Version 1.7: the fields of 1.2, eight more header bytes, and sixteen
+    // Version 1.7: the fields of 1.3, eight more header bytes, and sixteen
     // bytes of later fields after the regions.
-    let mut bytes = encode(1, 7, 56, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
+    let mut bytes = encode(1, 7, 112, &[(0, 2, 1), (4 * PAGE, 1, 2)], 16);
     put64(&mut bytes, 24, MAP_BASE);
     put64(&mut bytes, 32, TWO_MIB);
     put64(&mut bytes, 40, 0x0F77_E014);
+    put64(&mut bytes, 48, 0x8000_0000);
+    put64(&mut bytes, 56, 0x100_0000);
+    put(&mut bytes, 64, &mode_bytes());
     assert_eq!(
         read_back(&bytes),
         [at(0, 2, Kind::Usable), at(4, 1, Kind::Kernel)]
@@ -770,11 +810,23 @@ fn accepts_a_newer_minor_version_and_skips_what_it_added() {
         })
     );
     assert_eq!(handoff.acpi_root(), Some(0x0F77_E014));
-    assert!(Handoff::read(&encode_acpi(u16::MAX, 48, MAP_BASE, TWO_MIB, 0, &[])).is_ok());
-    // Every minor version from 2 on keeps 1.2's field, so its header must
-    // hold it.
+    assert_eq!(
+        handoff.display(),
+        Some(Display {
+            frame_buffer: 0x8000_0000,
+            size: 0x100_0000,
+            mode: mode_bytes()
+        })
+    );
+    assert!(Handoff::read(&encode_display(u16::MAX, 104, 0, NO_DISPLAY, &[])).is_ok());
+    // Every minor version from 3 on keeps 1.3's fields, and from 2 on 1.2's,
+    // so its header must hold them.
     assert_eq!(
         refused(&encode_map(u16::MAX, 40, MAP_BASE, TWO_MIB, &[])),
+        ReadError::BadHeaderSize
+    );
+    assert_eq!(
+        refused(&encode_acpi(u16::MAX, 48, MAP_BASE, TWO_MIB, 0, &[])),
         ReadError::BadHeaderSize
     );
 }
@@ -869,12 +921,13 @@ fn the_builder_writes_the_acpi_root_pointer_as_documented() {
         reach: TWO_MIB,
     };
     builder.set_physical_map(map).unwrap();
-    // Without a root pointer, version 1.2 with zero in its place.
+    // Without a root pointer, zero in its place (in version 1.3, with no
+    // display).
     let regions = [(0, 16, 1), (16 * PAGE, 4, 6)];
-    let none = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0, &regions);
+    let none = encode_display(3, 104, 0, NO_DISPLAY, &regions);
     assert_eq!(written(&mut builder), none);
     builder.set_acpi_root(0x10_014).unwrap();
-    let some = encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0x10_014, &regions);
+    let some = encode_display(3, 104, 0x10_014, NO_DISPLAY, &regions);
     assert_eq!(written(&mut builder), some);
     // Zero sets it back to none.
     builder.set_acpi_root(0).unwrap();
@@ -890,6 +943,166 @@ fn the_builder_refuses_an_acpi_root_pointer_without_a_map() {
     assert_eq!(
         builder.set_acpi_root(0x10_014),
         Err(BuildError::AcpiRootWithoutMap)
+    );
+    assert_eq!(written(&mut builder), encode(1, 0, 24, &[(0, 16, 1)], 0));
+}
+
+// ---------------------------------------------------------------------------
+// The display's fields (version 1.3).
+
+/// QEMU's standard VGA frame buffer as a display might give it.
+const SHOWN: RawDisplay = (0x8000_0000, 0x100_0000, [0; 36]);
+
+fn display((frame_buffer, size, mode): RawDisplay) -> Display {
+    Display {
+        frame_buffer,
+        size,
+        mode,
+    }
+}
+
+#[test]
+fn reads_the_display_of_version_1_3() {
+    let regions = [(0, 16, 1), (16 * PAGE, 4, 6)];
+    let shown = (SHOWN.0, SHOWN.1, mode_bytes());
+    let bytes = encode_display(3, 104, 0x0F77_E014, shown, &regions);
+    let handoff = Handoff::read(&bytes).expect("accepted");
+    assert_eq!(handoff.display(), Some(display(shown)));
+    // The fields before it are read as in 1.2.
+    assert_eq!(handoff.acpi_root(), Some(0x0F77_E014));
+    assert_eq!(
+        handoff.regions().collect::<Vec<_>>(),
+        [at(0, 16, Kind::Usable), at(16, 4, Kind::AcpiReclaimable)]
+    );
+    // Each byte of the mode is passed on as it is, from offset 64.
+    for byte in 0..36 {
+        let mut mode = [0; 36];
+        mode[byte] = 0xA0 + byte as u8;
+        let bytes = encode_display(3, 104, 0, (SHOWN.0, SHOWN.1, mode), &regions);
+        let read = Handoff::read(&bytes).unwrap().display().unwrap();
+        assert_eq!(read.mode, mode, "byte {byte}");
+    }
+    // Any address and size are passed on unchecked, an address or a size
+    // of zero among them; only both zero is none.
+    for (frame_buffer, size) in [(0, 1), (1, 0), (u64::MAX, u64::MAX), (0x8000_0000, 4)] {
+        let bytes = encode_display(3, 104, 0, (frame_buffer, size, [0; 36]), &regions);
+        assert_eq!(
+            Handoff::read(&bytes).unwrap().display(),
+            Some(display((frame_buffer, size, [0; 36]))),
+            "{frame_buffer:#x} {size:#x}"
+        );
+    }
+    let mut bytes = encode_display(3, 104, 0, (0, 0, mode_bytes()), &regions);
+    assert_eq!(Handoff::read(&bytes).unwrap().display(), None);
+    // The last four bytes of the header are not read.
+    put32(&mut bytes, 100, 0xFFFF_FFFF);
+    assert_eq!(Handoff::read(&bytes).unwrap().display(), None);
+}
+
+#[test]
+fn versions_before_1_3_have_no_display() {
+    // Version 1.2 and older with headers long enough to hold the fields,
+    // whose bytes 48 to 103 are not them.
+    let regions = [(0, 1, 1)];
+    let mut older = Vec::new();
+    for minor in [0, 1, 2] {
+        let mut bytes = encode_display(minor, 104, 0x1000, SHOWN, &regions);
+        if minor == 0 {
+            put64(&mut bytes, 24, 0);
+            put64(&mut bytes, 32, 0);
+        }
+        older.push(bytes);
+    }
+    older.push(encode_acpi(2, 48, MAP_BASE, TWO_MIB, 0x1000, &regions));
+    for bytes in older {
+        assert_eq!(Handoff::read(&bytes).unwrap().display(), None);
+    }
+}
+
+#[test]
+fn version_1_3_needs_a_header_with_the_display() {
+    for size in [24, 40, 48, 103] {
+        let mut bytes = encode_display(3, 104, 0x1000, SHOWN, &[(0, 1, 1)]);
+        put32(&mut bytes, 16, size);
+        assert_eq!(refused(&bytes), ReadError::BadHeaderSize, "{size}");
+    }
+    // Version 1.3 still keeps 1.1's rules for the map's fields.
+    for (base, reach) in BAD_MAPS {
+        let mut bytes = encode_display(3, 104, 0x1000, SHOWN, &[(0, 1, 1)]);
+        put64(&mut bytes, 24, base);
+        put64(&mut bytes, 32, reach);
+        assert_eq!(refused(&bytes), ReadError::BadPhysicalMap, "{base:#x}");
+    }
+}
+
+#[test]
+fn a_1_2_reader_reads_a_1_3_structure_as_1_2() {
+    // As for 1.1 and 1.2: a 1.2 reader reads the root pointer at 40 and the
+    // regions from the stated header size, and skips the display. The same
+    // bytes stated as minor version 2 stand for that reader.
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder.add_firmware(ACPI_RECLAIM, 16 * PAGE, 4).unwrap();
+    let map = PhysicalMap {
+        base: MAP_BASE,
+        reach: TWO_MIB,
+    };
+    builder.set_physical_map(map).unwrap();
+    builder.set_acpi_root(16 * PAGE + 0x14).unwrap();
+    builder
+        .set_display(Some(display((SHOWN.0, SHOWN.1, mode_bytes()))))
+        .unwrap();
+    let mut bytes = written(&mut builder);
+    let new = Handoff::read(&bytes).unwrap();
+    let regions = new.regions().collect::<Vec<_>>();
+    assert!(new.display().is_some());
+    put16(&mut bytes, 10, 2);
+    let old = Handoff::read(&bytes).expect("a 1.2 reader accepts it");
+    assert_eq!(old.physical_map(), Some(map));
+    assert_eq!(old.acpi_root(), Some(16 * PAGE + 0x14));
+    assert_eq!(old.regions().collect::<Vec<_>>(), regions);
+    assert_eq!(old.display(), None);
+}
+
+#[test]
+fn the_builder_writes_the_display_as_documented() {
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    builder
+        .set_physical_map(PhysicalMap {
+            base: MAP_BASE,
+            reach: TWO_MIB,
+        })
+        .unwrap();
+    let regions = [(0, 16, 1)];
+    let shown = (SHOWN.0, SHOWN.1, mode_bytes());
+    builder.set_display(Some(display(shown))).unwrap();
+    // Over bytes that were never zero: the header's last four bytes are
+    // written as zero too.
+    let mut out = vec![0xA5u8; 4096];
+    let length = builder.write(&mut out).unwrap();
+    assert_eq!(out[..length], encode_display(3, 104, 0, shown, &regions));
+    // None writes zeros in every field.
+    builder.set_display(None).unwrap();
+    let mut out = vec![0xA5u8; 4096];
+    let length = builder.write(&mut out).unwrap();
+    assert_eq!(
+        out[..length],
+        encode_display(3, 104, 0, NO_DISPLAY, &regions)
+    );
+}
+
+#[test]
+fn the_builder_refuses_a_display_without_a_map() {
+    let mut space = [Region::default(); 4];
+    let mut builder = Builder::new(&mut space);
+    builder.add_firmware(CONVENTIONAL, 0, 16).unwrap();
+    // Version 1.0 has no place for it, and 1.3 needs 1.1's map.
+    assert_eq!(
+        builder.set_display(Some(display(SHOWN))),
+        Err(BuildError::DisplayWithoutMap)
     );
     assert_eq!(written(&mut builder), encode(1, 0, 24, &[(0, 16, 1)], 0));
 }
@@ -1052,13 +1265,13 @@ fn the_builder_writes_the_map_as_documented() {
             reach: 2 * TWO_MIB,
         })
         .unwrap();
-    // Version 1.2, since a map is given, with no ACPI root pointer.
-    let expected = encode_acpi(
-        2,
-        48,
-        MAP_BASE,
-        2 * TWO_MIB,
+    // Version 1.3, since a map is given, with no ACPI root pointer and no
+    // display.
+    let mut expected = encode_display(
+        3,
+        104,
         0,
+        NO_DISPLAY,
         &[
             (0, 16, 1),
             (16 * PAGE, 4, 4),
@@ -1066,6 +1279,7 @@ fn the_builder_writes_the_map_as_documented() {
             (0xFD_0000_0000, 0x30_0000, 10),
         ],
     );
+    put64(&mut expected, 32, 2 * TWO_MIB);
     assert_eq!(written(&mut builder), expected);
 }
 
@@ -1455,6 +1669,38 @@ fn damaged_structures_with_an_acpi_root_are_refused_or_keep_the_rules() {
     damage_many(valid, &fields, 0x5EED_B15B_4A4D_0003);
 }
 
+/// The same for version 1.3, with the display's fields among the targets,
+/// which any accepted structure must report only from minor version 3 on,
+/// as they are, and never with both address and size zero.
+#[test]
+fn damaged_structures_with_a_display_are_refused_or_keep_the_rules() {
+    let regions: [Raw; 3] = [(0, 16, 1), (16 * PAGE, 4, 6), (0x10_0000, 0x100, 3)];
+    let mut valid = encode(1, 3, 104, &regions, 8);
+    put64(&mut valid, 24, MAP_BASE);
+    put64(&mut valid, 32, 0x60_0000);
+    put64(&mut valid, 40, 16 * PAGE + 0x14);
+    put64(&mut valid, 48, 0x8000_0000);
+    put64(&mut valid, 56, 0x100_0000);
+    put(&mut valid, 64, &mode_bytes());
+    put32(&mut valid, 100, 0);
+    let mut fields: Vec<(usize, usize)> = vec![
+        (10, 2),
+        (12, 4),
+        (16, 4),
+        (20, 4),
+        (40, 8),
+        (48, 8),
+        (56, 8),
+        (64, 4),
+        (76, 4),
+        (96, 4),
+    ];
+    for i in 0..regions.len() {
+        fields.extend([(0, 8), (8, 8), (16, 4)].map(|(f, w)| (104 + 24 * i + f, w)));
+    }
+    damage_many(valid, &fields, 0x5EED_B15B_4A4D_0004);
+}
+
 /// Damages `valid` 50,000 times, each time in one to four of `fields`
 /// (offset, width) or bytes, and sometimes cut short, and checks what the
 /// reader accepts.
@@ -1477,6 +1723,7 @@ fn damage_many(mut valid: Vec<u8>, fields: &[(usize, usize)], seed: u64) {
         u64::from(u32::MAX),
         u64::MAX,
         40,
+        104,
         TWO_MIB,
         MAP_BASE,
         0xFFFF_FFFF_FFE0_0000,
@@ -1531,6 +1778,19 @@ fn damage_many(mut valid: Vec<u8>, fields: &[(usize, usize)], seed: u64) {
                         assert_eq!(root, get_u64(&bytes, 40), "case {case}");
                     }
                     None => assert!(minor < 2 || get_u64(&bytes, 40) == 0, "case {case}"),
+                }
+                match handoff.display() {
+                    Some(display) => {
+                        assert!(minor >= 3, "case {case}: {display:x?}");
+                        assert_eq!(display.frame_buffer, get_u64(&bytes, 48), "case {case}");
+                        assert_eq!(display.size, get_u64(&bytes, 56), "case {case}");
+                        assert!(display.frame_buffer != 0 || display.size != 0, "{case}");
+                        assert_eq!(display.mode[..], bytes[64..100], "case {case}");
+                    }
+                    None => assert!(
+                        minor < 3 || get_u64(&bytes, 48) == 0 && get_u64(&bytes, 56) == 0,
+                        "case {case}"
+                    ),
                 }
                 let map = handoff.physical_map();
                 if let Some(map) = map {

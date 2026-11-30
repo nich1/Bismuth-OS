@@ -36,20 +36,45 @@ rely on any type's layout. It writes and reads each field at its offset
 with safe code, the way the ELF reader reads a file, and checks every
 offset against the length of the bytes first.
 
-**The header,** 48 bytes in version 1.2, which the boot stage writes;
-version 1.1 had the first 40 and version 1.0 the first 24:
+**The header,** 104 bytes in version 1.3, which the boot stage writes;
+version 1.2 had the first 48, version 1.1 the first 40 and version 1.0 the
+first 24:
 
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | Marker: the ASCII bytes `BISMHAND` |
 | 8 | 2 | Major version: 1 |
-| 10 | 2 | Minor version: 2 (1 for version 1.1, 0 for 1.0) |
+| 10 | 2 | Minor version: 3 (2 for version 1.2, 1 for 1.1, 0 for 1.0) |
 | 12 | 4 | Total length of the structure in bytes, header included |
-| 16 | 4 | Header size in bytes: where the region list starts (48; 40 in version 1.1, 24 in 1.0) |
+| 16 | 4 | Header size in bytes: where the region list starts (104; 48 in version 1.2, 40 in 1.1, 24 in 1.0) |
 | 20 | 4 | Number of regions |
 | 24 | 8 | Since 1.1: the physical map's base, the virtual address at which physical address 0 appears |
 | 32 | 8 | Since 1.1: the physical map's reach, how many bytes of physical addresses from 0 it covers |
 | 40 | 8 | Since 1.2: the physical address of the firmware's ACPI root pointer, or 0 if it gave none |
+| 48 | 8 | Since 1.3: the physical address of the display's frame buffer, or 0 if there is none |
+| 56 | 8 | Since 1.3: the frame buffer's size in bytes, or 0 if there is none |
+| 64 | 36 | Since 1.3: the display mode's information, the firmware's 36 bytes as it gave them, or zeros |
+| 100 | 4 | Written as zero, not read |
+
+**The display's fields.** The firmware draws on the screen through its
+Graphics Output Protocol (UEFI 2.10, section 12.9), whose current mode
+says how many pixels there are, how a pixel holds a colour, how far apart
+the lines are, and where the frame buffer is: the memory that holds the
+pixels. The boot stage reads the mode while boot services run, does not
+change it, and copies three things here (`docs/boot.md`, "The display"):
+the frame buffer's address (`FrameBufferBase`) and size
+(`FrameBufferSize`), and the mode's information
+(`EFI_GRAPHICS_OUTPUT_MODE_INFORMATION`: nine 32-bit little-endian
+fields, version, width, height, pixel format, the red, green, blue and
+reserved masks, and pixels per line), byte for byte. The firmware may
+state a longer information structure; only its first 36 bytes, the ones
+UEFI 2.10 defines, are copied. Nothing is checked here: what the kernel
+can draw into is the kernel's to decide (`docs/kernel.md`, "The
+screen"). An address and a size both zero mean there is no display, and
+the reader reports none; the boot stage writes zeros when the firmware has
+no such protocol, gives no mode information, or the mode has no frame
+buffer. The firmware's own copy of the mode lives in boot-services memory,
+which is why the bytes are copied rather than pointed to.
 
 **The ACPI root pointer's field.** The ACPI root pointer (the RSDP) is
 the firmware's way in to the ACPI tables, which describe the machine: its
@@ -107,6 +132,16 @@ pointer, from an older structure or a zero field alike, it stops with its
 ACPI error line (`docs/kernel.md`). A structure of minor version 2 or
 more must have a header of at least 48 bytes, since every later minor
 version keeps 1.2's field.
+
+Version 1.3 added the display's fields the same way, after 1.2's, so a
+1.2 reader, which reads the root pointer at 40 and the regions from the
+stated header size, skips them, and a 1.3 structure keeps every rule a
+1.2 reader checks. A 1.3 reader reads a 1.2 or older structure as one with
+no display. The kernel still needs only 1.1 to start, and 1.2 for its
+ACPI reading: without a display, from an older structure or zero fields
+alike, it prints on the serial port only and says so (`docs/kernel.md`,
+"The screen"). A structure of minor version 3 or more must have a header
+of at least 104 bytes, since every later minor version keeps 1.3's fields.
 
 ## The kinds of memory
 
@@ -198,13 +233,16 @@ allocates and never panics; every refusal leaves the map as it was.
 - Running out of the lent space, and bytes too few for the structure, are
   refused.
 - The physical map is given with `set_physical_map`, which refuses fields
-  that break the rules above. With a map the builder writes version 1.2,
+  that break the rules above. With a map the builder writes version 1.3,
   and refuses to write a region of a covered kind that ends past the
   reach; without one it writes version 1.0.
 - The ACPI root pointer's address is given with `set_acpi_root`, after
   the map: it is refused without one, since version 1.0 has no place for
   it. It is written as given; without it, or with zero, the field is
   zero.
+- The display is given with `set_display`, after the map, refused without
+  one for the same reason. It is written as given; without it, or with
+  `None`, its fields are zeros. Bytes 100 to 103 are written as zero.
 
 When writing, the builder sorts the regions by address and merges
 neighbours of the same kind, so the list is as short as it can be.
@@ -220,10 +258,11 @@ one page, ends at or below 2^52 and starts at or after the end of the one
 before. From minor version 1 on it also checks that the header is at least
 40 bytes, that the physical map's fields keep their rules, and that every
 region of a covered kind ends at or below the reach; from minor version 2
-on, that the header is at least 48 bytes. Then it offers the regions in
-order, the total number of usable pages, the physical map, if there is
-one, and the ACPI root pointer's address, if there is one and it is not
-zero.
+on, that the header is at least 48 bytes; from minor version 3 on, that
+it is at least 104. Then it offers the regions in order, the total number
+of usable pages, the physical map, if there is one, the ACPI root
+pointer's address, if there is one and it is not zero, and the display,
+if there is one and its address and size are not both zero.
 
 ## How the boot stage fills it in
 
@@ -252,7 +291,9 @@ the type and such memory is not for general use. Then each range that is
 now the kernel's goes to `set_aside_for_kernel`, the physical map's base
 and reach go to `set_physical_map`, the ACPI root pointer's address, read
 from the configuration table before boot services ended, goes to
-`set_acpi_root`, and the structure is written into the window. The reach comes from the memory map as it was read before boot
+`set_acpi_root`, the display, read just before boot services ended, goes
+to `set_display`, and the structure is written into the window. The
+reach comes from the memory map as it was read before boot
 services ended; the final map's covered memory must lie inside it, which
 the builder checks. Every refusal stops the boot with a line starting
 `BISMUTH HANDOFF ERROR:`.
@@ -288,7 +329,10 @@ physical map`. The kernel's `physical` module then takes the map's base
 and reach as the only way to turn a physical address into one it can use
 (`docs/kernel.md`). Once it has proved the map, the kernel reads the ACPI
 tables from the root pointer's address; with none it prints `BISMUTH
-KERNEL ACPI ERROR: the hand-off gives no root pointer` and stops.
+KERNEL ACPI ERROR: the hand-off gives no root pointer` and stops. Once
+its leak test is done it reads the display: with none it prints `BISMUTH
+KERNEL SCREEN none: the hand-off gives no display` and carries on with
+the serial port only (`docs/kernel.md`, "The screen").
 
 The kernel may use the usable regions at once and keeps its own. Until it
 runs on tables of its own it must not reuse boot-services memory: the
@@ -300,7 +344,10 @@ loaded"), and once its frame tracker is set up it switches to a top-level
 address table of its own, which keeps only the boot stage's entries 256
 and 511 (`docs/kernel.md`, "The kernel's own address tables"). From then
 on nothing references the firmware's lower-half tables or its interrupt
-table any more, but that memory is not reclaimed yet. The reader borrows the window's bytes, which are loader
+table any more, but that memory is not reclaimed yet, and a device the
+firmware left able to reach memory may still be using it
+(`docs/kernel.md`, "What the firmware leaves, and what the reset
+leaves"). The reader borrows the window's bytes, which are loader
 memory, so the kernel copies the regions out (into its frame tracker's
 block) before it could reuse loader memory. The kernel does allocate,
 from usable memory only: the tracker's block, the frames of its own
@@ -350,13 +397,31 @@ tables above, not by the builder, so the two cannot share a mistake.
    same map and regions and no root pointer. The kernel's need for a root
    pointer is tested with its ACPI reading (`kernel/src/acpi.rs`): a 1.1
    structure and a zero field both give the error for none.
+7. **The display's fields:** read from version 1.3 and later, each of the
+   mode's 36 bytes passed on from its offset, any address and size passed
+   on unchecked, an address or a size of zero alone included, both zero
+   read as none, and the header's last four bytes not read; none from 1.2
+   and older, even with a header long enough to hold the fields; the 1.3
+   header that must hold them, with 1.1's map rules still in force; the
+   builder's 1.3 layout with and without a display, over bytes that were
+   not zero, and its refusal of one without a map. A 1.3 structure the
+   builder wrote, with its minor version set to 2, is read by this
+   reader as a 1.2 structure: the same map, root pointer and regions, and
+   no display. That test runs this reader, not an older one; a review
+   built the 1.2, 1.1 and 1.0 readers themselves and found that each
+   reads a 1.3 structure correctly, which no test here repeats. A
+   corruption test on a 1.3 structure, with the display's fields among
+   the targets, checks that an accepted display comes from minor version 3
+   or later, as written, and never with both address and size zero.
 
 The boot stage's use of it is tested on the development machine through
 `xtask` (`boot/src/handoff.rs`: setting the kernel's ranges aside,
 specific-purpose memory, the working space exactly enough and one short,
 each refusal, the stated stride, the physical map written and held to the
 memory, the root pointer written as given, the two ACPI GUIDs in their
-memory byte order and the 2.0 entry chosen before the 1.0 one), and in
+memory byte order and the 2.0 entry chosen before the 1.0 one, the
+display written as given; `boot/src/display.rs`: what is recorded of the
+firmware's mode), and in
 QEMU by `cargo xtask test`, which requires the kernel's usable pages to
 equal the boot stage's own count and the kernel's pages to equal what the
 kernel file, the constants and the map's tables give, boots a structure

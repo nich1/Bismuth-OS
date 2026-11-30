@@ -7,7 +7,7 @@
 //! xtask` runs the tests at the bottom.
 
 use bismuth_elf::place::MAX_SEGMENTS;
-use bismuth_handoff::{BuildError, Builder, PhysicalMap, Region};
+use bismuth_handoff::{BuildError, Builder, Display, PhysicalMap, Region};
 
 use crate::leave;
 
@@ -84,17 +84,20 @@ pub fn acpi_root(entries: impl IntoIterator<Item = ([u8; 16], u64)>) -> u64 {
 /// `descriptor_size`, with each range of `kernel` (a physical start and a
 /// number of pages) set aside as the kernel's, `physical` as the map of
 /// physical memory and `acpi_root` as the ACPI root pointer's address
-/// (zero for none), using `space` as the builder's working space. Returns
-/// the structure's length.
+/// (zero for none) and `display` as the firmware's display (`None` for
+/// none), using `space` as the builder's working space. Returns the
+/// structure's length.
 ///
 /// The map's descriptors go in as [`leave::descriptors`] reads them, so
 /// memory the firmware marks for a specific purpose goes in as reserved.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     map: &[u8],
     descriptor_size: usize,
     kernel: impl IntoIterator<Item = (u64, u64)>,
     physical: PhysicalMap,
     acpi_root: u64,
+    display: Option<Display>,
     space: &mut [Region],
     out: &mut [u8],
 ) -> Result<usize, HandoffFailure> {
@@ -104,6 +107,9 @@ pub fn build(
         .map_err(HandoffFailure::PhysicalMap)?;
     builder
         .set_acpi_root(acpi_root)
+        .map_err(HandoffFailure::PhysicalMap)?;
+    builder
+        .set_display(display)
         .map_err(HandoffFailure::PhysicalMap)?;
     for descriptor in leave::descriptors(map, descriptor_size) {
         builder
@@ -138,13 +144,13 @@ mod tests {
         let map = map(&[(7, 0, 16), (11, 0xFEC0_0000, 1)]);
         let mut space = [Region::default(); 4];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, None, &mut space, &mut out).expect("built");
         let read = Handoff::read(&out[..length]).expect("readable");
         assert_eq!(read.physical_map(), Some(MAP));
         // Bad fields, and memory past the reach, are refused.
         let bad = PhysicalMap { reach: 0, ..MAP };
         assert_eq!(
-            build(&map, STRIDE, [], bad, 0, &mut space, &mut out),
+            build(&map, STRIDE, [], bad, 0, None, &mut space, &mut out),
             Err(HandoffFailure::PhysicalMap(BuildError::BadPhysicalMap))
         );
         let short = PhysicalMap {
@@ -153,7 +159,7 @@ mod tests {
         };
         let past = self::map(&[(7, 0, 16), (4, 0x20_0000, 1)]);
         assert_eq!(
-            build(&past, STRIDE, [], short, 0, &mut space, &mut out),
+            build(&past, STRIDE, [], short, 0, None, &mut space, &mut out),
             Err(HandoffFailure::Write(BuildError::MemoryPastMap {
                 start: 0x20_0000
             }))
@@ -166,9 +172,31 @@ mod tests {
         let mut space = [Region::default(); 4];
         let mut out = [0u8; 4096];
         for root in [0x10_014, 0] {
-            let length = build(&map, STRIDE, [], MAP, root, &mut space, &mut out).expect("built");
+            let length =
+                build(&map, STRIDE, [], MAP, root, None, &mut space, &mut out).expect("built");
             let read = Handoff::read(&out[..length]).expect("readable");
             assert_eq!(read.acpi_root(), Some(root).filter(|root| *root != 0));
+        }
+    }
+
+    #[test]
+    fn the_display_is_written_as_given() {
+        let map = map(&[(7, 0, 16)]);
+        let mut space = [Region::default(); 4];
+        let mut out = [0u8; 4096];
+        let mut mode = [0; 36];
+        mode[4] = 0x05;
+        mode[35] = 0x05;
+        let shown = Display {
+            frame_buffer: 0x8000_0000,
+            size: 0x40_0000,
+            mode,
+        };
+        for display in [Some(shown), None] {
+            let length =
+                build(&map, STRIDE, [], MAP, 0, display, &mut space, &mut out).expect("built");
+            let read = Handoff::read(&out[..length]).expect("readable");
+            assert_eq!(read.display(), display);
         }
     }
 
@@ -240,7 +268,8 @@ mod tests {
         let mut space = [Region::default(); 3 + 2 * 2];
         let mut out = [0u8; 4096];
         let kernel = [(0x11_000, 2), (0x18_000, 1)];
-        let length = build(&map, STRIDE, kernel, MAP, 0, &mut space, &mut out).expect("built");
+        let length =
+            build(&map, STRIDE, kernel, MAP, 0, None, &mut space, &mut out).expect("built");
         let region = |start, pages, kind| Region { start, pages, kind };
         assert_eq!(
             regions(&out[..length]),
@@ -262,7 +291,7 @@ mod tests {
         map.extend(descriptor(7, 0x10_000, 4, 0));
         let mut space = [Region::default(); 2];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, None, &mut space, &mut out).expect("built");
         let read = Handoff::read(&out[..length]).expect("readable");
         assert_eq!(read.usable_pages(), 4);
         assert_eq!(read.regions().next().map(|r| r.kind), Some(Kind::Reserved));
@@ -282,10 +311,22 @@ mod tests {
         let needed = space_for(descriptors.len());
         let mut out = [0u8; 4096];
         let mut space = vec![Region::default(); needed];
-        assert!(build(&map, STRIDE, kernel.clone(), MAP, 0, &mut space, &mut out).is_ok());
+        assert!(
+            build(
+                &map,
+                STRIDE,
+                kernel.clone(),
+                MAP,
+                0,
+                None,
+                &mut space,
+                &mut out
+            )
+            .is_ok()
+        );
         let mut space = vec![Region::default(); needed - 1];
         assert!(matches!(
-            build(&map, STRIDE, kernel, MAP, 0, &mut space, &mut out),
+            build(&map, STRIDE, kernel, MAP, 0, None, &mut space, &mut out),
             Err(HandoffFailure::SetAside {
                 error: BuildError::Full,
                 ..
@@ -300,7 +341,7 @@ mod tests {
         // Overlapping descriptors.
         let overlap = map(&[(7, 0, 16), (4, 0x8_000, 16)]);
         assert_eq!(
-            build(&overlap, STRIDE, [], MAP, 0, &mut space, &mut out),
+            build(&overlap, STRIDE, [], MAP, 0, None, &mut space, &mut out),
             Err(HandoffFailure::Descriptor {
                 start: 0x8_000,
                 error: BuildError::Overlap
@@ -309,7 +350,16 @@ mod tests {
         // A kernel range in free memory.
         let free = map(&[(7, 0, 16)]);
         assert_eq!(
-            build(&free, STRIDE, [(0x1_000, 1)], MAP, 0, &mut space, &mut out),
+            build(
+                &free,
+                STRIDE,
+                [(0x1_000, 1)],
+                MAP,
+                0,
+                None,
+                &mut space,
+                &mut out
+            ),
             Err(HandoffFailure::SetAside {
                 start: 0x1_000,
                 error: BuildError::NotLoaderMemory
@@ -317,9 +367,9 @@ mod tests {
         );
         // Too little room for the structure.
         assert_eq!(
-            build(&free, STRIDE, [], MAP, 0, &mut space, &mut out[..30]),
+            build(&free, STRIDE, [], MAP, 0, None, &mut space, &mut out[..30]),
             Err(HandoffFailure::Write(BuildError::OutputTooSmall {
-                needed: 72
+                needed: 128
             }))
         );
     }
@@ -331,13 +381,13 @@ mod tests {
         let map = map(&[(7, 0, 16), (7, 0x10_000, 4)]);
         let mut space = [Region::default(); 8];
         let mut out = [0u8; 4096];
-        let length = build(&map, STRIDE, [], MAP, 0, &mut space, &mut out).expect("built");
+        let length = build(&map, STRIDE, [], MAP, 0, None, &mut space, &mut out).expect("built");
         assert_eq!(
             Handoff::read(&out[..length]).map(|h| h.usable_pages()),
             Ok(20)
         );
         assert_ne!(
-            build(&map, 40, [], MAP, 0, &mut space, &mut out)
+            build(&map, 40, [], MAP, 0, None, &mut space, &mut out)
                 .map(|length| Handoff::read(&out[..length]).map(|h| h.usable_pages())),
             Ok(Ok(20))
         );

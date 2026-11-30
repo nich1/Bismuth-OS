@@ -13,6 +13,7 @@ use bismuth_elf::place::{
 use bismuth_handoff::BuildError;
 use bismuth_paging::{Error as PagingError, Permissions};
 
+use crate::display::{self, Found};
 use crate::handoff::HandoffFailure;
 use crate::leave::{DESCRIPTOR_SIZE, ExitFailure};
 use crate::physical::{self, PhysicalFailure};
@@ -212,8 +213,9 @@ pub struct Line {
 }
 
 impl Line {
-    /// Longer than any line this module builds.
-    const CAPACITY: usize = 160;
+    /// Longer than any line this module builds: the display line with every
+    /// field at its largest takes 218.
+    const CAPACITY: usize = 256;
 
     fn new(text: &str) -> Self {
         let mut line = Line {
@@ -268,6 +270,67 @@ impl Line {
     fn push_hex(&mut self, value: u64) -> &mut Self {
         self.push("0x").push_number(value, 16)
     }
+}
+
+/// `BISMUTH DISPLAY mode=<n> of <n> width=<n> height=<n> format=<n>
+/// per-line=<n> masks=<red>,<green>,<blue>,<reserved> base=<address>
+/// size=<bytes>`: what the firmware's Graphics Output Protocol reports of
+/// its current mode, as recorded for the kernel; or `BISMUTH DISPLAY none:
+/// ` and why nothing was.
+pub fn display_line(found: &Found) -> Line {
+    let mut line = Line::new("BISMUTH DISPLAY ");
+    match found {
+        Found::Shown { reported, display } => {
+            let field = |index| u64::from(display::field(&display.mode, index));
+            line.push("mode=")
+                .push_decimal(u64::from(reported.mode))
+                .push(" of ")
+                .push_decimal(u64::from(reported.modes))
+                .push(" width=")
+                .push_decimal(field(1))
+                .push(" height=")
+                .push_decimal(field(2))
+                .push(" format=")
+                .push_decimal(field(display::FORMAT_FIELD))
+                .push(" per-line=")
+                .push_decimal(field(8))
+                .push(" masks=")
+                .push_hex(field(4))
+                .push(",")
+                .push_hex(field(5))
+                .push(",")
+                .push_hex(field(6))
+                .push(",")
+                .push_hex(field(7))
+                .push(" base=")
+                .push_hex(display.frame_buffer)
+                .push(" size=")
+                .push_decimal(display.size);
+        }
+        Found::NoProtocol(status) => {
+            line.push("none: no graphics output protocol");
+            if let Some(status) = status {
+                line.push(", status ").push_hex(*status as u64);
+            }
+        }
+        Found::NoMode => {
+            line.push("none: the protocol gives no mode");
+        }
+        Found::NoInformation(size) => {
+            line.push("none: the mode information is missing or short, size ")
+                .push_decimal(*size as u64);
+        }
+        Found::NoFrameBuffer(reported) => {
+            let format = reported
+                .info
+                .map_or(0, |info| display::field(&info, display::FORMAT_FIELD));
+            line.push("none: the mode has no frame buffer, format=")
+                .push_decimal(u64::from(format))
+                .push(" base=")
+                .push_hex(reported.frame_buffer);
+        }
+    }
+    line
 }
 
 /// `BISMUTH KERNEL FILE OK entry=0x<hex> segments=<n> bytes=<n>`.
@@ -593,6 +656,7 @@ pub fn handoff_error_line(failure: &HandoffFailure) -> Line {
             BuildError::AcpiRootWithoutMap => {
                 line.push("has an ACPI root pointer but no physical map")
             }
+            BuildError::DisplayWithoutMap => line.push("has a display but no physical map"),
         };
     };
     match *failure {
@@ -838,6 +902,83 @@ mod tests {
 
     fn error(failure: Failure) -> String {
         error_line(&failure).as_str().to_string()
+    }
+
+    #[test]
+    fn the_display_line_says_what_was_found() {
+        use crate::display::{Reported, record};
+        let mut info = [0u8; 36];
+        // Width, height, format, the four masks and pixels per line, at
+        // their offsets (UEFI 2.10, section 12.9).
+        for (at, value) in [
+            (4, 1280u32),
+            (8, 800),
+            (12, 2),
+            (16, 0xFF_0000),
+            (20, 0xFF00),
+            (24, 0xFF),
+            (28, 0xFF00_0000),
+            (32, 1344),
+        ] {
+            info[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let reported = Reported {
+            modes: 30,
+            mode: 4,
+            info_size: 36,
+            info: Some(info),
+            frame_buffer: 0x8000_0000,
+            size: 0x100_0000,
+        };
+        let shown = display_line(&record(reported));
+        assert_eq!(
+            shown.as_str(),
+            "BISMUTH DISPLAY mode=4 of 30 width=1280 height=800 format=2 per-line=1344 \
+             masks=0xff0000,0xff00,0xff,0xff000000 base=0x80000000 size=16777216"
+        );
+        let longest = Reported {
+            modes: u32::MAX,
+            mode: u32::MAX,
+            info: Some([0xFF; 36]),
+            frame_buffer: u64::MAX,
+            size: u64::MAX,
+            ..reported
+        };
+        assert_eq!(display_line(&record(longest)).as_str().len(), 218);
+        let mut blt = info;
+        blt[12] = 3;
+        let cases = [
+            (
+                Found::NoProtocol(Some(0x8000_0000_0000_000E)),
+                "none: no graphics output protocol, status 0x800000000000000e",
+            ),
+            (Found::NoProtocol(None), "none: no graphics output protocol"),
+            (Found::NoMode, "none: the protocol gives no mode"),
+            (
+                Found::NoInformation(20),
+                "none: the mode information is missing or short, size 20",
+            ),
+            (
+                record(Reported {
+                    info: Some(blt),
+                    ..reported
+                }),
+                "none: the mode has no frame buffer, format=3 base=0x80000000",
+            ),
+            (
+                record(Reported {
+                    frame_buffer: 0,
+                    ..reported
+                }),
+                "none: the mode has no frame buffer, format=2 base=0x0",
+            ),
+        ];
+        for (found, text) in cases {
+            assert_eq!(
+                display_line(&found).as_str(),
+                format!("BISMUTH DISPLAY {text}")
+            );
+        }
     }
 
     #[test]
@@ -1417,6 +1558,10 @@ mod tests {
             (
                 HandoffFailure::PhysicalMap(BuildError::AcpiRootWithoutMap),
                 "the structure has an ACPI root pointer but no physical map",
+            ),
+            (
+                HandoffFailure::PhysicalMap(BuildError::DisplayWithoutMap),
+                "the structure has a display but no physical map",
             ),
         ];
         for (failure, reason) in cases {

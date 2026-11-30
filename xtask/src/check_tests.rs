@@ -330,7 +330,8 @@ fn an_own_step_that_runs_another_rule_is_reported() {
 }
 
 /// Rules that each say which of them ran: the map finds 7 paths, the
-/// reproducible kernel file gives a note, the others fail with their name,
+/// reproducible kernel file gives a note, the others fail with their name
+/// (the boot test also with whether it was asked to store its figures),
 /// and QEMU is found.
 const FAKE_RULES: Rules = Rules {
     map: || Ok(7),
@@ -338,7 +339,7 @@ const FAKE_RULES: Rules = Rules {
     kernel_file: || Err("kernel file ran".into()),
     reproducible_kernel_file: || Ok("same bytes".into()),
     look_for_qemu: || Ok(PathBuf::from("qemu")),
-    boot_test: || Err("boot test ran".into()),
+    boot_test: |update| Err(format!("boot test ran, update {update}")),
 };
 
 #[test]
@@ -349,7 +350,7 @@ fn each_rule_runs_its_own_code() {
         (Rule::Footprint, failed("footprint ran")),
         (Rule::KernelFile, failed("kernel file ran")),
         (Rule::ReproducibleKernelFile, Ok("same bytes".to_string())),
-        (Rule::BootTest, failed("boot test ran")),
+        (Rule::BootTest, failed("boot test ran, update false")),
     ] {
         assert_eq!(run_rule(rule, &FAKE_RULES), outcome, "{rule:?}");
         // And so does the step made from it.
@@ -359,7 +360,7 @@ fn each_rule_runs_its_own_code() {
     // Without QEMU, the boot test does not run.
     let no_qemu = Rules {
         look_for_qemu: || Err("looked here".into()),
-        boot_test: || panic!("the boot test ran without QEMU"),
+        boot_test: |_| panic!("the boot test ran without QEMU"),
         ..FAKE_RULES
     };
     assert_eq!(
@@ -405,7 +406,7 @@ fn each_rule_is_bound_to_the_function_it_must_run() {
         ),
         (
             "boot test",
-            fn_addr_eq(RULES.boot_test, boot_scenarios as fn() -> _),
+            fn_addr_eq(RULES.boot_test, boot_scenarios as fn(bool) -> _),
         ),
     ]
     .into_iter()

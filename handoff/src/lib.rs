@@ -1,9 +1,10 @@
 //! The hand-off structure: what the boot stage tells the kernel about the
-//! machine, in a layout of Bismuth's own. Today it holds three things: the
+//! machine, in a layout of Bismuth's own. Today it holds four things: the
 //! memory map, which ranges of physical memory exist and what each may be
 //! used for, since version 1.1 where the kernel's map of all physical
-//! memory starts and how far it reaches, and since version 1.2 where the
-//! firmware's ACPI root pointer is. `docs/handoff.md` explains it.
+//! memory starts and how far it reaches, since version 1.2 where the
+//! firmware's ACPI root pointer is, and since version 1.3 the firmware's
+//! display mode and frame buffer. `docs/handoff.md` explains it.
 //!
 //! The structure is a run of bytes with every field at a stated offset,
 //! little-endian, so that the boot stage and the kernel agree on it without
@@ -50,18 +51,27 @@ pub const PHYSICAL_LIMIT: u64 = 1 << 52;
 pub const MARKER: [u8; 8] = *b"BISMHAND";
 /// The version this library writes and the only major version it reads.
 pub const MAJOR: u16 = 1;
-/// The minor version this library writes when it is given the physical map,
+/// The minor version this library writes when it is given the physical map
+/// (3, since the display's fields),
 /// and the newest whose fields it reads. Any minor version is read; without
 /// a map the builder writes version 1.0.
-pub const MINOR: u16 = 2;
+pub const MINOR: u16 = 3;
 /// The size of the version 1.0 header, the least the reader accepts.
 pub const HEADER_SIZE: usize = 24;
 /// The size of the version 1.1 header, which adds the physical map's
 /// fields.
 pub const MAP_HEADER_SIZE: usize = 40;
 /// The size of the version 1.2 header, which adds the ACPI root pointer's
-/// address; a newer minor version may state a larger one.
+/// address.
 pub const ACPI_HEADER_SIZE: usize = 48;
+/// The size of the version 1.3 header, which adds the display: the frame
+/// buffer's address and size and the mode's information; a newer minor
+/// version may state a larger one.
+pub const DISPLAY_HEADER_SIZE: usize = 104;
+/// The size of the firmware's mode information the structure carries:
+/// `EFI_GRAPHICS_OUTPUT_MODE_INFORMATION` as UEFI 2.10 defines it, nine
+/// 32-bit fields (section 12.9, "Graphics Output Protocol").
+pub const MODE_INFORMATION_SIZE: usize = 36;
 /// The size of one region entry.
 pub const REGION_SIZE: usize = 24;
 /// What the physical map's base and reach are multiples of: 2 MiB, the size
@@ -84,6 +94,24 @@ const AT_MAP_BASE: usize = 24;
 const AT_MAP_REACH: usize = 32;
 // Version 1.2.
 const AT_ACPI_ROOT: usize = 40;
+// Version 1.3. Bytes 100 to 103 are written as zero and not read.
+const AT_FRAME_BUFFER: usize = 48;
+const AT_FRAME_BUFFER_SIZE: usize = 56;
+const AT_MODE: usize = 64;
+
+/// The firmware's display as the boot stage found it: the frame buffer's
+/// physical address and size in bytes, and the current mode's information
+/// as the firmware gave its bytes. None of it is checked here: what the
+/// kernel can draw into is for the kernel to decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Display {
+    /// The frame buffer's physical address (`FrameBufferBase`).
+    pub frame_buffer: u64,
+    /// Its size in bytes (`FrameBufferSize`).
+    pub size: u64,
+    /// The mode information's 36 bytes, as the firmware laid them out.
+    pub mode: [u8; MODE_INFORMATION_SIZE],
+}
 
 /// Where the kernel finds all of physical memory: physical address `p`
 /// below `reach` is at virtual address `base + p`. Not every 2 MiB below
@@ -314,6 +342,9 @@ pub enum BuildError {
     /// An ACPI root pointer was given before the physical map: version 1.0
     /// has no place for it, and version 1.2 keeps 1.1's map.
     AcpiRootWithoutMap,
+    /// A display was given before the physical map: version 1.0 has no
+    /// place for it, and version 1.3 keeps 1.1's map.
+    DisplayWithoutMap,
 }
 
 /// Collects the memory map in space the caller lends it, then writes the
@@ -326,6 +357,7 @@ pub struct Builder<'a> {
     count: usize,
     physical_map: Option<PhysicalMap>,
     acpi_root: u64,
+    display: Option<Display>,
 }
 
 impl<'a> Builder<'a> {
@@ -337,11 +369,12 @@ impl<'a> Builder<'a> {
             count: 0,
             physical_map: None,
             acpi_root: 0,
+            display: None,
         }
     }
 
     /// Records where the kernel's map of physical memory is, so that the
-    /// structure is written as version 1.2 with it. Refused, changing
+    /// structure is written as version 1.3 with it. Refused, changing
     /// nothing, unless the fields keep the rules of
     /// [`PhysicalMap::is_valid`].
     pub fn set_physical_map(&mut self, map: PhysicalMap) -> Result<(), BuildError> {
@@ -361,6 +394,18 @@ impl<'a> Builder<'a> {
             return Err(BuildError::AcpiRootWithoutMap);
         }
         self.acpi_root = address;
+        Ok(())
+    }
+
+    /// Records the firmware's display, `None` for none, written in version
+    /// 1.3's fields as it is: the builder does not check it, since only the
+    /// kernel can say what it can draw into. Refused, changing nothing,
+    /// unless the physical map was set first.
+    pub fn set_display(&mut self, display: Option<Display>) -> Result<(), BuildError> {
+        if self.physical_map.is_none() {
+            return Err(BuildError::DisplayWithoutMap);
+        }
+        self.display = display;
         Ok(())
     }
 
@@ -490,8 +535,9 @@ impl<'a> Builder<'a> {
 
     /// Writes the structure at the start of `out`, regions sorted by address
     /// with neighbours of the same kind merged, and returns its length:
-    /// version 1.2 with the physical map and the ACPI root pointer (zero
-    /// unless one was set) if a map was set, version 1.0 without. Bytes of `out` past that length are left as they were, and
+    /// version 1.3 with the physical map, the ACPI root pointer (zero
+    /// unless one was set) and the display (zeros unless one was set) if a
+    /// map was set, version 1.0 without. Bytes of `out` past that length are left as they were, and
     /// a refusal writes nothing. With a map, a region of a kind the map covers
     /// that ends past its reach is refused, as the reader would.
     pub fn write(&mut self, out: &mut [u8]) -> Result<usize, BuildError> {
@@ -505,7 +551,7 @@ impl<'a> Builder<'a> {
             return Err(BuildError::MemoryPastMap { start: past.start });
         }
         let (minor, header_size) = match self.physical_map {
-            Some(_) => (MINOR, ACPI_HEADER_SIZE),
+            Some(_) => (MINOR, DISPLAY_HEADER_SIZE),
             None => (0, HEADER_SIZE),
         };
         // The count and the length must fit their 32-bit fields.
@@ -536,6 +582,19 @@ impl<'a> Builder<'a> {
             put(header, AT_MAP_BASE, &map.base.to_le_bytes());
             put(header, AT_MAP_REACH, &map.reach.to_le_bytes());
             put(header, AT_ACPI_ROOT, &self.acpi_root.to_le_bytes());
+            let display = self.display.unwrap_or(Display {
+                frame_buffer: 0,
+                size: 0,
+                mode: [0; MODE_INFORMATION_SIZE],
+            });
+            put(header, AT_FRAME_BUFFER, &display.frame_buffer.to_le_bytes());
+            put(header, AT_FRAME_BUFFER_SIZE, &display.size.to_le_bytes());
+            put(header, AT_MODE, &display.mode);
+            put(
+                header,
+                AT_MODE.saturating_add(MODE_INFORMATION_SIZE),
+                &[0; 4],
+            );
         }
         let (entries, _) = table.as_chunks_mut::<REGION_SIZE>();
         for (entry, region) in entries.iter_mut().zip(regions) {
@@ -629,6 +688,9 @@ pub struct Handoff<'a> {
     physical_map: Option<PhysicalMap>,
     /// The ACPI root pointer's address, from version 1.2 on, if not zero.
     acpi_root: Option<u64>,
+    /// The display, from version 1.3 on, unless its address and size are
+    /// both zero.
+    display: Option<Display>,
 }
 
 impl<'a> Handoff<'a> {
@@ -639,7 +701,8 @@ impl<'a> Handoff<'a> {
     /// physical map; from 1.1 on the header must hold its fields, which
     /// must keep the rules, and every region of a kind it covers must lie inside
     /// its reach. From 1.2 on the header must also hold the ACPI root
-    /// pointer's field, whose value is passed on unchecked.
+    /// pointer's field, whose value is passed on unchecked, and from 1.3 on
+    /// the display's fields, passed on unchecked too.
     pub fn read(bytes: &'a [u8]) -> Result<Self, ReadError> {
         let header = bytes
             .first_chunk::<HEADER_SIZE>()
@@ -661,7 +724,8 @@ impl<'a> Handoff<'a> {
         let least = match minor {
             0 => HEADER_SIZE,
             1 => MAP_HEADER_SIZE,
-            _ => ACPI_HEADER_SIZE,
+            2 => ACPI_HEADER_SIZE,
+            _ => DISPLAY_HEADER_SIZE,
         };
         let header_size = get_u32(header, AT_HEADER_SIZE) as usize;
         if header_size < least || header_size > length {
@@ -682,6 +746,13 @@ impl<'a> Handoff<'a> {
         };
         // Inside the header too, from minor version 2 on.
         let acpi_root = Some(get_u64(bytes, AT_ACPI_ROOT)).filter(|root| minor >= 2 && *root != 0);
+        // And from minor version 3 on, the display's.
+        let display = Some(Display {
+            frame_buffer: get_u64(bytes, AT_FRAME_BUFFER),
+            size: get_u64(bytes, AT_FRAME_BUFFER_SIZE),
+            mode: get(bytes, AT_MODE),
+        })
+        .filter(|display| minor >= 3 && (display.frame_buffer != 0 || display.size != 0));
         let count = get_u32(header, AT_COUNT) as usize;
         let table_end = count
             .checked_mul(REGION_SIZE)
@@ -715,6 +786,7 @@ impl<'a> Handoff<'a> {
             table,
             physical_map,
             acpi_root,
+            display,
         })
     }
 
@@ -730,6 +802,15 @@ impl<'a> Handoff<'a> {
     /// and whether the kernel may read there is for the kernel to decide.
     pub fn acpi_root(&self) -> Option<u64> {
         self.acpi_root
+    }
+
+    /// The firmware's display, from version 1.3 on: `None` before 1.3, and
+    /// when the frame buffer's address and size are both zero, which means
+    /// the boot stage found none. Not checked: the mode's bytes are the
+    /// firmware's, and whether the kernel can draw into the frame buffer is
+    /// for the kernel to decide.
+    pub fn display(&self) -> Option<Display> {
+        self.display
     }
 
     /// The regions, sorted by address and not overlapping.

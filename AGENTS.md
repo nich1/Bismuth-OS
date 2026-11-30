@@ -15,7 +15,7 @@ Read these first, in this order:
 |---|---|
 | `cargo xtask build` | Builds the boot image and the kernel into `target/esp` |
 | `cargo xtask run` | Boots it in QEMU with a window and serial output |
-| `cargo xtask test` | Boots the boot scenarios in QEMU with no window and checks the output |
+| `cargo xtask test` | Boots the boot scenarios in QEMU with no window and checks the output and the stack figures against `snapshots/stack.txt`; `--update` stores them there |
 | `cargo xtask snapshot` | Builds the boot image and prints the footprint report; `--update` also stores it in `snapshots/footprint.txt` |
 | `cargo xtask check` | What the CI workflow (`.github/workflows/ci.yml`) runs on a pull request: the feature map check, format check, lints, unit tests, the footprint snapshot, the kernel file checks (that the full and lean files load the same pages, and that another folder builds the same bytes) and the boot scenarios. Not the text checks |
 | `cargo xtask mutate` | Breaks the code of one package or file in small ways, one at a time, in a copy of the repository under `target/mutate`, runs the tests on each change and reports each change no test noticed. Not part of `check`: a run takes minutes |

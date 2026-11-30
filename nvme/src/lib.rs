@@ -411,7 +411,31 @@ impl Configuration {
         };
         (read.encode() == value).then_some(read)
     }
+
+    /// Whether a CC value has EN, bit 0, set: the controller is enabled.
+    /// Any value is read, decoded or not.
+    pub fn enabled(value: u32) -> bool {
+        value & CC_ENABLE != 0
+    }
+
+    /// The value to write to a CC that reads `read` to reset the controller
+    /// (Base 1.4, "Offset 14h: CC", EN: a transition of EN from 1 to 0 is a
+    /// Controller Reset): EN cleared, and SHN cleared to 00b, "no
+    /// notification; no effect", so that a shutdown notification left there
+    /// is not sent again; every other bit as read. AMS, MPS and CSS may only
+    /// be changed while EN is 0, and changing IOSQES or IOCQES while I/O
+    /// queues exist gives undefined results (the same register), so the
+    /// write that clears EN changes none of them; the reset then sets them
+    /// to their defaults itself. Any value is taken, decoded or not.
+    pub fn disabling(read: u32) -> u32 {
+        read & !(CC_ENABLE | CC_SHUTDOWN)
+    }
 }
+
+/// CC.EN, bit 0.
+const CC_ENABLE: u32 = 1;
+/// CC.SHN, bits 15:14.
+const CC_SHUTDOWN: u32 = 0b11 << 14;
 
 /// The Admin Queue Attributes register (Base 1.4, "Offset 24h: AQA – Admin
 /// Queue Attributes"): the sizes of the admin queues, zero-based, in bits
