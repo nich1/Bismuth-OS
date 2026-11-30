@@ -223,6 +223,17 @@ pub enum NamespaceError {
     /// NSZE is 0: a namespace not formatted, or not active (its data is
     /// then zeros: 5.15.2.1).
     Empty(u32),
+    /// NLBAF lists this many formats, more than the 16 NVM Express 1.4
+    /// allows (Figure 245): a later revision's namespace, whose format in
+    /// use FLBAS bits 3:0 alone may not name.
+    Formats(u16),
+    /// FLBAS bits 7:5, reserved in 1.4 (Figure 245), read this, not 0.
+    FormatReserved(u8),
+    /// The LBA format in use has bits 31:26, reserved in 1.4 (Figure 246),
+    /// at this, not 0.
+    BlockFormatReserved(u8),
+    /// DPS bits 7:4, reserved in 1.4 (Figure 245), read this, not 0.
+    ProtectionReserved(u8),
     /// FLBAS names a format past NLBAF's count.
     Format { index: u8, count: u16 },
     /// The format's LBADS is not 9 to 16 (0: not available).
@@ -318,9 +329,30 @@ fn check(id: u32, data: &IdentifyNamespace<'_>) -> Result<Namespace, NamespaceEr
     if blocks == 0 {
         return Err(NamespaceError::Empty(id));
     }
+    // What the kernel reads by is the 1.4 text: data that uses what 1.4
+    // reserves in the fields that decide a read's layout is refused, since a
+    // later revision may have given it a meaning (FLBAS bits 6:5 widen the
+    // format index in a later revision, as the verifier recalls it; not in
+    // the 1.4 text).
     let (index, count) = (data.format_index(), data.format_count());
+    if count > 16 {
+        return Err(NamespaceError::Formats(count));
+    }
+    if data.format_reserved_bits() != 0 {
+        return Err(NamespaceError::FormatReserved(data.format_reserved_bits()));
+    }
     if u16::from(index) >= count {
         return Err(NamespaceError::Format { index, count });
+    }
+    if data.block_format_reserved_bits() != 0 {
+        return Err(NamespaceError::BlockFormatReserved(
+            data.block_format_reserved_bits(),
+        ));
+    }
+    if data.protection_reserved_bits() != 0 {
+        return Err(NamespaceError::ProtectionReserved(
+            data.protection_reserved_bits(),
+        ));
     }
     let format = data
         .block_format()
@@ -809,6 +841,30 @@ fn push_namespace_reason(line: &mut Line, error: NamespaceError) {
             line.push("namespace ")
                 .push_decimal(id.into())
                 .push(" has no blocks");
+        }
+        NamespaceError::Formats(count) => {
+            line.push("it lists ").push_decimal(count.into()).push(
+                " LBA formats, more than the 16 NVM Express 1.4 allows (Figure 245), so the \
+                     format in use may not be the one FLBAS bits 3:0 name",
+            );
+        }
+        NamespaceError::FormatReserved(bits) => {
+            line.push("its FLBAS bits 7:5 read ")
+                .push_hex(bits.into())
+                .push(
+                    ", reserved in NVM Express 1.4 (Figure 245), so the format in use may not \
+                     be the one bits 3:0 name",
+                );
+        }
+        NamespaceError::BlockFormatReserved(bits) => {
+            line.push("its LBA format in use has bits 31:26 at ")
+                .push_hex(bits.into())
+                .push(", reserved in NVM Express 1.4 (Figure 246)");
+        }
+        NamespaceError::ProtectionReserved(bits) => {
+            line.push("its DPS bits 7:4 read ")
+                .push_hex(bits.into())
+                .push(", reserved in NVM Express 1.4 (Figure 245)");
         }
         NamespaceError::Format { index, count } => {
             line.push("its format in use, ")
@@ -2625,5 +2681,83 @@ mod tests {
                 ran.lines[0]
             );
         }
+    }
+
+    #[test]
+    fn fields_reserved_in_nvm_express_1_4_are_refused_before_any_read() {
+        let start = "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 ";
+        type Change = fn(&mut Fake);
+        let cases: [(Change, &str); 6] = [
+            // The verifier's case: a 2.0 controller with 18 formats whose
+            // FLBAS names format 17 by bits 6:5 and 3:0 (a later revision's
+            // reading, not 1.4's): format 1 is plain 512-byte blocks, format
+            // 17, at 196, 4096-byte blocks with 8 bytes of metadata.
+            (
+                |f| {
+                    f.version = 0x0002_0000;
+                    f.namespace[25] = 17;
+                    f.namespace[26] = 0x21;
+                    f.namespace[132..136].copy_from_slice(&[0, 0, 9, 0]);
+                    f.namespace[196..200].copy_from_slice(&[8, 0, 12, 0]);
+                },
+                "it lists 18 LBA formats, more than the 16 NVM Express 1.4 allows (Figure 245), \
+                 so the format in use may not be the one FLBAS bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[25] = 16,
+                "it lists 17 LBA formats, more than the 16 NVM Express 1.4 allows (Figure 245), \
+                 so the format in use may not be the one FLBAS bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[26] = 0x20,
+                "its FLBAS bits 7:5 read 0x1, reserved in NVM Express 1.4 (Figure 245), so the \
+                 format in use may not be the one bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[26] = 0x80,
+                "its FLBAS bits 7:5 read 0x4, reserved in NVM Express 1.4 (Figure 245), so the \
+                 format in use may not be the one bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[131] = 0x04,
+                "its LBA format in use has bits 31:26 at 0x1, reserved in NVM Express 1.4 \
+                 (Figure 246)",
+            ),
+            (
+                |f| f.namespace[29] = 0x10,
+                "its DPS bits 7:4 read 0x1, reserved in NVM Express 1.4 (Figure 245)",
+            ),
+        ];
+        for (change, words) in cases {
+            let fake = self::fake(crate::gpt_image::image(), 9);
+            change(&mut fake.borrow_mut());
+            let ran = run(&fake);
+            assert_eq!(ran.lines[0], format!("{start}{words}"));
+            assert_eq!(
+                ran.lines[1],
+                "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its \
+                 admin queues, no I/O queue"
+            );
+            assert_eq!(ran.lines.len(), 2);
+            assert_eq!(ran.read.left, Left::Admin);
+            // No frame asked for, so no I/O queue made; only the two Identify
+            // commands sent, no Read; nothing reset.
+            assert!(!ran.asked && ran.io.is_none());
+            let f = fake.borrow();
+            assert_eq!(f.commands.len(), 2);
+            assert!(
+                f.commands
+                    .iter()
+                    .all(|(q, c)| *q == 0 && c.opcode() == 0x06)
+            );
+            assert!(!f.writes.iter().any(|(at, _)| *at == 0x14 || *at >= 0x1008));
+            assert!(ran.space.writes.is_empty());
+        }
+        // RP, bits 25:24 of the format, is not reserved, and 16 formats is
+        // the most, not too many.
+        let fake = self::fake(crate::gpt_image::image(), 9);
+        fake.borrow_mut().namespace[131] = 0x03;
+        fake.borrow_mut().namespace[25] = 15;
+        assert!(run(&fake).lines[2].contains(" copy=primary "));
     }
 }

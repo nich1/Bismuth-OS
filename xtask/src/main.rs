@@ -5410,7 +5410,7 @@ mod tests {
         );
         // Then its first read: the namespace, the I/O queues with three
         // frames more, the table and its three partitions, and the state
-        // left (	he_nvme_scenarios_read_a_partition_table_from_the_image_written).
+        // left (`the_nvme_scenarios_read_a_partition_table_from_the_image_written).
         assert_eq!(
             devices.lines[36..43],
             super::read_lines(10, super::Table::Primary)

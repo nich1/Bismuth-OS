@@ -1143,7 +1143,10 @@ fn identify_namespace_formats_metadata_and_protection_are_read() {
     assert!(ns.metadata_extended());
     // Bit 3, where the protection information goes, is not the type.
     assert_eq!(ns.protection(), 3);
-    // The reserved bits of each byte are not read.
+    // The reserved bits of FLBAS (7:5) and DPS (7:4) are not taken into
+    // the index, the metadata's place or the type, but are reported, so a
+    // reader can refuse data that a later revision may give a meaning
+    // (Figure 245: both reserved in 1.4; NLBAF at most 15).
     bytes[25] = 0xFF;
     bytes[26] = 0xE1;
     bytes[29] = 0xF8;
@@ -1152,6 +1155,52 @@ fn identify_namespace_formats_metadata_and_protection_are_read() {
     assert!(!ns.metadata_extended());
     assert_eq!(ns.protection(), 0);
     assert_eq!(ns.format_index(), 1);
+    assert_eq!(ns.format_reserved_bits(), 0b111);
+    assert_eq!(ns.protection_reserved_bits(), 0xF);
+    // Each reserved bit on its own, and none.
+    for (flbas, reserved) in [(0x20, 0b001), (0x40, 0b010), (0x80, 0b100), (0x1F, 0)] {
+        bytes[26] = flbas;
+        let ns = IdentifyNamespace::read(&bytes).unwrap();
+        assert_eq!(ns.format_reserved_bits(), reserved, "{flbas:#x}");
+    }
+    for (dps, reserved) in [(0x10, 0b0001), (0x80, 0b1000), (0x0F, 0)] {
+        bytes[29] = dps;
+        let ns = IdentifyNamespace::read(&bytes).unwrap();
+        assert_eq!(ns.protection_reserved_bits(), reserved, "{dps:#x}");
+    }
+    // The in-use LBA format's reserved bits 31:26 (Figure 246), above RP
+    // (25:24), which is not reserved: format 1 here, at 132.
+    bytes[26] = 0x01;
+    bytes[135] = 0x03;
+    assert_eq!(
+        IdentifyNamespace::read(&bytes)
+            .unwrap()
+            .block_format_reserved_bits(),
+        0
+    );
+    bytes[135] = 0x04;
+    assert_eq!(
+        IdentifyNamespace::read(&bytes)
+            .unwrap()
+            .block_format_reserved_bits(),
+        1
+    );
+    bytes[135] = 0xFF;
+    assert_eq!(
+        IdentifyNamespace::read(&bytes)
+            .unwrap()
+            .block_format_reserved_bits(),
+        0x3F
+    );
+    // Format 0's byte is not format 1's.
+    bytes[131] = 0xFF;
+    bytes[135] = 0;
+    assert_eq!(
+        IdentifyNamespace::read(&bytes)
+            .unwrap()
+            .block_format_reserved_bits(),
+        0
+    );
 }
 
 #[test]

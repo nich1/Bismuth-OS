@@ -2927,7 +2927,9 @@ give none.
 
 **The first read.** Once the bring-up has left the controller enabled
 with the kernel's admin queues (its `IDENTIFY` line not an error line),
-`storage::read_controller` takes the fourth step, `disk::read`
+`storage::read_controller` reaches the fourth step through
+`storage::bring_up`, which calls `storage::read_disk`, which runs
+`disk::read`
 (`kernel/src/disk.rs`, no hardware code, tested through `xtask`): it
 finds the first active namespace, makes one I/O queue pair, reads the
 disk's partition table with the `bismuth-gpt` reader and prints it.
@@ -2960,7 +2962,22 @@ hand the reader blocks with metadata inside; with metadata in a buffer
 of its own, the controller would write it where the Metadata Pointer
 names, which the kernel leaves 0 (Figure 105: MPTR "is valid only if
 the command has metadata that is not interleaved with the logical block
-data"). DPS bits 2:0 must be 0: no protection information. Each
+data"). DPS bits 2:0 must be 0: no protection information. The
+kernel reads these fields as the 1.4 text defines them, and refuses what
+1.4 reserves where a later revision could give it a meaning that changes
+a read: more than 16 formats (NLBAF above 15; Figure 245 allows at most
+16), any of FLBAS bits 7:5, any of bits 31:26 of the format in use
+(Figure 246) and any of DPS bits 7:4, all reserved in 1.4. A later
+revision uses FLBAS bits 6:5 as the format index's high bits (the
+verifier's recollection, not in the 1.4 text), so without these refusals
+a controller of that revision could name a format with metadata that
+bits 3:0 alone read as a plain one. Looked at and left: NSZE and NCAP
+are whole 64-bit counts with nothing reserved, and any NSZE is a size the
+GPT reader and the kernel's check of each run handle; RP (Figure 246, bits 25:24) only
+ranks performance; MC and DPC say what the namespace could support, not
+what it is formatted with, so their reserved bits change no read; DPS
+bit 3 says where protection information goes, which matters only with
+it enabled, which is refused. Each
 refusal is a line of its own, and the controller is left enabled with
 its admin queues: nothing is outstanding and it was given no new
 address. The buffer is read through the same bounded reference as the
@@ -3148,7 +3165,11 @@ controller keeps as the queues' bases until it is reset or the queues
 deleted (5.3, 5.4); and the I/O buffer, as PRP1 of each Read. Set
 Features, Number of Queues names no memory (no data pointer used). PRP2
 and the Metadata Pointer are 0 in every command and name nothing: no
-transfer crosses a page and no namespace with metadata is read. All four
+transfer crosses a page, and the format in use has no metadata as
+NVM Express 1.4 reads it (MS 0 in the entry FLBAS bits 3:0 name), and
+nothing that 1.4 reserves in FLBAS, that entry or DPS is set, nor more
+than 16 formats listed, so the namespace cannot have metadata a later
+revision's wider index would find ("The namespace"). All four
 frames are ones the tracker handed the kernel and the driver keeps for
 good, so the argument of the bring-up still holds: every address the
 controller holds is one of the kernel's frames, none the firmware's,
@@ -3171,7 +3192,13 @@ Namespace: ` and the command's words, as for the Identify Controller
 command; or a refusal: `its version, <value>, is below 1.1, which has no
 active namespace list`, `it lists no active namespace`, `its first
 active namespace, <n>, is past the <n> it says it has`, `namespace <n>
-has no blocks`, `its format in use, <n>, is past the <n> it lists`, `its
+has no blocks`, `it lists <n> LBA formats, more than the 16 NVM Express
+1.4 allows (Figure 245), so the format in use may not be the one FLBAS
+bits 3:0 name`, `its FLBAS bits 7:5 read <value>, reserved in NVM Express
+1.4 (Figure 245), so the format in use may not be the one bits 3:0
+name`, `its LBA format in use has bits 31:26 at <value>, reserved in
+NVM Express 1.4 (Figure 246)`, `its DPS bits 7:4 read <value>, reserved
+in NVM Express 1.4 (Figure 245)`, `its format in use, <n>, is past the <n> it lists`, `its
 format in use gives no block size from 512 bytes to 64 KiB`, `its blocks
 are <n> bytes, not 512 or 4096, which the kernel reads`, `its blocks have
 <n> bytes of metadata at the end of each, which a plain read would take
@@ -3202,15 +3229,29 @@ and one of one); and it checks that no buffer is read while a command is
 outstanding, on either pair. QEMU's machines give none of the error
 lines.
 
+**Limits of the first read.** No boot scenario dirties the frames the
+I/O queues take: `nvme-stale-frames` fills only the three the admin
+queues take, so no boot shows that the I/O frames were cleared (the
+lend and its read-back are the same code as for the admin frames). Two paths in
+`storage.rs` that QEMU never takes are noticed by no test, since that
+file has none and no scenario reaches them: the condition before
+`read_disk` (that the bring-up left the controller enabled and said who
+it is), and printing the reset line after the read step has reset the
+controller. The protective MBR of the boot test's image has an ending CHS
+of 0xFFFFFF, though a disk of 2048 blocks could be given in CHS (the
+verifier's reading of UEFI, from memory); the firmware accepts it, and the
+kernel's reader does not look at the CHS fields.
+
 **Where the rules come from, for the first read.** Checked against the
 NVM Express 1.4 text: the Identify command's single-page buffer, CNS
 00h and 02h and the 1.0/1.1 note (5.15.1, Figure 244); the active list's
 1,024 identifiers above NSID in increasing order (5.15.2.3) and the
 zeros for an inactive namespace (5.15.2.1); NSZE, NCAP, NLBAF
 (zero-based, at most 16), FLBAS (bits 3:0 the format, bit 4 metadata at
-the end of the block), MC, DPC and DPS (bits 2:0 the protection type)
-(Figure 245); LBADS (a power of two, not below 9, 0 for not available)
-and MS (Figure 246); the Metadata Pointer valid only for metadata not
+the end of the block, bits 7:5 reserved), MC, DPC and DPS (bits 2:0 the
+protection type, bit 3 its place, bits 7:4 reserved) (Figure 245); LBADS
+(a power of two, not below 9, 0 for not available), MS, RP and the
+format's reserved bits 31:26 (Figure 246); the Metadata Pointer valid only for metadata not
 interleaved, and PRP2 reserved for a transfer that crosses no page
 (Figure 105); the PRP entry's offset and the PRP list (4.3); Number of
 Queues, its zero-based counts in CDW11 and DW0, and its being issued

@@ -200,9 +200,15 @@ fn reach<'a>(
     // the I/O buffer, as PRP1 of each Read (6.9). Those three are frames
     // the tracker handed the kernel, lent as `DeviceFrame`s and kept in
     // the driver's record for good once lent, whatever comes of the rest;
-    // PRP2 and the Metadata Pointer are 0 in every command (no transfer
-    // crosses a page, and no namespace with metadata is read: `disk`'s
-    // refusals), and Set Features names no memory. So every address the
+    // PRP2 and the Metadata Pointer are 0 in every command: no transfer
+    // crosses a page, and the namespace read has no metadata, so nothing
+    // is written at the Metadata Pointer, as far as the format in use is
+    // the one NVM Express 1.4 defines (Figure 245, 246): `disk::check`
+    // refuses MS not 0 in the entry FLBAS bits 3:0 name, and, so that
+    // those bits are the whole index and that entry the whole format, it
+    // refuses, before any I/O queue is made, more than 16 formats listed
+    // and any bit 1.4 reserves in FLBAS (7:5), that entry (31:26) or DPS
+    // (7:4). Set Features names no memory. So every address the
     // controller holds stays one of the kernel's frames, never freed, and
     // host memory. The I/O completion queue is made with interrupts
     // disabled (IEN 0), so it names no vector. With Interrupt Disable it

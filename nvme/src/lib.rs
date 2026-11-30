@@ -1288,6 +1288,31 @@ impl<'a> IdentifyNamespace<'a> {
         take::<1>(self.0, 29)[0] & 0x7
     }
 
+    /// FLBAS bits 7:5, byte 26, shifted down: reserved in Base 1.4 (Figure
+    /// 245). Reported rather than refused here, so that the reader stays a
+    /// reader of every value and the caller decides: a later revision may
+    /// give these bits a meaning (taken by the kernel to widen the format
+    /// index), and a caller that reads by the 1.4 text refuses data with
+    /// any of them set.
+    pub fn format_reserved_bits(&self) -> u8 {
+        take::<1>(self.0, 26)[0] >> 5
+    }
+
+    /// DPS bits 7:4, byte 29, shifted down: reserved in Base 1.4 (Figure
+    /// 245), reported as [`IdentifyNamespace::format_reserved_bits`] is.
+    pub fn protection_reserved_bits(&self) -> u8 {
+        take::<1>(self.0, 29)[0] >> 4
+    }
+
+    /// Bits 31:26 of the LBA format in use, shifted down: reserved in Base
+    /// 1.4 (Figure 246; RP, 25:24, is not), reported as
+    /// [`IdentifyNamespace::format_reserved_bits`] is.
+    pub fn block_format_reserved_bits(&self) -> u8 {
+        // 128 + 4 * an index of at most 15, and its last byte.
+        let at = 128 | usize::from(self.format_index()) << 2 | 3;
+        take::<1>(self.0, at)[0] >> 2
+    }
+
     /// The LBA format in use, from the table at byte 128, four bytes each:
     /// MS 15:0, LBADS 23:16. Refused if LBADS is outside 9 to 16.
     pub fn block_format(&self) -> Result<BlockFormat, Error> {
