@@ -8,7 +8,7 @@
 //! (`screen::Early`); [`start`] maps the frame buffer, clears it, draws
 //! what was kept and from then on draws every line on a console. The
 //! console keeps its text in a grid of cells in ordinary memory, lent to
-//! it once from a static of its own ([`lend_grid`]), and draws from that:
+//! it once from a static of its own ([`GRID`]), and draws from that:
 //! nothing the kernel builds reads the frame buffer (`docs/kernel.md`,
 //! "The screen"). Without a screen it does nothing more.
 //!
@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use bismuth_display::{Console, Surface};
 
+use crate::lend::LendOnce;
 use crate::physical::{OwnTables, Physical};
 use crate::screen::{self, Early, Line, Report, ScreenError};
 use crate::space::{self, DeviceArea, DeviceError};
@@ -75,39 +76,13 @@ static SHARED: Shared = Shared {
     }),
 };
 
-/// The console's grid of cells, [`screen::GRID_CELLS`] bytes, behind a
-/// flag of the same kind as the mirror's, except that it is never given
-/// back: the cells are lent once, for good, to the one console, which
-/// then lives in the mirror's state and is used only under the mirror's
-/// flag. All zero until then, so it takes no room in the kernel file.
-struct Grid {
-    lent: AtomicBool,
-    cells: UnsafeCell<[u8; screen::GRID_CELLS]>,
-}
-
-// SAFETY: `cells` is only reached through `lend_grid`, which first takes
-// `lent` with an atomic swap and gives nothing if it was already taken;
-// nothing ever clears `lent`. So at most one reference to the cells is
-// ever made, whatever runs, an interrupt or exception handler on this
-// processor included, and on more processors the swap still lets only
-// one of them through.
-unsafe impl Sync for Grid {}
-
-static GRID: Grid = Grid {
-    lent: AtomicBool::new(false),
-    cells: UnsafeCell::new([0; screen::GRID_CELLS]),
-};
-
-/// The grid's cells the first time they are asked for, `None` after.
-fn lend_grid() -> Option<&'static mut [u8]> {
-    if GRID.lent.swap(true, Ordering::Acquire) {
-        return None;
-    }
-    // SAFETY: the swap took the flag, which nothing gives back, so this is
-    // the only reference to the cells there will ever be (see the `Sync`
-    // impl), and the static lives as long as the kernel: `'static` holds.
-    Some(unsafe { &mut *GRID.cells.get() })
-}
+/// The console's grid of cells, [`screen::GRID_CELLS`] bytes, lent once,
+/// for good, to the one console (`lend::LendOnce`), which then lives in
+/// the mirror's state and is used only under the mirror's flag. The
+/// grid's own flag is taken once, when the screen is set up, and never
+/// again, so nothing, a fault report included, ever waits on it. All zero
+/// until then, so it takes no room in the kernel file.
+static GRID: LendOnce<[u8; screen::GRID_CELLS]> = LendOnce::new([0; screen::GRID_CELLS]);
 
 /// Runs `work` on the line and the state if the flag can be taken at once;
 /// otherwise does nothing.
@@ -241,7 +216,7 @@ fn map(
         OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };
@@ -297,7 +272,7 @@ fn map(
         .ok_or(Refused::Device(DeviceError::NotAsMapped(address)))?;
     let surface = Surface::new(bytes, checked.layout)
         .map_err(|error| Refused::Screen(ScreenError::Mode(error)))?;
-    let cells = lend_grid().ok_or(Refused::Screen(ScreenError::GridLent))?;
+    let cells: &'static mut [u8] = GRID.take().ok_or(Refused::Screen(ScreenError::GridLent))?;
     let console = Console::new(
         surface,
         cells,

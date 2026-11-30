@@ -466,17 +466,32 @@ skipped get a line of their own (`acpi::SKIPS_SHOWN`); if there are more,
 one more line, `BISMUTH KERNEL ACPI SKIPPED <n> more`, gives the count of
 the rest. Which skips get a line, and that count, are decided by
 `acpi::SkipLines`, which the unit tests hold to no line for 0 skips, one
-each for 1 and 8, and the count line for 9 and for 10,000. Three
+each for 1 and 8, and the count line for 9 and for 10,000. Five
 scenarios boot a boot stage built to change the firmware's tables:
 `listed-table-skipped` (built with `move-listed-table`, which points the
 first entry at 640 KiB) checks the skip line and the counts;
 `mcfg-refused` (`damage-mcfg`, which flips a byte of the MCFG so that its
 checksum fails) checks the skip line, the `PCI NO MCFG` line with the
-reason, a walk of no entries, the NVMe none line and a normal end; and
+reason, a walk of no entries, the NVMe none line and a normal end;
+`hpet-refused` (`damage-hpet`, the same for the HPET table, which QEMU
+lists third) checks the skip line, the `CLOCK FALLBACK` line with the
+same reason after the `IOAPIC` line, the interval timer's `CLOCK` and
+`TIMER` lines as on a machine without an HPET, the screen a page sooner
+(the HPET is not mapped) and a normal end;
 `madt-copy-refused` (`damage-madt-copy`, which writes a copy of the MADT
 with a byte flipped over the FACP, the table QEMU lists first) checks that
 the damaged copy is skipped and the good MADT after it read, and a normal
-end.
+end; and `skip-lines-limited` (`unreadable-tables`, which writes a new
+table of tables over the FACP, naming 640 KiB nine times and then QEMU's
+other five tables, and points the root pointer at it) checks the eight
+skip lines for entries 0 to 7, `BISMUTH KERNEL ACPI SKIPPED 1 more`, no
+line for entry 8, `listed=14 read=5 skipped=9` and a normal end. QEMU's
+own table of tables lists only six tables, so moving its entries could
+make at most five unreadable; hence the longer list. Broken on purpose
+in a copy, so that the reading printed every skip and no count line,
+`skip-lines-limited` failed; and with the call that prints the
+`CLOCK FALLBACK` line for refused HPET tables removed, `hpet-refused`
+failed; every other scenario passed both times.
 
 **The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
 lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
@@ -745,7 +760,11 @@ refusal, so the check is a function of its own, `frames::lendable`,
 tested on the development machine at the first and last frame covered
 and the frames either side, and the first and last frame of the block
 and the frames either side; turned off, or moved one frame at any of
-those edges, the tests fail. A frame that is not
+those edges, the tests fail. It counts pages from the start of what is
+covered and of the block rather than working out where each ends, so a
+plan whose range ends at the top of the address range, which no boot
+makes, gets an answer and not an overflow; a test holds it at that edge.
+A frame that is not
 real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
 frame handed out twice is refused when the chain is given it the second
@@ -845,9 +864,8 @@ copied out of its loan into a second one. The mirror's line and console
 (`kernel/src/mirror.rs`, "The screen") have the same shape, a flag taken
 by a swap and never waited for, but give the flag back after each use;
 its static could become a `LendOnce` lent to the mirror alone, a later
-change. The console's grid (`mirror::GRID`, "The screen") is a static of
-this same shape made by hand, its flag never given back, which could
-move into a `LendOnce` the same way, a later change too.
+change. The console's grid (`mirror::GRID`, "The screen") is a
+`LendOnce` too, lent once to the console.
 
 **The three records.** `space::device_area`, `frames::table_frames` and
 `ecam::kept` each take their record from its private static; `kernel_main`
@@ -860,6 +878,9 @@ walk keeps`, and the kernel stops with its failure code (exit code 67
 under the boot test). No boot reaches that line; the second request's
 `None` is tested on the development machine, for the place and for the
 device area and the record of table frames through their own functions.
+Not for `ecam::kept`: its record holds the walk's mappings
+(`device::Registers`), and `ecam.rs` and `device.rs` are not compiled on
+the development machine, so no test there can ask it twice.
 
 **What they cost.** A static whose bytes are all zero goes into the
 kernel's zeroed data (`.bss`), which takes pages when the kernel is
@@ -2739,12 +2760,13 @@ moved whatever pixels were there.
 
 The kernel has no heap, so the grid is a static, `mirror::GRID`, of
 `screen::GRID_CELLS` bytes, 32 KiB, all zero until used, so it takes
-memory but no room in the kernel file. It is guarded as the mirror's own
-static is, by a flag taken with an atomic swap and never waited for, with
-one difference: the flag is never given back. `mirror::lend_grid` lends
-the cells once, for good, to the console, as `device::lend_bytes` lends
-the frame buffer, and the console then lives in the mirror's state and is
-used only under the mirror's flag. The grid is not in the mirror's static
+memory but no room in the kernel file. It is a `lend::LendOnce`
+("Records that live for the whole run"): its flag is taken with an
+atomic swap, never waited for and never given back, so the cells are
+lent once, for good, to the console, as `device::lend_bytes` lends the
+frame buffer, and the console then lives in the mirror's state and is
+used only under the mirror's flag. `mirror.rs` has no `unsafe` of its
+own for the grid. The grid is not in the mirror's static
 itself because the console holds it as a borrowed slice, and a static
 cannot lend part of itself to a value it also holds; it is not on the
 stack, where 32 KiB would not fit beside the kernel's own frames (the

@@ -1054,6 +1054,44 @@ fn path_modules_behind_test_modules_in_backslashes_and_raw_strings_are_found() {
 }
 
 #[test]
+fn a_file_reached_through_test_code_first_is_still_the_packages_own() {
+    let scratch = Scratch(scratch_folder("test-code-first"));
+    let root = scratch.0.clone();
+    compiled_in_workspace(&root);
+    // `screen.rs` declared outside the tests after a test-only module that
+    // declares it too: the files are read last declared first, so it is
+    // reached through the test-only module before it is reached as one of
+    // xtask's own, and must be listed all the same.
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("written");
+    write(
+        "xtask/src/main.rs",
+        concat!(
+            "#[path = \"../../kernel/src/screen.rs\"]\nmod kernel_screen;\n",
+            "#[cfg(test)]\nmod helpers;\n",
+            "fn main() {}\n",
+        ),
+    );
+    write(
+        "xtask/src/helpers.rs",
+        "#[path = \"../../kernel/src/screen.rs\"]\nmod screen_under_test;\n",
+    );
+    let packages = workspace_packages(&root).expect("reads");
+    let xtask = packages.iter().find(|p| p.name == "xtask").expect("xtask");
+    let (files, compiled) = package_files(&root, xtask).expect("lists");
+    assert_eq!(files, ["kernel/src/screen.rs", "xtask/src/main.rs"]);
+    assert_eq!(
+        compiled
+            .iter()
+            .map(|c| (c.module.as_str(), c.declared_in.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("kernel_screen", "xtask/src/main.rs"),
+            ("screen_under_test", "xtask/src/helpers.rs")
+        ]
+    );
+}
+
+#[test]
 fn several_line_ranges_are_accepted() {
     let ranges = |args: &[&str]| {
         let mut all = vec!["--file", "a.rs"];
