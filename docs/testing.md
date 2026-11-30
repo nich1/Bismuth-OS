@@ -554,7 +554,24 @@ The unit tests in `xtask/src/check_tests.rs` hold the list of steps to the
 workspace: each package built for the development machine has its unit
 tests and its lints with `--all-targets`, the boot stage and the kernel
 their lints for their own targets with and without `qemu-exit`, and every
-lint step ends with `-D warnings`.
+lint step ends with `-D warnings`. Each `cargo` step must have exactly one
+of those argument lists, with the targets written in the test itself, so a
+test step given `--no-run` or a lint for the wrong target fails. Each of
+the check's own steps names the rule it runs (map, footprint, kernel file,
+reproducible kernel file, boot test). One test holds each rule to the part
+of the rule table it calls, and another holds each entry of the real table
+to the function it must be, compared by address so the slow ones do not
+run. Two lines in `check()` no unit test reaches: the one that passes what
+it reads of `BISMUTH_REQUIRE_QEMU` on to the step runner, and the one that
+makes each step runnable with the real rule table. A different table there
+would pass every unit test.
+
+A panic in `check` or `test` stops the QEMU process that is running before
+the program ends. With `panic = "abort"` nothing is dropped on a panic, so
+without this, QEMU outlives xtask when its guest has stopped printing:
+shown with a firmware that has nothing to start, and to be expected of a
+hung boot. A guest still printing ended QEMU by itself in every try, once
+its output had no reader.
 
 ## Rules
 
