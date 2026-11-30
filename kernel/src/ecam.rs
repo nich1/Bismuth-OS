@@ -163,7 +163,7 @@ pub fn map_device(
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };

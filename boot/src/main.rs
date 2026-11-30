@@ -97,6 +97,11 @@ pub unsafe extern "efiapi" fn efi_main(
     unsafe {
         damage_table(found, *b"MCFG")
     };
+    #[cfg(feature = "damage-hpet")]
+    // SAFETY: as for `damage-madt`.
+    unsafe {
+        damage_table(found, *b"HPET")
+    };
     #[cfg(feature = "damage-madt-copy")]
     // SAFETY: as for `damage-madt`. The first listed table, which the copy
     // is written over (QEMU's FADT), is read afterwards by the kernel, as
@@ -111,6 +116,19 @@ pub unsafe extern "efiapi" fn efi_main(
     // SAFETY: as for `damage-madt`.
     unsafe {
         move_listed_table(found)
+    };
+    #[cfg(feature = "unreadable-tables")]
+    // SAFETY: boot services are running and `found` is the address the
+    // firmware's configuration table gave. The new table of tables is
+    // written over the first listed table (QEMU's FACP), and the root
+    // pointer is made to name it: the kernel reads that memory afterwards
+    // as the table of tables, which is what the feature is for, and
+    // nothing in the boot stage or the kernel reads it as a FACP. That the
+    // firmware reads neither it nor the root pointer again before the
+    // kernel runs is not established; under QEMU the boot is normal. A
+    // test feature only, never in a normal build.
+    unsafe {
+        unreadable_tables(found)
     };
     let checked = read_kernel(boot_services.as_ref());
     let line = match &checked {
@@ -316,7 +334,9 @@ fn read_kernel(
     feature = "damage-madt",
     feature = "move-listed-table",
     feature = "damage-mcfg",
-    feature = "damage-madt-copy"
+    feature = "damage-hpet",
+    feature = "damage-madt-copy",
+    feature = "unreadable-tables"
 ))]
 unsafe fn firmware_bytes(at: u64, length: usize) -> &'static [u8] {
     // SAFETY: by the contract the tables are identity mapped and readable,
@@ -338,7 +358,9 @@ unsafe fn firmware_bytes(at: u64, length: usize) -> &'static [u8] {
     feature = "damage-madt",
     feature = "move-listed-table",
     feature = "damage-mcfg",
-    feature = "damage-madt-copy"
+    feature = "damage-hpet",
+    feature = "damage-madt-copy",
+    feature = "unreadable-tables"
 ))]
 unsafe fn table_of_tables(root: u64) -> Option<(u64, usize, bismuth_acpi::TableList<'static>)> {
     use bismuth_acpi::{Header, Root, Rsdp, TableList};
@@ -404,7 +426,8 @@ unsafe fn move_listed_table(root: u64) {
     }
 }
 
-/// For the boot test's `damaged-madt` and `mcfg-refused` scenarios only:
+/// For the boot test's `damaged-madt`, `mcfg-refused` and `hpet-refused`
+/// scenarios only:
 /// flips the low bit of the OEM revision (byte 24 of its header, ACPI 6.5,
 /// section 5.2.6) of the first listed table whose signature is
 /// `signature`, so that its checksum fails and nothing else about it
@@ -414,7 +437,11 @@ unsafe fn move_listed_table(root: u64) {
 /// # Safety
 ///
 /// As for [`table_of_tables`].
-#[cfg(any(feature = "damage-madt", feature = "damage-mcfg"))]
+#[cfg(any(
+    feature = "damage-madt",
+    feature = "damage-mcfg",
+    feature = "damage-hpet"
+))]
 unsafe fn damage_table(root: u64, signature: [u8; 4]) {
     use bismuth_acpi::Header;
     // SAFETY: by this function's contract.
@@ -486,6 +513,116 @@ unsafe fn damage_madt_copy(root: u64) {
         }
         let byte = to.add(24);
         byte.write_volatile(byte.read_volatile() ^ 0x01);
+    }
+}
+
+/// For the boot test's `skip-lines-limited` scenario only: writes a new
+/// table of tables over the table the XSDT lists first (QEMU's FACP, 244
+/// bytes), and points the root pointer at it: the XSDT's header, then
+/// [`UNREADABLE`] entries naming 640 KiB, in the legacy hole the memory map
+/// does not list, then the XSDT's other entries, every one but the first,
+/// in order. So the kernel must skip more tables than it gives lines to.
+/// The header's length (byte 4) and checksum (byte 9) are set for the new
+/// table (ACPI 6.5, section 5.2.6), its entries are 8 bytes each from byte
+/// 36 (section 5.2.8), and the root pointer's XSDT address (byte 24) and
+/// extended checksum (byte 32, over the length at byte 20) are set again
+/// (section 5.2.5.3); its first checksum covers only its first 20 bytes,
+/// which do not change. Does nothing if a step fails, if the table of
+/// tables is an RSDT, if it lists more than 16 tables, or if the first
+/// listed table is too short to hold the new one.
+///
+/// # Safety
+///
+/// As for [`table_of_tables`], and nothing may read the first listed table
+/// as what it was afterwards: its memory becomes the table of tables the
+/// root pointer names, which the kernel then reads. Nothing but the kernel
+/// may read the root pointer afterwards either.
+#[cfg(feature = "unreadable-tables")]
+unsafe fn unreadable_tables(root: u64) {
+    use bismuth_acpi::Header;
+    /// The legacy hole: listed by no memory map, in a block that holds
+    /// usable memory.
+    const HOLE: u64 = 0xA_0000;
+    /// How many entries name it: one more than the kernel gives lines to.
+    const UNREADABLE: usize = 9;
+    // SAFETY: by this function's contract.
+    let Some((list_at, _, list)) = (unsafe { table_of_tables(root) }) else {
+        return;
+    };
+    if !list.is_extended() {
+        return;
+    }
+    let mut kept = [0u64; 16];
+    let mut count = 0;
+    for address in list.addresses() {
+        if count == kept.len() {
+            return;
+        }
+        kept[count] = address;
+        count += 1;
+    }
+    let Some((&first, others)) = kept[..count].split_first() else {
+        return;
+    };
+    let length = 36 + 8 * (UNREADABLE + others.len());
+    // SAFETY: as above; the first listed table's header, 36 bytes.
+    let Ok(header) = Header::read(unsafe { firmware_bytes(first, 36) }) else {
+        return;
+    };
+    if first == list_at || header.length < length {
+        return;
+    }
+    // `list` and the bytes it lends are not used from here on.
+    let (from, to) = (list_at as *const u8, first as *mut u8);
+    let pointer = root as *mut u8;
+    // SAFETY: the first listed table and the root pointer are identity
+    // mapped firmware memory that holds ACPI tables, which nothing else uses
+    // meanwhile; `length` bytes are written into the first table, which
+    // states at least that length, and only bytes 24 to 32 of the root
+    // pointer, which `table_of_tables` read as a revision 2 one, 36 bytes
+    // or more, since it names an XSDT; no slice of either is alive here.
+    unsafe {
+        for offset in 0..36 {
+            to.add(offset)
+                .write_volatile(from.add(offset).read_volatile());
+        }
+        for (offset, byte) in (length as u32).to_le_bytes().iter().enumerate() {
+            to.add(4 + offset).write_volatile(*byte);
+        }
+        let entries = core::iter::repeat_n(HOLE, UNREADABLE).chain(others.iter().copied());
+        for (index, entry) in entries.enumerate() {
+            for (offset, byte) in entry.to_le_bytes().iter().enumerate() {
+                to.add(36 + 8 * index + offset).write_volatile(*byte);
+            }
+        }
+        set_checksum(to, 9, length);
+        for (offset, byte) in first.to_le_bytes().iter().enumerate() {
+            pointer.add(24 + offset).write_volatile(*byte);
+        }
+        let mut stated = [0u8; 4];
+        for (offset, byte) in stated.iter_mut().enumerate() {
+            *byte = pointer.add(20 + offset).read_volatile();
+        }
+        set_checksum(pointer, 32, u32::from_le_bytes(stated) as usize);
+    }
+}
+
+/// Sets the checksum byte at `at` in the `length` bytes from `table` so
+/// that they sum to zero (ACPI 6.5, sections 5.2.5.3 and 5.2.6).
+///
+/// # Safety
+///
+/// The `length` bytes from `table` must be valid to read and write, `at`
+/// among them, with no slice of them alive.
+#[cfg(feature = "unreadable-tables")]
+unsafe fn set_checksum(table: *mut u8, at: usize, length: usize) {
+    // SAFETY: by this function's contract.
+    unsafe {
+        table.add(at).write_volatile(0);
+        let sum = (0..length).fold(0u8, |sum, offset| {
+            sum.wrapping_add(table.add(offset).read_volatile())
+        });
+        table.add(at).write_volatile(sum.wrapping_neg());
     }
 }
 

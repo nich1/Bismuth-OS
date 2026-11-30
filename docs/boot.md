@@ -357,11 +357,18 @@ points the table of tables' first entry at 640 KiB, which the memory map
 does not list, and sets its checksum again, so that the kernel must skip
 that table and carry on. The one with `damage-mcfg` flips the same bit of
 the firmware's MCFG, so that the kernel must skip it and do without the
-PCI buses; the one with `damage-madt-copy` writes a copy of the MADT,
+PCI buses; the one with `damage-hpet` flips it in the firmware's HPET
+table, so that the kernel must skip it and fall back to the interval
+timer; the one with `damage-madt-copy` writes a copy of the MADT,
 that bit flipped, over the table the table of tables lists first (QEMU's
 FACP, which the kernel does not read, and longer than the MADT), so that
 a damaged MADT is listed before the good one and the kernel must skip
-the first and read the second.
+the first and read the second. The one with `unreadable-tables` writes a
+new table of tables over that same first table: the XSDT's header, nine
+entries naming 640 KiB, then the XSDT's other entries, its length and
+checksum set again, and points the root pointer's XSDT address at it,
+setting its extended checksum again, so that the kernel must skip more
+tables than it gives lines to.
 
 ### How the kernel is entered
 
@@ -816,7 +823,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    target/boot-damaged-madt), one with `move-listed-table` (kept in
    target/boot-moved-table), one with `damage-mcfg` (kept in
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
-   target/boot-damaged-madt-copy), one more
+   target/boot-damaged-madt-copy), one with `damage-hpet` (kept in
+   target/boot-damaged-hpet), one with `unreadable-tables` (kept in
+   target/boot-unreadable-tables), one more
    kernel file for each of the kernel's `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses, its NVMe line and its screen line are printed, on the kernel's own address
@@ -880,7 +889,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are fifty-one scenarios: the thirty-nine rows of the table below,
+There are fifty-three scenarios: the forty-one rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -1037,6 +1046,7 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to point the table of tables' first entry at 640 KiB, `listed-table-skipped` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`, the ACPI line with one table fewer read and `skipped=1`, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MCFG, `mcfg-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 3: the MCFG at [hex] fails its checksum` (QEMU's XSDT lists it fourth), the ACPI line with one table fewer read and `skipped=1`; then, in place of the walk's lines, `BISMUTH KERNEL PCI NO MCFG: the MCFG at [hex] fails its checksum` and `BISMUTH KERNEL PCI WALK entries=0 buses=0 functions=0 skipped=0 hosts=0 frames=0 in-use=...` with in use the `LEAK TEST` line's; the NVMe none line; the screen line with the frame buffer where bus 0's MiB would have been, at `0xffff808000003000`; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to write a copy of the firmware's MADT with one bit flipped over the FACP, the table the XSDT lists first, `madt-copy-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at [hex] fails its checksum`, the ACPI line with one table fewer read and `skipped=1` and what QEMU's good MADT, listed after it, gives, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to write a table of tables naming 640 KiB nine times and then QEMU's other five tables over the FACP and point the root pointer at it, `skip-lines-limited` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry <n>: the table at 0xa0000 is in memory the map does not cover` for each of entries 0 to 7, then `BISMUTH KERNEL ACPI SKIPPED 1 more`, never the line for entry 8, the ACPI line with nine tables fewer read than listed and `skipped=9` (`listed=14 read=5` seen), and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over an empty 1 MiB image (`-device nvme,serial=bismuth0,mdts=7,drive=...,addr=0x5`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then, in place of the none line, `BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size=0x4000 version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 ready=1 fatal=0 frames=0 in-use=...`: the first address register sized at 16 KiB, as the monitor gives it, the registers as the capture stored with the NVMe library has them, no table frame and in use the walk's; then `BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=...us was-master=1 master=0 command=0x3`: found enabled and ready, CC written, disabled and not ready after, no fatal status, the wait from 1 to 7,500,000 us (up to the controller's CAP.TO, which the kernel enforces itself, so a loaded host cannot fail it, and at least the one microsecond a moving clock gives, so a clock that does not move fails it; 60 to 120 us measured across runs), bus mastering found on and left off, the command register then reading I/O and memory decoding only; then `BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=[none|0] msix=[none|0] asq=[hex] acq=[hex] data=[hex] aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 waited=...us in-use=...`: the interrupt messages off, the kernel's three frames given as the admin queues and the buffer, 64 and 256 entries, bus mastering and Interrupt Disable on, CC enabled with 64- and 16-byte entries and 4 KiB pages, ready without fatal status within the same 1 to 7,500,000 us, three frames more in use; then `BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] serial="bismuth0" firmware=[str:8] namespaces=[1..=4294967295] max-transfer=524288 waited=...us left=enabled`: the model and the firmware revision as any printable string of their fields, since they are QEMU's defaults and differ by version (under 11.1.0 `"QEMU NVMe Ctrl"` and `"11.1.0"`), the serial and `mdts=7` given on its command line, at least one namespace (256 under 11.1.0), MDTS 7 of 4 KiB pages, the completion within 1 to 7,500,000 us, and the controller left enabled; then the screen line with the frame buffer 16 KiB further on, at `0xffff808000107000`, the same two frames, the driver's three frames in use besides; then `BISMUTH KERNEL OK` | 65 |
 | The kernel file built with `nvme-stale-frames`, on `pci-devices`'s machine, `nvme-stale-frames` | `pci-devices`'s lines, with `BISMUTH KERNEL NVME STALE frames=3` before the `ENABLE` line: the kernel filled the three frames the tracker hands out next with a stale completion entry repeated (phase tag 1, the first command's identifiers, `0xA5` bytes besides) and gave them back, and the driver, taking those, cleared them and read them back zero, so the bring-up goes as on `pci-devices`. Without the clearing, the read-back refuses the first frame and the `ENABLE` line is an error line (`a frame for its admin queues did not read back as zero at ...`), which fails this scenario and `pci-devices` too (the leak test leaves those frames written) | 65 |
 | The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
@@ -1052,6 +1062,7 @@ frames, in use one more for the walk's.
 | The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth 200 characters long, so that it wraps) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, and the screen a page sooner (`at=0xffff808000102000`, no HPET page before it, the same two table frames), then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to flip one bit of the firmware's HPET table, `hpet-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum` (QEMU's XSDT lists it third), the ACPI line with one table fewer read and `skipped=1`; then, after the `IOAPIC` line, `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails its checksum`, and from there the lines of the machine without an HPET above: the interval timer's `CLOCK` and `TIMER` lines and the screen a page sooner, though QEMU's HPET is there, since the kernel maps no HPET it refused; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads` (about 3.4 s in all), and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to leave its timer's entry masked for the ticks | Started, up to the `CLOCK` line, then `BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us`, after 2 s of the HPET (about 5.3 s in all), and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |
@@ -1082,7 +1093,8 @@ timed on the code host's machines.
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
 `unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
-`damage-mcfg`, `damage-madt-copy`, `panic-at-entry`, `fault-*`,
+`damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,
+`panic-at-entry`, `fault-*`,
 `frames-no-room`, `nvme-stale-frames`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
@@ -1129,14 +1141,17 @@ boot services, and the reading and count of the map's descriptors, are in
 
 The ELF layouts in `elf/src/lib.rs` follow the System V ABI's ELF
 specification (chapters 4 and 5) and its x86-64 supplement, as the comments
-there cite. The `damage-madt` and `damage-mcfg` builds' one write to the
-MADT or the MCFG, and the `damage-madt-copy` build's copy of the MADT and
+there cite. The `damage-madt`, `damage-mcfg` and `damage-hpet` builds'
+one write to the MADT, the MCFG or the HPET table, and the
+`damage-madt-copy` build's copy of the MADT and
 its one write to it, rely on the ACPI reader, whose layouts follow ACPI
 6.5, chapter 5, and on the header's length being at byte 4 and its OEM
 revision at byte 24 (section 5.2.6); the
 `move-listed-table` build's writes on the checksum at byte 9 of the same
 header and on the entries from byte 36 of the RSDT and XSDT, 4 and 8
-bytes each (sections 5.2.7 and 5.2.8).
+bytes each (sections 5.2.7 and 5.2.8); the `unreadable-tables` build's
+on those and on the root pointer's length at byte 20, XSDT address at
+byte 24 and extended checksum at byte 32 (section 5.2.5.3).
 
 The address table layouts in `paging/src/lib.rs` follow the Intel 64 and
 IA-32 Architectures Software Developer's Manual, volume 3A, chapter 4

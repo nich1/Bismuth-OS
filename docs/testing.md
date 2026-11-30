@@ -38,7 +38,7 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty-one scenarios: the thirty-nine rows of the table in
+There are fifty-three scenarios: the forty-one rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -51,9 +51,13 @@ is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
 processors and room for four, a good boot whose table of tables names a
 table the kernel may not read, which it skips, one whose MCFG fails its
-checksum, which it skips before doing without the PCI buses, one that
+checksum, which it skips before doing without the PCI buses, one whose
+HPET table fails its checksum, which it skips before falling back to the
+interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
-before reading the good one, four with devices added
+before reading the good one, one whose table of tables names nine tables
+the kernel may not read, of which it prints eight skip lines and then
+the count of the rest, four with devices added
 to the machine (an
 NVMe and a USB controller; the same with the frames the NVMe driver
 takes next filled first with a stale completion queue's entries, by the
