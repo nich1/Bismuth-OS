@@ -140,6 +140,9 @@ fn capabilities_match_hand_worked_values() {
             timeout: 0xFF,
             doorbell_stride: 15,
             nvm_command_set: true,
+            boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 27,
             max_page_shift: 27,
         }
@@ -154,14 +157,44 @@ fn capabilities_match_hand_worked_values() {
             timeout: 0,
             doorbell_stride: 0,
             nvm_command_set: false,
+            boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 12,
             max_page_shift: 12,
         }
     );
+    // DSTRD alone at its lowest, bit 32: a stride of 1, not a neighbour's
+    // bit.
+    assert_eq!(Capabilities::read(1 << 32).doorbell_stride, 1);
+    assert_eq!(Capabilities::read(1 << 31).doorbell_stride, 0);
+    // BPS, bit 45 (3.1.1): boot partitions, and nothing else.
+    assert_eq!(
+        Capabilities::read(1 << 45),
+        Capabilities {
+            boot_partitions: true,
+            ..zero
+        }
+    );
+    // PMRS, bit 56, and CMBS, bit 57 (3.1.1), each alone.
+    assert_eq!(
+        Capabilities::read(1 << 56),
+        Capabilities {
+            persistent_region: true,
+            ..zero
+        }
+    );
+    assert_eq!(
+        Capabilities::read(1 << 57),
+        Capabilities {
+            memory_buffer: true,
+            ..zero
+        }
+    );
     // The bits no field takes (AMS 18:17, NSSRS 36, the other command set
-    // bits 44:38, BPS 45, and 63:56) are ignored: 0x0006_0000 | 1 << 36 |
-    // 0xFF << 38 | 1 << 45 | 0xFF << 56 reads as zero does.
-    let rest = 0x0006_0000 | 1 << 36 | 0xFF << 38 | 1 << 45 | 0xFF << 56;
+    // bits 44:38, and 63:58) are ignored: 0x0006_0000 | 1 << 36 | 0x7F <<
+    // 38 | 0x3F << 58 reads as zero does.
+    let rest = 0x0006_0000 | 1 << 36 | 0x7F << 38 | 0x3F << 58;
     assert_eq!(Capabilities::read(rest), zero);
 }
 
@@ -981,6 +1014,53 @@ fn identify_controller_fields_are_read() {
 }
 
 #[test]
+fn the_largest_transfer_is_mdts_pages_of_the_smallest_page() {
+    let mut bytes = controller_data();
+    let read = |bytes: &[u8], cap: u64| {
+        IdentifyController::read(bytes)
+            .unwrap()
+            .max_transfer(&Capabilities::read(cap))
+    };
+    // MDTS 7 with 4 KiB pages (MPSMIN 0): 512 KiB.
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(512 << 10));
+    // With 64 KiB pages (MPSMIN 4, bits 51:48): 8 MiB.
+    assert_eq!(read(&bytes, 4 << 48), TransferLimit::Bytes(8 << 20));
+    // MDTS 0: no limit.
+    bytes[77] = 0;
+    assert_eq!(read(&bytes, 0), TransferLimit::None);
+    // MDTS 1: two pages.
+    bytes[77] = 1;
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(8192));
+    // The last power 64 bits hold, and the first they do not.
+    bytes[77] = 51;
+    assert_eq!(read(&bytes, 0), TransferLimit::Bytes(1 << 63));
+    bytes[77] = 52;
+    assert_eq!(read(&bytes, 0), TransferLimit::PowerOfTwo(64));
+    // The largest: MDTS 255 with MPSMIN 15, 2 ^ 282.
+    bytes[77] = 255;
+    assert_eq!(read(&bytes, 0xF << 48), TransferLimit::PowerOfTwo(282));
+}
+
+#[test]
+fn only_the_specifications_ascii_codes_are_printed_as_they_are() {
+    // 20h to 7Eh (Base 1.4, 1.5), but the double quote.
+    for byte in 0..=255u8 {
+        let expected = match byte {
+            b'"' => b'?',
+            0x20..=0x7E => byte,
+            _ => b'?',
+        };
+        assert_eq!(printable(byte), expected, "{byte:#x}");
+    }
+    assert_eq!(printable(0x1F), b'?');
+    assert_eq!(printable(0x20), b' ');
+    assert_eq!(printable(0x7E), b'~');
+    assert_eq!(printable(0x7F), b'?');
+    assert_eq!(printable(0), b'?');
+    assert_eq!(printable(0xFF), b'?');
+}
+
+#[test]
 fn trim_spaces_removes_only_trailing_spaces() {
     assert_eq!(trim_spaces(b"  a b  "), b"  a b");
     assert_eq!(trim_spaces(b"    "), b"");
@@ -1113,6 +1193,10 @@ fn reads_the_registers_of_qemus_controller() {
             timeout: 0x0F,
             doorbell_stride: 0,
             nvm_command_set: true,
+            // Bit 45 clear (0x0040_0820's bit 13): no boot partitions.
+            boot_partitions: false,
+            persistent_region: false,
+            memory_buffer: false,
             min_page_shift: 12,
             max_page_shift: 16,
         }

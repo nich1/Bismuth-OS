@@ -688,7 +688,11 @@ neither `Copy` nor `Clone`, made nowhere else, and consumed by
 test's lender (`LeakMemory` in `kernel/src/main.rs`) lends a frame only
 for its token, borrowed for as long as the words are, and the kernel's
 tables are lent only for frames whose tokens the record of table frames
-keeps (below, "The kernel's tables in memory"). The block's frames are
+keeps (below, "The kernel's tables in memory"). A frame given to a
+device is lent for its token too, to a `dma::DeviceFrame`, which keeps
+it for good and never makes a reference to it while the device may
+write it ("Reaching a device", "Memory the controller writes"). The
+block's frames are
 allocated as addresses while the tracker is built and never get a
 token, so nothing lends them again. A token is the frame's only one
 only if one tracker covers that memory, so the setup runs once by
@@ -871,10 +875,12 @@ change. The console's grid (`mirror::GRID`, "The screen") is a
 `ecam::kept` each take their record from its private static; `kernel_main`
 asks for all three just after the serial port is set up, before it reads
 the hand-off, and passes the references on as it passed the locals
-before. A second request is not expected anywhere: it prints `BISMUTH
+before. A fourth came later, the same way: `storage::driver`, the NVMe
+driver's record of what it gave the controller ("Reaching a device",
+"The state it is left in"), empty until the bring-up fills it. A second request is not expected anywhere: it prints `BISMUTH
 KERNEL RECORD ERROR: <record> was lent before`, `<record>` being `the
-device area`, `the record of table frames` or `the record of what the
-walk keeps`, and the kernel stops with its failure code (exit code 67
+device area`, `the record of table frames`, `the record of what the
+walk keeps` or `the NVMe driver's record`, and the kernel stops with its failure code (exit code 67
 under the boot test). No boot reaches that line; the second request's
 `None` is tested on the development machine, for the place and for the
 device area and the record of table frames through their own functions.
@@ -2156,9 +2162,13 @@ firmware, which under QEMU leaves it enabled and bus mastering ("What
 the firmware leaves, and what the reset leaves", below): it resets it,
 waiting against the reference clock for as long as the controller says
 it may take, and turns its bus mastering off. The controller is then
-disabled, has no queues, and may reach no memory. Nothing is written to
-a disk, no command is sent, and the controller is not enabled and given
-no queues: that is the next step. A sizing that fails because the
+disabled, has no queues, and may reach no memory. Then the third step brings it up under the kernel's
+ownership ("Bringing it up", below): admin queues of the kernel's own in
+three frames lent to it, bus mastering back on with pin interrupts off,
+the controller enabled, and one Identify Controller command sent and
+its completion polled for, so that it says who it is; it is left
+enabled with those queues. Nothing is written to a disk and no I/O
+queue is made: that is the next step. A sizing that fails because the
 address register does not read as found afterwards leaves both memory
 and I/O decoding off, and the register may still hold what the sizing
 wrote; the reset is then not reached. What the walk keeps, the writes to
@@ -2395,12 +2405,11 @@ Controller Reset (3.1.5, EN; 7.3.2) and may only be written while EN is
 0. After the reset they still name the firmware's admin queues. The
 kernel leaves them: with EN 0 the controller processes no command and
 posts no completion, so it reads and writes nothing through them, and
-bus mastering off forbids it any memory access besides; the next step
+bus mastering off forbids it any memory access besides; the bring-up
 writes all three, as initialisation does before EN is set (7.6.1, step
-3). Writing them now would be three writes with no effect on what the
-controller can do. The one thing that must follow: the controller must
-not be enabled, nor its bus mastering turned back on, before those
-registers have been written with queues of the kernel's own.
+3), and only then turns bus mastering back on and enables the
+controller ("Bringing it up"): neither may come before those registers
+hold queues of the kernel's own.
 
 **Bus mastering.** The command register's bit 2: cleared, the
 controller "is not allowed to issue any Memory or I/O Requests" (NVM
@@ -2415,8 +2424,9 @@ reads it back; one already off is not written. It comes after the
 reset, not before, so that the reset is not met by a controller whose
 outstanding work can no longer reach memory; and it comes even after a
 failed reset, so that a controller that would not be disabled can still
-reach nothing. The next step turns it back on once the queues are set
-up. Decoding is left on, so the registers still answer.
+reach nothing. The bring-up turns it back on once the queue registers
+hold the kernel's queues. Decoding is left on, so the registers still
+answer.
 
 **The reset's line.** Under QEMU, in the `pci-devices` scenario, right
 after the controller's line:
@@ -2489,20 +2499,33 @@ as before; `xp /2wx 0xe0028010` read `0x00000004 0x000000c0`, the
 address register as the firmware left it; and `info pci` still gave
 `BAR0: 64 bit memory at 0xc000000000 [0xc000003fff]`.
 
-The rule that followed becomes this. Once the reset's line shows the
-controller disabled (`enabled=0 ready=0`) and bus mastering off
-(`master=0`), the controller can reach no memory, so the kernel may give
-out boot-services memory as far as this controller goes; it must not
-enable the controller or turn its bus mastering back on before AQA, ASQ
-and ACQ name queues of its own, since they still name the firmware's. If
-the reset line is an error line, whatever it says of bus mastering
-decides: bus mastering turned off (or found off) still leaves the
-controller unable to reach memory; bus mastering that could not be
-turned off leaves the old rule standing, and boot-services memory must
-not be given out. The other devices the firmware drove (the USB
-controller on `pci-devices`, among them) are not looked at: whether
-they too reach into boot-services memory is not established, and
-giving that memory out waits on them as well.
+The rule, with the bring-up after the reset, is this. Once the reset's
+line shows the controller disabled (`enabled=0 ready=0`) and bus
+mastering off (`master=0`), the controller can reach no memory of the
+firmware's from then on, whatever the bring-up gives: the bring-up turns
+bus mastering back on only after AQA, ASQ and ACQ read back the kernel's
+own frames, and gives the controller no address but those and the
+Identify buffer, all three frames the tracker handed the kernel and the
+driver keeps for good; the one other register that can name host memory
+for the controller's own use, BPMBL, matters only with boot partitions,
+and the controller memory buffer's and persistent memory region's
+controls could make those addresses mean the controller's own memory;
+a controller with any of the three is not brought up; on a failure after
+that,
+bus mastering is turned off again. So boot-services memory may be given out as far as this
+controller goes once the reset's line shows `master=0`, whether the
+`NVME ENABLE` and `NVME IDENTIFY` lines are error lines or not; what
+must never happen is that the three frames are freed while the
+controller may still use them, and they are never freed. If the reset
+line is an error line, whatever it says of bus mastering decides, and
+the bring-up is not tried (its line says `not tried`): bus mastering
+turned off (or found off) still leaves the controller unable to reach
+memory; bus mastering that could not be turned off leaves the old rule
+standing, and boot-services memory must not be given out. The other
+devices the firmware drove (the USB controller on `pci-devices`, among
+them) are not looked at: whether they too reach into boot-services
+memory is not established, and giving that memory out waits on them as
+well.
 
 **When it goes wrong.** Every failure is a line, `BISMUTH KERNEL NVME
 ERROR: <ssss:bb:dd.f> ` and the reason, and the kernel carries on to the
@@ -2572,6 +2595,347 @@ off after each way the reset can fail (every `ResetError` and each value
 of its `wrote`), and the wait's timeout the one in the CAP read from the
 controller.
 
+**Bringing it up.** If the reset's line is not an error line (the
+controller disabled, bus mastering off), `storage::read_controller`
+takes three frames from the tracker, lends each to the controller as a
+`dma::DeviceFrame` ("Memory the controller writes", below) and hands
+`nvme::bring_up` the register block, the configuration space, the frames
+and the clock. It follows NVM Express 1.4, 7.6.1, "Initialization":
+
+1. A controller whose CAP has BPS (bit 45, boot partitions: 3.1.1) set
+   is not brought up at all: nothing is read or written after the reset,
+   and its bus mastering stays off. Such a controller can copy a boot
+   partition into the host buffer BPMBL names (3.1.13 to 3.1.15); the
+   copy is started by a write of BPRSEL and needs no EN; and BPMBL is
+   not one of the registers the kernel writes, nor one a reset the kernel
+   can be sure of making clears (with EN found 0 the reset writes
+   nothing), so it may still name the firmware's buffer when bus
+   mastering comes back on. Its line is `it supports boot partitions,
+   which the kernel does not, so it is not brought up`, and the state it
+   gives is bus mastering off. A controller whose CAP has CMBS (bit 57,
+   a controller memory buffer) or PMRS (bit 56, a persistent memory
+   region) set is refused the same way, before anything is read or
+   written (`it has a controller memory buffer a reset may leave
+   enabled, so it is not brought up`, or `a persistent memory region`,
+   or both): with its memory space enabled, addresses the host supplies
+   that fall within its controller address range reference the
+   controller's own buffer or region, not host memory (3.1.16, CMBMSC,
+   CMSE; 3.1.23, PMRMSC, CMSE), and those control registers are not
+   reset by a Controller Reset (7.3.2; CMBMSC not by a Function Level
+   Reset either), so a setting the firmware left would make ASQ, ACQ
+   and PRP1 name something other than the kernel's frames. The kernel
+   reads neither register. QEMU's controller has neither (CAP's high
+   half `0x00400820`, bits 56 and 57 clear). A limit that was there
+   before this step: the kernel resets the controller (`take`) before it
+   looks at CAP.BPS, and 8.13.1 says the host shall not reset the
+   controller while a boot partition read is in progress; a read the
+   firmware left running would be met by that reset. QEMU's controller has BPS 0 (CAP
+   `0x00400820_0F0107FF`). Then the function's first 256 bytes are read,
+   a dword at a time, and its capability list walked with the
+   `bismuth-pci` reader (`found::messages`): MSI and MSI-X must both be
+   off, every capability of each kind counted, any one on meaning on, or
+   nothing is written. CAP must allow 4 KiB pages (MPSMIN to MPSMAX, 3.1.1) and the
+   NVM command set (CSS bit 37), and CSTS must read RDY 0 and CFS 0, the
+   reset complete (step 2).
+2. AQA is written with 64 submission and 256 completion entries,
+   zero-based (`0x00ff003f`), ASQ and ACQ with the two queue frames'
+   physical addresses, each as two aligned 32-bit writes, low half
+   first; each register is read back and must hold what was written
+   (step 3; 3.1.8 to 3.1.10, written only while EN is 0; section 3
+   allows aligned 32-bit accesses). The queues fill a frame each: 64
+   entries of 64 bytes, 256 of 16.
+3. Bus mastering is turned on, with Interrupt Disable (command register
+   bit 10) in the same write, every other bit as read and the status
+   half zero, and read back (`found::start_bus_mastering`). This is the
+   first point at which it is safe: before it, ASQ and ACQ named the
+   firmware's queues in boot-services memory. From it, of the registers
+   in which NVM Express 1.4 has the host give the controller a memory
+   address, ASQ and ACQ (3.1.9, 3.1.10) hold the kernel's frames, just
+   read back; BPMBL (3.1.15) is not used, the controller having no boot
+   partitions (step 1); no I/O queue exists after the reset and no
+   command is outstanding, so no PRP names anything; and MSI and MSI-X
+   are off, so their address registers, whatever they hold, are not
+   used. The controller memory buffer and persistent memory region
+   registers name no host memory for the controller to write, but their
+   memory space control registers redirect host-supplied addresses into
+   the controller's own memory (3.1.16, 3.1.23) and outlast a Controller
+   Reset (7.3.2), which is why a controller with either is not brought up
+   (step 1); and a host memory buffer is given only by a Set Features
+   command, which the kernel does not send and which does not outlast a
+   reset (8.9, as the verifier read it; not read here). So every address
+   the controller holds is one of the kernel's frames, and means host
+   memory. It comes before EN, so
+   that an enabled controller never meets bus mastering off on its way
+   to its admin queues.
+4. CC is written with round robin arbitration, 4 KiB pages (MPS 0), the
+   NVM command set, 64-byte and 16-byte entries and EN 0
+   (`0x00460000`), read back, then again with EN 1 (`0x00460001`), read
+   back (steps 4 and 5; 3.1.5: AMS, MPS and CSS set before EN; EN set
+   from 0 while RDY is 0). CSTS is read until RDY is 1, within CAP.TO by
+   the clock, a counted wait as the reset's (step 6; 3.1.6, RDY);
+   fatal status once ready is an error.
+5. One Identify command, CNS 01h (step 7; 5.15), goes in slot 0 of the
+   submission queue, its data pointer PRP1 the buffer frame with offset
+   0 and PRP2 0 (5.15.1: the buffer is one 4096-byte page, so no list;
+   4.3), its command identifier from the library's bookkeeping; then the
+   tail doorbell (1000h, with CAP.DSTRD's stride: 3.1.24) is written
+   with 1. The completion queue's slot at the head is read, its last
+   dword first, until its phase tag is new (4.6: the phase tags are 0
+   before EN is set, the frame having been zeroed, and the first pass
+   posts 1), CSTS read between two empty turns for fatal status, within
+   CAP.TO by the clock: the specification gives a command no time limit,
+   and the controller's own bound for ready is the one used. The head
+   doorbell (1004h) is then written with the new head, 1, whatever the
+   entry, so the slot is given back (3.1.25). The entry must be the
+   command's: its SQ identifier 0, its command identifier one
+   outstanding, its SQ head pointer between the head last reported and
+   the tail (4.1, 4.6; `bismuth_nvme::queue::Pair::poll`), and its
+   status success (4.6.1). Only then, with no command outstanding, is
+   the buffer read.
+
+No interrupt can arrive, and the kernel takes none: the admin completion
+queue is always on vector 0 (3.1.10), but pin interrupts are disabled
+in the command register (2.1.2, Interrupt Disable: it "does not have
+any effect on MSI or MSI-X operation"), and MSI and MSI-X were found
+off and are not turned on, so the controller has no way to signal one;
+INTMS is not used. The wait is a poll.
+
+**The lines.** Under QEMU, in the `pci-devices` scenario, after the
+reset's line:
+
+`BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=none msix=0 asq=0x109000 acq=0x10a000 data=0x10b000 aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 waited=8us in-use=12`
+
+`BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model="QEMU NVMe Ctrl" serial="bismuth0" firmware="11.1.0" replaced=0 namespaces=256 max-transfer=524288 waited=52us left=enabled`
+
+The first gives the interrupt messages as found (QEMU's controller has
+MSI-X, off as the firmware leaves it, and no MSI), the frames' physical
+addresses, AQA, the command register with bus mastering on, CC and
+CSTS as read back, the wait for ready (8 and 12 us on the two boots
+read) and the frames in use with the three taken; the second the model
+(MN), serial (SN) and firmware revision (FR), trimmed of their trailing
+spaces and with every byte outside 20h to 7Eh, and the double quote,
+shown as `?` (`bismuth_nvme::printable`; 1.5: ASCII strings hold only
+20h to 7Eh), how many bytes of the three strings were shown as `?`
+(`replaced=`: 0 for strings written as the specification asks, 68, all
+of them, for a buffer the controller never wrote), the namespaces (NN),
+the largest transfer (2 ^ MDTS pages
+of 2 ^ (12 + MPSMIN) bytes, Figure 247: `none` for MDTS 0, `2^<n>` past
+64 bits), the wait for the completion (52 and 57 us), and the state
+left. QEMU 11.1.0's documentation for its NVMe device gives the model's
+default as `QEMU NVMe Ctrl`, the firmware version's as QEMU's own
+version and `mdts` as 7, which is 512 KiB with 4 KiB pages; its monitor
+(`info qtree`) gave `serial = "bismuth0"`, `mdts = 7` and `model` and
+`firmware-version` empty, so the defaults; `info version` gave 11.1.0.
+NN 256 is not in that documentation: it is what the controller wrote,
+and the monitor read the same 256 at byte 516 of the buffer.
+
+**What the boot test holds them to.** The CI workflow runs Ubuntu
+24.04's QEMU, 8.2.2 (its package `qemu-system-x86`, version
+`1:8.2.2+ds-0ubuntu1.*`, as `packages.ubuntu.com` and Launchpad list it),
+not the 11.1.0 these lines were read with, so a field that QEMU sets by
+default is held only to what does not depend on its version. QEMU
+8.2.2's documentation of its NVMe device (`docs/system/devices/nvme.rst`
+at its `v8.2.2` tag) lists `mdts` (default 7) and `msix_qsize`, but no
+`model` or `firmware-version` parameter and no default model string;
+11.1.0's lists all three. So:
+
+- What the kernel chose or requires is expected exactly: AQA
+  (`0xff003f`), CC (`0x460001`), `ready=1 fatal=0`, the command register
+  (`0x407`: the reset's line already holds `0x3`, and the kernel adds bus
+  mastering and Interrupt Disable; that 8.2.2's controller takes
+  Interrupt Disable was not established, and one that did not would give
+  an error line, which should fail), `left=enabled`, and the frames in
+  use.
+- What the test gives on QEMU's command line is expected exactly:
+  `serial="bismuth0"`, and the largest transfer, 524288, since the test
+  now gives `mdts=7` as well (both versions' documentation list the
+  parameter; the controller's line already holds its pages from 4 KiB).
+- QEMU's own defaults are held to a form: the model and the firmware
+  revision to any double-quoted printable string that fits their fields
+  (`[str:40]`, `[str:8]`; the string is QEMU's version under 11.1.0,
+  so a version can never be expected), with `replaced=0` exact, which a
+  buffer full of zeros or of what was there before cannot give, though
+  forty question marks of its own could; NN to at least 1 (one namespace
+  is attached; neither version's documentation gives NN); MSI and MSI-X
+  each to `none` or `0` (`[none|0]`), absent or off, which is what the
+  kernel requires: under 11.1.0 MSI is absent and MSI-X off, and what
+  8.2.2's controller lists was not established (its documentation names
+  only MSI-X vectors).
+- The addresses are any address, and the waits from 1 us to CAP.TO's
+  7.5 s, which the kernel enforces itself, so that a loaded host cannot
+  fail them.
+
+The host tests of both lines stay exact: they use the fake controller,
+not QEMU. Not checked under 8.2.2 itself: no boot was made with it here.
+
+**What the monitor read.** With the `screen` disk booted by hand with
+the `pci-devices` controller added and the kernel halted at its last
+line (its lines the same as above, waits apart): `xp /8wx
+0xc000000000` read `0x0f0107ff 0x00400820 0x00010400 0x00000000
+0x00000000 0x00460001 0x00000000 0x00000001`: CAP and VS as before, CC
+`0x00460001` and CSTS `0x00000001`, enabled and ready without fatal
+status; `xp /4wx 0xc000000024` read `0x00ff003f 0x00109000 0x00000000
+0x0010a000` and `xp /2wx 0xc000000030` read `0x0010a000 0x00000000`:
+AQA, ASQ and ACQ the line's; `xp /1wx 0xe0028004` read `0x00100407`:
+the command register with I/O and memory decoding, bus mastering and
+Interrupt Disable on, the status half as before; `xp /1wx 0xe0028040`
+read `0x00408011`: MSI-X at 40h, its control word `0x0040`, off. In the
+frames: slot 0 of the submission queue read `0x00000006` (Identify,
+identifier 0), PRP1 `0x0010b000` at byte 24 and CDW10 `0x00000001`;
+slot 0 of the completion queue `0x00000000 0x00000000 0x00000001
+0x00010000` (SQ head 1, SQ identifier 0, identifier 0, phase tag 1,
+status 0); the buffer's bytes 4 to 23 `bismuth0` and twelve spaces, and
+bytes 512 to 519 `0x66 0x44 ... 0x00000100` (SQES, CQES, NN 256).
+`info pci` still gave `BAR0: 64 bit memory at 0xc000000000
+[0xc000003fff]`.
+
+**The state it is left in.** On success: enabled and ready, with the
+kernel's admin queues, the submission queue's tail and head at 1 and
+the completion queue's head at 1 (the doorbells written so), the next
+completion expected in slot 1 with phase tag 1, no command outstanding,
+bus mastering on and pin interrupts off. The driver keeps for good, in
+its own record (`storage::driver`, a `LendOnce` static taken by
+`kernel_main` with the other records, "Records that live for the whole
+run"), the register block's mapping, the queues' bookkeeping
+(`bismuth_nvme::queue::Pair`) and the three frames; the next step makes
+its I/O queues with admin commands on these queues. It was not
+disabled again: an enabled controller with the kernel's queues is what
+that step needs, and disabling it would only have it enabled again.
+
+**Memory the controller writes.** Until this step only the kernel wrote
+the memory it owns; now the controller reads the submission queue and
+writes the completion queue and the buffer at times the kernel does not
+control. `kernel/src/dma.rs` holds the one shape for that: a
+`DeviceFrame` takes the frame's token from the tracker (`frames::Frame`,
+neither `Copy` nor `Clone`) and never gives it back, so nothing else in
+the kernel can lend that frame and it is never freed. `DeviceFrame::lend`
+checks the frame as usable memory inside the map's reach with
+`Physical::usable_words`, zeroes it with volatile stores through the
+pointer, reads every word back and refuses the frame unless all read 0
+(the driver's line then says `a frame for its admin queues did not read
+back as zero at <address>`; that frame and those not lent yet go back to
+the tracker, and a frame lent before it stays in use for good), and
+keeps only the map's address. The read-back is what makes a missing
+clearing visible: the `nvme-stale-frames` scenario fills the frames
+first with stale completion entries, and without the clearing the
+read-back refuses the first frame and the scenario fails. With both the
+clearing and the read-back gone, nothing fails under QEMU: its
+controller writes the Identify's data and its completion into slot 0 of
+the completion queue before the kernel's first poll, so the lines are
+right, while slots 1 to 255 keep the stale entries and the next
+command's completion slot would already read as complete. That is a
+limit of the boot test: reading slot 1 through QEMU's monitor after the
+kernel's last line would show it, but the boot test reads the monitor
+only for the screen's picture, and reading memory through it would be
+a new kind of capture, not built; from then on the frame is
+reached only by aligned volatile 32-bit loads and stores through a raw
+pointer, which the compiler makes exactly once each, in program order
+with the register accesses, so no Rust reference to memory the
+controller may be writing is ever alive. A submission entry is written
+as sixteen such stores before the tail doorbell's store, and x86 does
+not reorder a store with an earlier one (from memory, Intel's manual,
+volume 3, "Memory Ordering"), so the entry is in memory when the
+controller is told of it; the device's reads are coherent with the
+processor's caches under QEMU (from memory as well). A completion entry
+is read its last dword first: a controller that writes an entry in
+several writes updates the phase tag last (4.6), so the rest, read
+after a new phase tag, is the new entry's. That also rests on the
+processor not reordering its own loads of that memory, so that the
+load of DW3 is made before those of DW0 to DW2 (x86 does not reorder a
+load with an earlier one to write-back memory: from memory, Intel's
+manual, volume 3, "Memory Ordering"; not checked). The order is
+`nvme::read_completion`'s, host-tested against a fake that writes an
+entry one dword at a time between the kernel's reads; the memory side
+(`storage::AdminFrames`) gives one dword of one slot, one volatile load. The one reference,
+`DeviceFrame::settled`, is an `unsafe fn` whose caller promises the
+device no longer writes the frame; `nvme::identify` takes it only once
+the completion has been matched to the Identify command and the
+bookkeeping holds no command outstanding, since the controller writes
+host memory only for a command's data, for a completion entry (to the
+completion queue) and for an interrupt message (none can be sent).
+That the command's data is in memory by the time its completion entry
+is seen is a premise, not a check: NVM Express 1.4 does not say so; it
+follows from PCI Express's ordering of a device's posted writes, which
+holds only if the completion's write does not carry Relaxed Ordering,
+and the kernel neither reads nor clears the function's Enable Relaxed
+Ordering bit (ERO, bit 4 of PXDC at PXCAP + 8h, which NVM Express 1.4
+itself defines in 2.5.4: set, the function may use Relaxed Ordering
+for writes that do not need strong ordering). Under QEMU it is taken
+to hold. It is a stated limit of this step, to be settled (by reading,
+and if need be clearing, that bit) before a second device or real
+hardware. From
+then the buffer is not the controller's, and every byte of it is still
+treated as untrusted: the strings are bounded by their fields and made
+printable, NN and MDTS are numbers printed as they are, MDTS worked out
+without overflow.
+
+**Physical addresses.** The address written into ASQ, ACQ and PRP1 is
+the frame's token's: the tracker works on the physical addresses the
+firmware's memory map lists, the map of physical memory reaches each at
+its base plus that address, and QEMU's `q35` machine as the boot test
+starts it has no IOMMU, so the controller's memory requests reach
+those physical addresses unchanged. With an IOMMU (Intel VT-d's DMA
+remapping, which QEMU adds with `-device intel-iommu`) the controller
+would be given I/O virtual addresses that the IOMMU's tables translate,
+and the kernel would have to map these frames there, or find
+translation off, before giving them out: a limit of this step, not
+checked (the DMAR table is not read).
+
+**When it fails.** Each failure is a line, `BISMUTH KERNEL NVME ENABLE
+ERROR: <ssss:bb:dd.f> ` or `BISMUTH KERNEL NVME IDENTIFY ERROR:
+<ssss:bb:dd.f> `, the reason, `; ` and the state left, and the kernel
+carries on to the screen. What is undone depends on how far it got:
+nothing, if bus mastering was never turned on (`left disabled, bus
+mastering off, as the reset left it`: the messages on, no 4 KiB pages,
+no NVM command set, not idle, a queue register that does not take its
+value); bus mastering turned off again, if it was on but EN was not
+written (`left disabled, bus mastering turned off again`); and, once
+EN was written and accepted (never ready, fatal status, a clock
+failure, a CC that does not read back EN, or any
+failure of the command: no completion within CAP.TO, fatal status while
+waiting, an error status, a completion for a command not sent, from
+another queue or past the tail), the controller reset again with
+`nvme::reset` and its bus mastering turned off, as at the first reset,
+and that reset's own line printed after (`reset again in <n>us, bus
+mastering turned off`; `found disabled, CC not written again` when the
+second reset finds EN 0, as after a CC that did not take EN; or that it
+was not reset again). A write of CC with EN that is refused writes
+nothing, so it counts as bus mastering only. The bookkeeping of the
+queues is made before any frame is taken, so its refusal, which the
+constants rule out, takes none (`its admin queues' sizes were refused,
+64 and 256 entries`). A timeout with
+the controller enabled therefore never frees the queues: it is disabled
+and its bus mastering turned off first, and the frames are kept for
+good all the same. "Could still write" means here: the controller
+holds the frame's address (in ASQ, ACQ or a command it was given) and
+may master the bus, or might again; since the kernel cannot show that
+a controller which failed has forgotten an address, it frees none. The
+reasons' words: `reading its interrupt messages: ` and the
+configuration space's reason (`its capability list is refused at
+<offset>`, `its configuration space reads as no function`); `an
+interrupt message is on, so nothing was written: msi=<..> msix=<..>`;
+`its memory pages do not include 4096 bytes: <min>-<max>`; `it does
+not support the NVM command set`; `not idle after the reset:
+csts=<value>`; `the register at <offset> reads <value> after <value>
+was written`; `turning bus mastering on: bus mastering did not turn on
+with pin interrupts off: the command register reads <value>`; `not
+ready <n> ms after CC.EN was written: csts=<value>`; `fatal status
+once ready: csts=<value>`; `CC.EN written; the clock failed: ` and the
+timer's words; and for the command `no completion within <n> ms:
+csts=<value>`, `fatal status while waiting for its completion:
+csts=<value>`, `completed with an error: sct=<..> sc=<..> dnr=<0|1>
+m=<0|1>`, `a completion for a command not sent`, `a completion from
+another queue` or `a completion past the submission queue's tail`,
+each with `: sqid=<..> cid=<..> sqhd=<..>`, refused register or
+doorbell accesses in the device area's words, and the clock's. Frames
+that cannot be had give `no free frame for its admin queues and
+buffer` (those taken given back) or `a frame for its admin queues may
+not be lent at <address>`; a reset that failed gives `not tried: the
+reset did not leave it disabled with bus mastering off`. Each is tested
+on the development machine over a fake controller whose memory side
+consumes the submission queue and posts completions; QEMU's machines
+give none.
+
 **Where the rules come from.** PCI Local Bus Specification 3.0, chapter
 6, "Configuration Space": "Configuration Space Organization" for the
 command and status registers' place, "Device Control" for the command
@@ -2614,6 +2978,33 @@ rather than merely advising it; the 512 KiB of doorbells behind the 2 MiB
 bound; and that the firmware's NVMe driver
 may leave the controller enabled after boot services end (seen under
 QEMU, not read anywhere).
+For the bring-up, checked against the NVM Express 1.4 text: the
+initialisation's order (7.6.1, steps 2 to 7); AMS, MPS and CSS set
+before EN, and EN set from 0 only while RDY is 0 (3.1.5); RDY set once
+commands may be submitted, and no command before it (3.1.6); AQA's
+fields, zero-based, 2 to 4096 entries, and the admin queues physically
+contiguous (3.1.8); ASQ and ACQ page-aligned 64-bit physical addresses,
+the admin completion queue always on interrupt vector 0 (3.1.9, 3.1.10);
+the doorbells' offsets and values, and that the host should not read
+them (3.1.24, 3.1.25); the tail and head, their roll to zero, empty and
+full, SQHD as consumption and not completion (4.1, 4.1.1 to 4.1.3); the
+command identifier in CDW0 31:16 and PRPs for every admin command (4.2);
+a PRP entry's page address and dword-aligned offset (4.3); the
+completion entry's layout, the phase tag cleared by the host before EN,
+written 1 on the first pass and inverted on each, and updated in the
+last write of an entry written in several (4.6), and its status field
+(4.6.1); the Identify command's single-page buffer and CNS 01h (5.15.1)
+and the Identify Controller fields SN, MN, FR, MDTS (in units of
+CAP.MPSMIN, as a power of two, 0 for no limit) and NN (Figure 247); ASCII
+strings of 20h to 7Eh (1.5); and the command register's Interrupt
+Disable and its having no effect on MSI or MSI-X (2.1.2). Written from
+memory and not checked: the enable bits of the MSI and MSI-X message
+control registers (PCI Local Bus Specification, the `bismuth-pci`
+reader's own reading of them); x86's store ordering and the device's
+coherence with the caches; that an Identify command's data is in memory
+by the time its completion entry is (the posting order of a PCI Express
+device's writes); and the IOMMU's effect on the addresses a device is
+given.
 
 ## The screen
 

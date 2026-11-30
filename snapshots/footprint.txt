@@ -1,6 +1,6 @@
 boot image bytes: 217600
-kernel file bytes: 531437
-kernel loaded pages: 155
+kernel file bytes: 621877
+kernel loaded pages: 177
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -47,6 +47,7 @@ unsafe attributes in kernel/src/controllers.rs: 0
 unsafe attributes in kernel/src/cpu.rs: 2
 unsafe attributes in kernel/src/deliberate.rs: 0
 unsafe attributes in kernel/src/device.rs: 0
+unsafe attributes in kernel/src/dma.rs: 0
 unsafe attributes in kernel/src/ecam.rs: 0
 unsafe attributes in kernel/src/entry.rs: 0
 unsafe attributes in kernel/src/fault.rs: 0
@@ -70,6 +71,8 @@ unsafe attributes in kernel/src/takeover.rs: 0
 unsafe attributes in kernel/src/timing.rs: 0
 unsafe attributes in kernel/src/vectors.rs: 0
 unsafe attributes in nvme/src/lib.rs: 0
+unsafe attributes in nvme/src/queue.rs: 0
+unsafe attributes in nvme/src/queue/tests.rs: 0
 unsafe attributes in nvme/src/tests.rs: 0
 unsafe attributes in paging/src/lib.rs: 0
 unsafe attributes in paging/src/tests.rs: 0
@@ -126,6 +129,7 @@ unsafe blocks in kernel/src/controllers.rs: 38
 unsafe blocks in kernel/src/cpu.rs: 14
 unsafe blocks in kernel/src/deliberate.rs: 12
 unsafe blocks in kernel/src/device.rs: 3
+unsafe blocks in kernel/src/dma.rs: 7
 unsafe blocks in kernel/src/ecam.rs: 5
 unsafe blocks in kernel/src/entry.rs: 0
 unsafe blocks in kernel/src/fault.rs: 0
@@ -136,7 +140,7 @@ unsafe blocks in kernel/src/lend.rs: 1
 unsafe blocks in kernel/src/load.rs: 5
 unsafe blocks in kernel/src/main.rs: 21
 unsafe blocks in kernel/src/mirror.rs: 4
-unsafe blocks in kernel/src/nvme.rs: 0
+unsafe blocks in kernel/src/nvme.rs: 1
 unsafe blocks in kernel/src/pci.rs: 0
 unsafe blocks in kernel/src/physical.rs: 13
 unsafe blocks in kernel/src/port.rs: 3
@@ -144,11 +148,13 @@ unsafe blocks in kernel/src/proof.rs: 0
 unsafe blocks in kernel/src/screen.rs: 0
 unsafe blocks in kernel/src/serial.rs: 3
 unsafe blocks in kernel/src/space.rs: 0
-unsafe blocks in kernel/src/storage.rs: 3
+unsafe blocks in kernel/src/storage.rs: 6
 unsafe blocks in kernel/src/takeover.rs: 5
 unsafe blocks in kernel/src/timing.rs: 0
 unsafe blocks in kernel/src/vectors.rs: 4
 unsafe blocks in nvme/src/lib.rs: 0
+unsafe blocks in nvme/src/queue.rs: 0
+unsafe blocks in nvme/src/queue/tests.rs: 0
 unsafe blocks in nvme/src/tests.rs: 0
 unsafe blocks in paging/src/lib.rs: 0
 unsafe blocks in paging/src/tests.rs: 0
@@ -205,6 +211,7 @@ unsafe extern blocks in kernel/src/controllers.rs: 0
 unsafe extern blocks in kernel/src/cpu.rs: 0
 unsafe extern blocks in kernel/src/deliberate.rs: 0
 unsafe extern blocks in kernel/src/device.rs: 0
+unsafe extern blocks in kernel/src/dma.rs: 0
 unsafe extern blocks in kernel/src/ecam.rs: 0
 unsafe extern blocks in kernel/src/entry.rs: 0
 unsafe extern blocks in kernel/src/fault.rs: 0
@@ -228,6 +235,8 @@ unsafe extern blocks in kernel/src/takeover.rs: 0
 unsafe extern blocks in kernel/src/timing.rs: 0
 unsafe extern blocks in kernel/src/vectors.rs: 1
 unsafe extern blocks in nvme/src/lib.rs: 0
+unsafe extern blocks in nvme/src/queue.rs: 0
+unsafe extern blocks in nvme/src/queue/tests.rs: 0
 unsafe extern blocks in nvme/src/tests.rs: 0
 unsafe extern blocks in paging/src/lib.rs: 0
 unsafe extern blocks in paging/src/tests.rs: 0
@@ -284,6 +293,7 @@ unsafe fn declarations in kernel/src/controllers.rs: 11
 unsafe fn declarations in kernel/src/cpu.rs: 3
 unsafe fn declarations in kernel/src/deliberate.rs: 0
 unsafe fn declarations in kernel/src/device.rs: 3
+unsafe fn declarations in kernel/src/dma.rs: 3
 unsafe fn declarations in kernel/src/ecam.rs: 1
 unsafe fn declarations in kernel/src/entry.rs: 0
 unsafe fn declarations in kernel/src/fault.rs: 0
@@ -294,7 +304,7 @@ unsafe fn declarations in kernel/src/lend.rs: 0
 unsafe fn declarations in kernel/src/load.rs: 5
 unsafe fn declarations in kernel/src/main.rs: 0
 unsafe fn declarations in kernel/src/mirror.rs: 0
-unsafe fn declarations in kernel/src/nvme.rs: 0
+unsafe fn declarations in kernel/src/nvme.rs: 3
 unsafe fn declarations in kernel/src/pci.rs: 0
 unsafe fn declarations in kernel/src/physical.rs: 8
 unsafe fn declarations in kernel/src/port.rs: 2
@@ -302,11 +312,13 @@ unsafe fn declarations in kernel/src/proof.rs: 0
 unsafe fn declarations in kernel/src/screen.rs: 0
 unsafe fn declarations in kernel/src/serial.rs: 0
 unsafe fn declarations in kernel/src/space.rs: 0
-unsafe fn declarations in kernel/src/storage.rs: 0
+unsafe fn declarations in kernel/src/storage.rs: 1
 unsafe fn declarations in kernel/src/takeover.rs: 0
 unsafe fn declarations in kernel/src/timing.rs: 0
 unsafe fn declarations in kernel/src/vectors.rs: 1
 unsafe fn declarations in nvme/src/lib.rs: 0
+unsafe fn declarations in nvme/src/queue.rs: 0
+unsafe fn declarations in nvme/src/queue/tests.rs: 0
 unsafe fn declarations in nvme/src/tests.rs: 0
 unsafe fn declarations in paging/src/lib.rs: 0
 unsafe fn declarations in paging/src/tests.rs: 0
@@ -363,6 +375,7 @@ unsafe impls in kernel/src/controllers.rs: 0
 unsafe impls in kernel/src/cpu.rs: 0
 unsafe impls in kernel/src/deliberate.rs: 0
 unsafe impls in kernel/src/device.rs: 0
+unsafe impls in kernel/src/dma.rs: 0
 unsafe impls in kernel/src/ecam.rs: 0
 unsafe impls in kernel/src/entry.rs: 0
 unsafe impls in kernel/src/fault.rs: 0
@@ -386,6 +399,8 @@ unsafe impls in kernel/src/takeover.rs: 1
 unsafe impls in kernel/src/timing.rs: 0
 unsafe impls in kernel/src/vectors.rs: 0
 unsafe impls in nvme/src/lib.rs: 0
+unsafe impls in nvme/src/queue.rs: 0
+unsafe impls in nvme/src/queue/tests.rs: 0
 unsafe impls in nvme/src/tests.rs: 0
 unsafe impls in paging/src/lib.rs: 0
 unsafe impls in paging/src/tests.rs: 0

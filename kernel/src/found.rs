@@ -20,7 +20,7 @@
 // `xtask` tests the decisions; some items only the kernel uses.
 #![cfg_attr(test, allow(dead_code))]
 
-use bismuth_pci::{Bar, Class, Command, Error as ReaderError, Header};
+use bismuth_pci::{Bar, Class, Command, Decoded, Error as ReaderError, Header};
 
 use crate::acpi::Line;
 use crate::pci::{self, Function, Location};
@@ -262,6 +262,14 @@ pub enum ConfigError {
     /// Bus mastering did not turn off: the command register read this
     /// after it was written.
     StillMastering(u16),
+    /// Bus mastering did not turn on, or pin interrupts did not turn off:
+    /// the command register read this after it was written with both.
+    NotMastering(u16),
+    /// The function's first 256 bytes read as no function (vendor ID
+    /// 0xFFFF), or as a header too short to hold a capability list.
+    NoHeader,
+    /// Its capability list was refused by the reader.
+    List(ReaderError),
 }
 
 impl From<DeviceError> for ConfigError {
@@ -492,6 +500,78 @@ pub fn stop_bus_mastering(config: &mut impl Config) -> Result<Mastering, ConfigE
     })
 }
 
+/// Turns bus mastering on (bit 2) and pin interrupts off (Interrupt
+/// Disable, bit 10) in the command register with one write, every other
+/// bit as read and the status half as zeros, and reads it back: refused
+/// with [`ConfigError::NotMastering`] unless both read as written. With
+/// bus mastering on the function may issue memory and I/O requests of its
+/// own (NVM Express 1.4, 2.1.2, "Offset 04h: CMD - Command", BME); with
+/// Interrupt Disable set it may not assert its INTx# pin (the same, ID),
+/// which does nothing to MSI or MSI-X, so the caller checks those are off
+/// first ([`messages`]). Gives the command register as read back.
+pub fn start_bus_mastering(config: &mut impl Config) -> Result<u16, ConfigError> {
+    let wanted = Command::BUS_MASTER | Command::INTERRUPT_DISABLE;
+    let command = config.read(COMMAND)? as u16;
+    config.write(COMMAND, command_dword(command | wanted))?;
+    let now = config.read(COMMAND)? as u16;
+    if now & wanted != wanted {
+        return Err(ConfigError::NotMastering(now));
+    }
+    Ok(now)
+}
+
+/// Whether a function's interrupt messages are on: MSI's enable bit and
+/// MSI-X's, each `None` when its capability is not in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Messages {
+    /// MSI (capability 05h), message control bit 0, of any of them.
+    pub msi: Option<bool>,
+    /// MSI-X (capability 11h), message control bit 15.
+    pub msix: Option<bool>,
+}
+
+impl Messages {
+    /// Whether either is on.
+    pub fn any_on(self) -> bool {
+        self.msi == Some(true) || self.msix == Some(true)
+    }
+}
+
+/// Reads the function's first 256 bytes, a dword at a time (only reads,
+/// none of which changes anything in a function's header or capability
+/// structures), and from its capability list, as the `bismuth-pci` reader
+/// walks it, whether MSI and MSI-X are on (PCI Local Bus Specification
+/// 3.0, "MSI Capability Structure" and "MSI-X Capability and Table
+/// Structure", read here from memory: the enable bits are bit 0 and bit 15
+/// of the message control register). Every capability of each kind
+/// counts: any one enabled is on. Nothing is written.
+pub fn messages(config: &mut impl Config) -> Result<Messages, ConfigError> {
+    let mut bytes = [0u8; 256];
+    for (at, dword) in (0u64..).step_by(4).zip(bytes.chunks_exact_mut(4)) {
+        dword.copy_from_slice(&config.read(at)?.to_le_bytes());
+    }
+    let header = Header::read(&bytes)
+        .ok()
+        .flatten()
+        .ok_or(ConfigError::NoHeader)?;
+    let mut messages = Messages {
+        msi: None,
+        msix: None,
+    };
+    for capability in header.capabilities().map_err(ConfigError::List)? {
+        match capability.decoded {
+            Decoded::Msi(msi) => {
+                messages.msi = Some(messages.msi == Some(true) || msi.enabled);
+            }
+            Decoded::MsiX(msix) => {
+                messages.msix = Some(messages.msix == Some(true) || msix.enabled);
+            }
+            _ => {}
+        }
+    }
+    Ok(messages)
+}
+
 /// Adds what went wrong to `line`.
 pub fn push_reason(line: &mut Line, error: &ConfigError) {
     match *error {
@@ -560,6 +640,28 @@ pub fn push_reason(line: &mut Line, error: &ConfigError) {
         ConfigError::StillMastering(now) => {
             line.push("bus mastering did not turn off: the command register reads ")
                 .push_hex(now.into());
+        }
+        ConfigError::NotMastering(now) => {
+            line.push(
+                "bus mastering did not turn on with pin interrupts off: the command register reads ",
+            )
+            .push_hex(now.into());
+        }
+        ConfigError::NoHeader => {
+            line.push("its configuration space reads as no function");
+        }
+        ConfigError::List(error) => {
+            line.push("its capability list is refused");
+            let at = match error {
+                ReaderError::CapabilityInHeader { offset }
+                | ReaderError::CapabilityPastEnd { offset }
+                | ReaderError::CapabilityTooShort { offset }
+                | ReaderError::CapabilityLoop { offset } => Some(offset),
+                _ => None,
+            };
+            if let Some(at) = at {
+                line.push(" at ").push_hex(at as u64);
+            }
         }
     }
 }
@@ -1382,5 +1484,206 @@ mod tests {
             Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
         );
         assert!(fake.writes().is_empty());
+    }
+
+    #[test]
+    fn bus_mastering_is_turned_on_with_pin_interrupts_off() {
+        // QEMU's controller after the reset: decoding on, bus mastering
+        // off. Bits 2 and 10 set in one write, the status half zero.
+        let mut fake = Fake::new(0x0003, &[]);
+        assert_eq!(start_bus_mastering(&mut fake), Ok(0x0407));
+        assert_eq!(fake.writes(), [(COMMAND_AT, 0x0407)]);
+        // The status bits were not cleared.
+        assert_eq!(fake.command, 0x2010_0407);
+        // Every other bit as it was.
+        let mut fake = Fake::new(0x0142, &[]);
+        assert_eq!(start_bus_mastering(&mut fake), Ok(0x0546));
+        assert_eq!(fake.writes(), [(COMMAND_AT, 0x0546)]);
+        // Either bit that does not take is refused, with what it reads.
+        for (writable, reads) in [(0x0000_0403, 0x0403), (0x0000_0007, 0x0007)] {
+            let mut fake = Fake::new(0x0003, &[]);
+            fake.command_writable = writable;
+            assert_eq!(
+                start_bus_mastering(&mut fake),
+                Err(ConfigError::NotMastering(reads))
+            );
+        }
+        // A refused access is the kernel's own fault.
+        let mut fake = Fake::new(0x0003, &[]);
+        fake.refuse = Some(('w', COMMAND_AT));
+        assert_eq!(
+            start_bus_mastering(&mut fake),
+            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+        );
+        let mut fake = Fake::new(0x0003, &[]);
+        fake.refuse = Some(('r', COMMAND_AT));
+        assert_eq!(
+            start_bus_mastering(&mut fake),
+            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+        );
+        assert!(fake.writes().is_empty());
+    }
+
+    /// A read-only dword of the fake function.
+    fn fixed(value: u32) -> Register {
+        Register {
+            writable: 0,
+            fixed: value,
+            value,
+        }
+    }
+
+    /// QEMU's NVMe controller's header and capabilities as far as
+    /// `messages` reads them (the `bismuth-pci` library's capture): vendor
+    /// 1B36, MSI-X at 0x40 (control 0x0040, off), PCI Express at 0x80,
+    /// power management at 0x60; with `msix` the MSI-X control word given,
+    /// and an MSI capability at 0x70 with `msi` its control word if given.
+    fn controller_space(msix: u16, msi: Option<u16>) -> Fake {
+        let mut fake = Fake::new(0x0003, &[]);
+        let next_after_pm = if msi.is_some() { 0x70 } else { 0x80 };
+        for (at, value) in [
+            (0x00, 0x0010_1B36),
+            (0x08, 0x0108_0202),
+            (0x34, 0x0000_0040),
+            (0x40, u32::from(msix) << 16 | 0x60 << 8 | 0x11),
+            (0x44, 0x0000_2000),
+            (0x48, 0x0000_3000),
+            (0x60, next_after_pm << 8 | 0x01),
+            (0x80, 0x0092_0010),
+        ] {
+            fake.registers.insert(at, fixed(value));
+        }
+        if let Some(control) = msi {
+            fake.registers
+                .insert(0x70, fixed(u32::from(control) << 16 | 0x80 << 8 | 0x05));
+        }
+        fake
+    }
+
+    #[test]
+    fn the_interrupt_messages_are_read_from_the_capability_list() {
+        let mut fake = controller_space(0x0040, None);
+        assert_eq!(
+            messages(&mut fake),
+            Ok(Messages {
+                msi: None,
+                msix: Some(false)
+            })
+        );
+        assert!(!messages(&mut fake).unwrap().any_on());
+        // Every dword of the 256 bytes read, in order, and nothing written.
+        let reads: Vec<u64> = fake.log.iter().map(|&(_, at, _)| at).collect();
+        assert_eq!(reads[..64], (0..64).map(|i| i * 4).collect::<Vec<_>>()[..]);
+        assert!(fake.writes().is_empty());
+        // MSI-X on (bit 15), with the function mask too.
+        let mut fake = controller_space(0xC040, None);
+        let read = messages(&mut fake).unwrap();
+        assert_eq!(read.msix, Some(true));
+        assert!(read.any_on());
+        // MSI present and off, or on (bit 0).
+        let mut fake = controller_space(0x0040, Some(0x0080));
+        assert_eq!(
+            messages(&mut fake),
+            Ok(Messages {
+                msi: Some(false),
+                msix: Some(false)
+            })
+        );
+        let mut fake = controller_space(0x0040, Some(0x0081));
+        let read = messages(&mut fake).unwrap();
+        assert_eq!(read.msi, Some(true));
+        assert!(read.any_on());
+        // No capability list at all (status bit 4 clear): neither.
+        let mut fake = controller_space(0xC040, None);
+        fake.command = 0x0000_0003;
+        assert_eq!(
+            messages(&mut fake),
+            Ok(Messages {
+                msi: None,
+                msix: None
+            })
+        );
+        // A second capability of each kind counts as well as the first: an
+        // MSI-X at 0xB0 after the one at 0x40, and an MSI at 0xC0 after the
+        // one at 0x70, each on while the first is off; and each the other
+        // way round.
+        for (second_msix, second_msi, msix, msi) in [
+            (0x8040u16, 0x0080u16, true, false),
+            (0x0040, 0x0081, false, true),
+            (0x0040, 0x0080, false, false),
+        ] {
+            let mut fake = controller_space(0x0040, Some(0x0080));
+            fake.registers.insert(0x80, fixed(0x0092_0010 | 0xB0 << 8));
+            fake.registers
+                .insert(0xB0, fixed(u32::from(second_msix) << 16 | 0xC0 << 8 | 0x11));
+            fake.registers
+                .insert(0xC0, fixed(u32::from(second_msi) << 16 | 0x05));
+            let read = messages(&mut fake).unwrap();
+            assert_eq!(
+                (read.msix, read.msi),
+                (Some(msix), Some(msi)),
+                "{second_msix:#x} {second_msi:#x}"
+            );
+            assert_eq!(read.any_on(), msix || msi);
+            // The first on and the second off is still on.
+            let mut fake = controller_space(0x8040, Some(0x0081));
+            fake.registers.insert(0x80, fixed(0x0092_0010 | 0xB0 << 8));
+            fake.registers
+                .insert(0xB0, fixed(0x0040 << 16 | 0xC0 << 8 | 0x11));
+            fake.registers.insert(0xC0, fixed(0x0080 << 16 | 0x05));
+            let read = messages(&mut fake).unwrap();
+            assert_eq!((read.msix, read.msi), (Some(true), Some(true)));
+        }
+        // A list that loops is refused.
+        let mut fake = controller_space(0x0040, None);
+        fake.registers.insert(0x80, fixed(0x0092_4010));
+        assert_eq!(
+            messages(&mut fake),
+            Err(ConfigError::List(ReaderError::CapabilityLoop {
+                offset: 0x40
+            }))
+        );
+        // No function there.
+        let mut fake = controller_space(0x0040, None);
+        fake.registers.insert(0x00, fixed(0xFFFF_FFFF));
+        assert_eq!(messages(&mut fake), Err(ConfigError::NoHeader));
+        // A refused read.
+        let mut fake = controller_space(0x0040, None);
+        fake.refuse = Some(('r', 0x44));
+        assert_eq!(
+            messages(&mut fake),
+            Err(ConfigError::Access(DeviceError::Register(0x44)))
+        );
+    }
+
+    #[test]
+    fn the_new_reasons_in_words() {
+        for (error, text) in [
+            (
+                ConfigError::NotMastering(0x0003),
+                "bus mastering did not turn on with pin interrupts off: the command register \
+                 reads 0x3",
+            ),
+            (
+                ConfigError::NoHeader,
+                "its configuration space reads as no function",
+            ),
+            (
+                ConfigError::List(ReaderError::CapabilityLoop { offset: 0x40 }),
+                "its capability list is refused at 0x40",
+            ),
+            (
+                ConfigError::List(ReaderError::CapabilityTooShort { offset: 0xFC }),
+                "its capability list is refused at 0xfc",
+            ),
+            (
+                ConfigError::List(ReaderError::UnknownLayout),
+                "its capability list is refused",
+            ),
+        ] {
+            let mut line = Line::new("");
+            push_reason(&mut line, &error);
+            assert_eq!(line.as_str(), text);
+        }
     }
 }
