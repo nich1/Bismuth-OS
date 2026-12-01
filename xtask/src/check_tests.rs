@@ -379,34 +379,38 @@ fn the_map_rule_is_the_feature_map_check() {
 
 #[test]
 fn each_rule_is_bound_to_the_function_it_must_run() {
+    assert_rule_bindings(RULES);
+}
+
+fn assert_rule_bindings(rules: Rules) {
     use crate::{boot_scenarios, check_kernel, check_reproducible, check_snapshot, look_for_qemu};
     use std::ptr::fn_addr_eq;
     // Compared by address, so the slow ones need not run. A function
     // with another body, a closure among them, has another address.
     let problems: Vec<&str> = [
-        ("map", fn_addr_eq(RULES.map, check_map as fn() -> _)),
+        ("map", fn_addr_eq(rules.map, check_map as fn() -> _)),
         (
             "footprint",
-            fn_addr_eq(RULES.footprint, check_snapshot as fn() -> _),
+            fn_addr_eq(rules.footprint, check_snapshot as fn() -> _),
         ),
         (
             "kernel file",
-            fn_addr_eq(RULES.kernel_file, check_kernel as fn() -> _),
+            fn_addr_eq(rules.kernel_file, check_kernel as fn() -> _),
         ),
         (
             "reproducible kernel file",
             fn_addr_eq(
-                RULES.reproducible_kernel_file,
+                rules.reproducible_kernel_file,
                 check_reproducible as fn() -> _,
             ),
         ),
         (
             "look for QEMU",
-            fn_addr_eq(RULES.look_for_qemu, look_for_qemu as fn() -> _),
+            fn_addr_eq(rules.look_for_qemu, look_for_qemu as fn() -> _),
         ),
         (
             "boot test",
-            fn_addr_eq(RULES.boot_test, boot_scenarios as fn(bool) -> _),
+            fn_addr_eq(rules.boot_test, boot_scenarios as fn(bool) -> _),
         ),
     ]
     .into_iter()
@@ -415,7 +419,7 @@ fn each_rule_is_bound_to_the_function_it_must_run() {
     .collect();
     assert!(
         problems.is_empty(),
-        "RULES runs other code for {problems:?}"
+        "rules runs other code for {problems:?}"
     );
 }
 
@@ -819,4 +823,249 @@ fn check_installs_the_panic_hook_and_waits_for_its_live_child() {
         Some("check FAILED at waiting child panic"),
         "{stdout}\n{stderr}"
     );
+}
+
+type RunnableInterceptor = Box<dyn Fn(&'static str, &Action, Rules) -> Runnable<'static>>;
+thread_local! {
+    static RUNNABLE_INTERCEPTOR: RefCell<Option<RunnableInterceptor>> = const { RefCell::new(None) };
+}
+
+pub(super) fn intercept_runnable(
+    name: &'static str,
+    action: &Action,
+    rules: Rules,
+) -> Option<Runnable<'static>> {
+    RUNNABLE_INTERCEPTOR.with(|interceptor| {
+        interceptor
+            .borrow()
+            .as_ref()
+            .map(|intercept| intercept(name, action, rules))
+    })
+}
+
+/// Written apart from check_steps: holds the names, actions and their total order.
+/// plan_problems also holds this list to workspace membership and argument shapes.
+fn expected_dispatch_steps() -> Vec<Step> {
+    let mut steps = vec![
+        ("map", Action::Own(Rule::Map)),
+        ("format", Action::Cargo(vec!["fmt", "--all", "--check"])),
+    ];
+    for (test, lint, package) in [
+        ("unit tests (xtask)", "lints (xtask)", "xtask"),
+        ("unit tests (acpi)", "lints (acpi)", "bismuth-acpi"),
+        ("unit tests (apic)", "lints (apic)", "bismuth-apic"),
+        (
+            "unit tests (descriptors)",
+            "lints (descriptors)",
+            "bismuth-descriptors",
+        ),
+        ("unit tests (display)", "lints (display)", "bismuth-display"),
+        ("unit tests (elf)", "lints (elf)", "bismuth-elf"),
+        ("unit tests (frames)", "lints (frames)", "bismuth-frames"),
+        ("unit tests (gpt)", "lints (gpt)", "bismuth-gpt"),
+        ("unit tests (handoff)", "lints (handoff)", "bismuth-handoff"),
+        ("unit tests (nvme)", "lints (nvme)", "bismuth-nvme"),
+        ("unit tests (paging)", "lints (paging)", "bismuth-paging"),
+        ("unit tests (pci)", "lints (pci)", "bismuth-pci"),
+        ("unit tests (timers)", "lints (timers)", "bismuth-timers"),
+    ] {
+        steps.push((test, Action::Cargo(vec!["test", "--package", package])));
+        steps.push((
+            lint,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+    }
+    for (plain, featured, package, target) in [
+        (
+            "lints (kernel)",
+            "lints (kernel, qemu-exit)",
+            "bismuth-kernel",
+            "x86_64-unknown-none",
+        ),
+        (
+            "lints (boot)",
+            "lints (boot, qemu-exit)",
+            "bismuth-boot",
+            "x86_64-unknown-uefi",
+        ),
+    ] {
+        steps.push((
+            plain,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--target",
+                target,
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+        steps.push((
+            featured,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--target",
+                target,
+                "--features",
+                "qemu-exit",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+    }
+    steps.extend([
+        ("footprint", Action::Own(Rule::Footprint)),
+        ("kernel file", Action::Own(Rule::KernelFile)),
+        (
+            "reproducible kernel file",
+            Action::Own(Rule::ReproducibleKernelFile),
+        ),
+        ("boot test", Action::Own(Rule::BootTest)),
+    ]);
+    steps
+}
+
+#[test]
+#[ignore = "subprocess helper for check's real plan conversion"]
+fn check_dispatch_helper() {
+    use std::rc::Rc;
+
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_DISPATCH_HELPER").as_deref(),
+        Ok("run")
+    );
+    println!("\nBISMUTH_CHECK_DISPATCH_HELPER_REACHED_140");
+    let expected = expected_dispatch_steps();
+    assert_eq!(
+        plan_problems(&expected, &workspace_packages()),
+        Vec::<String>::new()
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&events);
+    RUNNABLE_INTERCEPTOR.with(|interceptor| {
+        *interceptor.borrow_mut() = Some(Box::new(move |name, action, rules| {
+            assert_rule_bindings(rules);
+            let step = (name, action.clone());
+            observed.borrow_mut().push(("construct", step.clone()));
+            let observed = Rc::clone(&observed);
+            (
+                name,
+                Box::new(move || {
+                    observed.borrow_mut().push(("execute", step));
+                    Ok(String::new())
+                }),
+            )
+        }));
+    });
+    // Never execute this probe. If interception is missing, stop before check
+    // can launch recursive cargo/build/QEMU work. No replacement plan is used.
+    drop(runnable(
+        "interception probe",
+        Action::Own(Rule::Map),
+        RULES,
+    ));
+    assert_eq!(
+        *events.borrow(),
+        [("construct", ("interception probe", Action::Own(Rule::Map)))]
+    );
+    events.borrow_mut().clear();
+    crate::check().expect("the intercepted real plan passes");
+    let wanted: Vec<_> = ["construct", "execute"]
+        .into_iter()
+        .flat_map(|phase| expected.iter().cloned().map(move |step| (phase, step)))
+        .collect();
+    let events = events.borrow();
+    assert_eq!(
+        events.len(),
+        wanted.len(),
+        "construction and execution count"
+    );
+    for (at, (actual, expected)) in events.iter().zip(&wanted).enumerate() {
+        assert_eq!(actual, expected, "construction and execution event {at}");
+    }
+    println!("BISMUTH_CHECK_DISPATCH_PROVED_140");
+}
+
+#[test]
+fn check_converts_and_executes_its_real_plan_with_real_rules() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = CheckHelper(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "check_tests::check_dispatch_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_CHECK_DISPATCH_HELPER", "run")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("dispatch helper starts"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .expect("dispatch helper can be waited for")
+        {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "dispatch helper timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_DISPATCH_HELPER_REACHED_140"),
+        "{stdout}"
+    );
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_DISPATCH_PROVED_140"),
+        "{stdout}"
+    );
+    let reports: Vec<_> = lines
+        .into_iter()
+        .filter(|line| line.starts_with("check"))
+        .collect();
+    let mut expected: Vec<_> = expected_dispatch_steps()
+        .iter()
+        .map(|(name, _)| format!("check: {name}: ok"))
+        .collect();
+    expected.push("check passed".into());
+    assert_eq!(reports, expected, "{stdout}");
 }

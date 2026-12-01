@@ -567,9 +567,22 @@ a controlled missing-QEMU boot step. It checks the real environment read,
 forwarding, output and exit status for absent, empty and `0` values (exit
 3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
 and panic hook change; installed QEMU is untouched. This does not test real
-QEMU discovery, actual rule-table dispatch, or boot child registration.
-The line making each step runnable with the real rule table remains
-unguarded: a different table there would pass.
+QEMU discovery or boot child registration.
+
+A separate bounded subprocess calls actual `check()` with its real plan
+and conversion. A test-only, thread-local interception at `runnable` checks
+all six function bindings of the table actually passed and records each
+name and action. It returns harmless work that records execution separately.
+An independently written ordered plan is held to the existing workspace
+and argument-shape checks; both observed phases must match that plan, and
+the parent checks every report and the success verdict. A probe proves the
+interception is present before entering `check`, without running the probe's
+work, so removing it fails before recursive cargo/build/QEMU work can start.
+The exact ignored helper runs with one test thread, entry and completion
+markers, and a ten-second bound. This covers conversion and execution order,
+omitted work and substituted rule bindings, not actual rule bodies, CLI
+matching, external processes, or arbitrary faults that selectively bypass
+interception after the probe.
 
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object

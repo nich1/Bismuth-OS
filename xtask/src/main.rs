@@ -3637,6 +3637,10 @@ type Runnable<'a> = (&'static str, Box<dyn FnOnce() -> Outcome + 'a>);
 
 /// The step `name`, which runs `action`, ready to run with `rules`.
 fn runnable(name: &'static str, action: Action, rules: Rules) -> Runnable<'static> {
+    #[cfg(test)]
+    if let Some(run) = check_tests::intercept_runnable(name, &action, rules) {
+        return run;
+    }
     let run: Box<dyn FnOnce() -> Outcome> = match action {
         Action::Cargo(args) => Box::new(move || {
             let what = format!("cargo {}", args.join(" "));
