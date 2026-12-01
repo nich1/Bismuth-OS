@@ -63,6 +63,10 @@ mod kernel_fault;
 #[cfg(test)]
 #[path = "../../kernel/src/physical.rs"]
 mod kernel_physical;
+// The real DMA lender runs against owned host backing in physical tests.
+#[cfg(test)]
+#[path = "../../kernel/src/dma.rs"]
+mod kernel_dma;
 #[cfg(test)]
 #[path = "../../kernel/src/proof.rs"]
 mod kernel_proof;

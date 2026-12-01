@@ -142,7 +142,7 @@ unsafe blocks in kernel/src/main.rs: 21
 unsafe blocks in kernel/src/mirror.rs: 4
 unsafe blocks in kernel/src/nvme.rs: 1
 unsafe blocks in kernel/src/pci.rs: 0
-unsafe blocks in kernel/src/physical.rs: 13
+unsafe blocks in kernel/src/physical.rs: 15
 unsafe blocks in kernel/src/port.rs: 3
 unsafe blocks in kernel/src/proof.rs: 0
 unsafe blocks in kernel/src/screen.rs: 0

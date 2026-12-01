@@ -22,7 +22,7 @@
 //! lends only memory the hand-off lists as usable, held to the regions by
 //! [`not_usable`] first, which is tested here too.
 
-// `xtask` tests only the arithmetic; the reads and writes run in the kernel.
+// Host tests cover arithmetic and the DMA lender on owned backing memory.
 #![cfg_attr(test, allow(dead_code))]
 
 use bismuth_handoff::{Kind, PhysicalMap, Region};
@@ -409,6 +409,57 @@ mod tests {
 
     fn map(reach: u64) -> Physical {
         Physical::new(PhysicalMap { base: BASE, reach }).expect("a valid map")
+    }
+
+    #[test]
+    fn device_frame_lend_clears_every_byte_of_a_dirty_frame() {
+        use crate::kernel_dma::DeviceFrame;
+
+        // A stable, page-aligned allocation replaces one physical frame.
+        // Every byte starts nonzero, including the tail beyond the first
+        // completion entry a device might overwrite.
+        #[repr(align(4096))]
+        struct Backing([u8; 4096]);
+        let mut backing = Box::new(Backing([0xA5; 4096]));
+        let host = backing.0.as_mut_ptr() as u64;
+        let address = 0x10_0000u64;
+        let base = host.checked_sub(address).unwrap();
+        let reach = address.checked_add(4096).unwrap();
+        assert_eq!(base.checked_add(reach), host.checked_add(4096));
+        // Only this test bypasses the hardware map's high-half rules.
+        // The sole usable region maps exactly to the owned allocation.
+        let physical = Physical {
+            map: PhysicalMap { base, reach },
+        };
+        let regions = [region(address, 1, Kind::Usable)];
+        let mut bitmap = [0u64; 2];
+        let mut tracker = bismuth_frames::Tracker::new(&mut bitmap, address, 1).unwrap();
+        tracker.add_usable(address, 1).unwrap();
+        let mut frames = Frames::wrap(tracker);
+        let frame = frames.allocate().unwrap();
+        assert_eq!(frame.address(), address);
+        assert!(frames.allocate().is_none());
+        {
+            // SAFETY: owned, aligned backing replaces the proved hardware
+            // map: base + address names its 4096 writable bytes, and the
+            // only usable region describes exactly those bytes. The real
+            // tracker handed out this frame's sole token. No backing
+            // reference is used while lent, no device has the address and
+            // no other reader or writer exists. The allocation stays alive
+            // until both the DeviceFrame and its settled view are gone.
+            let lent = unsafe { DeviceFrame::lend(&physical, regions.into_iter(), frame) }
+                .expect("the real lender accepts the owned frame");
+            assert_eq!(lent.physical(), address);
+            // SAFETY: no device exists and nothing writes the backing;
+            // the view ends before the lender and allocation are dropped.
+            let bytes = unsafe { lent.settled() };
+            assert_eq!(bytes.len(), 4096);
+            for (offset, byte) in bytes.iter().enumerate() {
+                assert_eq!(*byte, 0, "uncleared byte at offset {offset}");
+            }
+        }
+        // Keep the allocation alive through the entire lending scope.
+        drop(backing);
     }
 
     #[test]
