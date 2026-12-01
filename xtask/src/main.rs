@@ -47,6 +47,19 @@ mod handoff;
 #[cfg(test)]
 #[path = "../../boot/src/display.rs"]
 mod display;
+// The console GOP tests supply their own firmware table. Other boot functions,
+// public re-exports and the boot-only qemu-exit feature are unused on the host.
+#[cfg(test)]
+use boot_report as report;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../boot/src/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[allow(dead_code, unused_imports, unexpected_cfgs)]
+#[path = "../../boot/src/uefi.rs"]
+mod uefi;
+
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
