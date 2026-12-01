@@ -3227,6 +3227,13 @@ nothing can wait on it for ever. A fault inside the console code leaves
 the flag taken for good: the screen stays as it was, and every later
 line, the fault's report among them, goes to the serial port only.
 
+The host test in `kernel/src/mirror.rs`, compiled through `xtask`, follows
+the actual static from Early to Off in one sequence. It checks split-line
+collection and replay, release after normal calls, refusal with the flag
+already held and no borrow alive, successful later text, and no collection
+after Off. It does not deliver interrupts or faults or test multicore
+ordering, serial-before-screen integration or Shown rendering.
+
 **A fault report.** Interrupt handlers do print: every vector's stub
 calls `vectors::report`, so the non-maskable interrupt and the machine
 check, which can arrive at any moment even with interrupts off, print a
