@@ -569,20 +569,26 @@ forwarding, output and exit status for absent, empty and `0` values (exit
 and panic hook change; installed QEMU is untouched. This does not test real
 QEMU discovery or boot child registration.
 
-A separate bounded subprocess calls actual `check()` with its real plan
-and conversion. A test-only, thread-local interception at `runnable` checks
-all six function bindings of the table actually passed and records each
-name and action. It returns harmless work that records execution separately.
-An independently written ordered plan is held to the existing workspace
-and argument-shape checks; both observed phases must match that plan, and
-the parent checks every report and the success verdict. A probe proves the
-interception is present before entering `check`, without running the probe's
-work, so removing it fails before recursive cargo/build/QEMU work can start.
-The exact ignored helper runs with one test thread, entry and completion
-markers, and a ten-second bound. This covers conversion and execution order,
-omitted work and substituted rule bindings, not actual rule bodies, CLI
-matching, external processes, or arbitrary faults that selectively bypass
-interception after the probe.
+A separate subprocess calls actual `check()` with its real plan. At the
+entry to `runnable`, a replacement used only by this test thread records
+each step's name and action and checks the addresses of all six supplied
+rule functions. It returns work that only records when it runs and reports
+success, before `runnable` reaches its normal action-to-work conversion.
+The recorded calls and executions must match a separately specified ordered
+plan, which is also checked against the workspace and allowed command
+arguments. The parent checks every report and the success verdict.
+
+Before entering `check`, the helper calls `runnable` once and discards the
+returned work. The recorded call must show that the replacement is active;
+removing it therefore fails before recursive cargo, build or QEMU work can
+start. The parent runs only this helper, which is excluded from ordinary
+test runs, with one test thread and a ten-second limit. It requires separate
+entry and completion lines. This checks the plan and rule functions passed
+to `runnable`, and the order and completeness of executing its returned
+replacements. It does not exercise `runnable`'s normal conversion body,
+the actual rule bodies, command-line command selection, or the external
+programs those steps would start. The initial probe cannot prevent a fault
+that bypasses the replacement selectively after the probe.
 
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
