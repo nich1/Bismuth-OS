@@ -4220,13 +4220,24 @@ fn paths_in_table_rows(text: &str) -> Vec<&str> {
 /// accepts.
 fn code_span_paths(text: &str, keep: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut paths = Vec::new();
-    let mut in_fence = false;
+    let mut fence = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let end = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if end >= length && trimmed[end..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence || !keep(line) {
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                fence = Some((marker, length));
+                continue;
+            }
+        }
+        if !keep(line) {
             continue;
         }
         // Splitting on backticks puts the code spans at the odd positions.
@@ -6844,6 +6855,104 @@ LEFT u=42
     fn ignores_fenced_code_blocks() {
         let text = "```sh\ncat `not/a/path`\n```\nBut `docs/boot.md` counts.";
         assert_eq!(paths_in_markdown(text), ["docs/boot.md"]);
+    }
+
+    #[test]
+    fn map_fences_hide_paths_and_required_rows() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, closing) in [
+            ("```", "```"),
+            ("~~~sh", "~~~"),
+            ("````text", "`````"),
+            ("~~~~~text", "~~~~~~ \t"),
+            (" \t  ~~~text", "\t ~~~\t"),
+        ] {
+            let map = format!("{opening}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Err(
+                    "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                     of the part it belongs to"
+                        .to_string()
+                ),
+                "{opening:?}"
+            );
+            assert!(paths_in_markdown(&map).is_empty());
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(map_problems(&map, |_| true, &files), Ok(1), "{opening:?}");
+        }
+    }
+
+    #[test]
+    fn map_fences_require_a_matching_long_enough_bare_closer() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, false_closer, closing) in [
+            ("````", "```", "````"),
+            ("~~~~", "~~~", "~~~~"),
+            ("```", "~~~", "```"),
+            ("~~~", "```", "~~~"),
+            ("```", "```text", "```"),
+            ("~~~", "~~~~ text", "~~~"),
+            ("```", "``` \ttext", "```"),
+            ("~~~~", "~~~`", "~~~~"),
+        ] {
+            let map = format!("{opening}\n{false_closer}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert!(paths_in_markdown(&map).is_empty(), "{false_closer:?}");
+            assert!(
+                map_problems(&map, |_| true, &files).is_err(),
+                "{false_closer:?}"
+            );
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Ok(1),
+                "{false_closer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_fences_repeat_with_independent_markers_and_lengths() {
+        let map = "| Before | `tools/before.sh` |\n\
+                   ~~~~text\n| Example | `fake/one` |\n~~~~\n\
+                   | Between | `tools/between.sh` |\n\
+                   ```text\n| Example | `fake/two` |\n```\n\
+                   | After | `tools/after.sh` |";
+        assert_eq!(
+            paths_in_markdown(map),
+            ["tools/before.sh", "tools/between.sh", "tools/after.sh"]
+        );
+        let files = ["tools/before.sh", "tools/between.sh", "tools/after.sh"].map(str::to_string);
+        assert_eq!(
+            map_problems(map, |path| !path.starts_with("fake/"), &files),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn map_fences_hide_unclosed_content_through_eof() {
+        assert!(paths_in_markdown("").is_empty());
+        for opening in ["```", "~~~", "```` info", "~~~~ info"] {
+            let map = format!("`docs/real.md`\n{opening}\n`fake/path`\n| A | `tools/a.sh` |");
+            assert_eq!(paths_in_markdown(&map), ["docs/real.md"], "{opening:?}");
+            assert!(map_problems(&map, |_| true, &["tools/a.sh".to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn map_fences_need_at_least_three_markers_at_the_start() {
+        for text in [
+            "~\n`docs/real.md`",
+            "~~\n`docs/real.md`",
+            "`\n`docs/real.md`",
+            "``\n`docs/real.md`",
+            "text ~~~\n`docs/real.md`",
+            "text ```\n`docs/real.md`",
+            "~~ `docs/real.md`",
+            "   | Real | `docs/real.md` |",
+        ] {
+            assert_eq!(paths_in_markdown(text), ["docs/real.md"], "{text:?}");
+        }
     }
 
     #[test]
