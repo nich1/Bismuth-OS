@@ -9,6 +9,26 @@ Read these first, in this order:
 3. [docs/workflow.md](docs/workflow.md): the path a task takes.
 4. [docs/testing.md](docs/testing.md): how changes are verified.
 
+## Whatever tool you are
+
+The roles in `.claude/agents/` and the procedures in
+`.claude/skills/<name>/SKILL.md` are plain text and hold for any agent, not
+only the tool that loads them by itself. If yours does not, read the file for
+your role before you start, and the procedure for the step you are on:
+`task` to take an issue, `verify` before a pull request, `open-pr` to open
+one, `handoff` when you stop part way, `papercut` when something gets in
+your way.
+
+## Finding work
+
+The backlog is the open issues (`cargo xtask issue-list`). An issue's
+comments list what earlier changes left. Take one item, not the whole issue,
+and say which on the issue before you start. Look at the open pull requests
+first and stay out of the files one is changing. Your work ends at a draft
+pull request. An agent that did not write the change verifies it
+(`.claude/agents/verifier.md`) before it is marked ready, and the owner
+merges.
+
 ## Commands
 
 | Command | What it does |
