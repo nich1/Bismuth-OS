@@ -585,7 +585,15 @@ fn boot_test_installs_the_child_cleanup_hook() {
     use std::time::{Duration, Instant};
 
     let mut helper = Command::new(std::env::current_exe().expect("this test program"))
-        .args(["--ignored", "--exact", BOOT_PANIC_HELPER, "--nocapture"])
+        // Exercise libtest's single-thread reporting, which prefixes the output
+        // with the helper name before the helper itself prints anything.
+        .args([
+            "--ignored",
+            "--exact",
+            BOOT_PANIC_HELPER,
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .expect("helper starts");
@@ -660,5 +668,6 @@ fn helper_for_boot_test_panic() {
         cleared,
         "test() did not clean up its live child before fallback cleanup"
     );
-    println!("{BOOT_PANIC_DONE}");
+    // Start a new line even when libtest has just printed the helper name.
+    println!("\n{BOOT_PANIC_DONE}");
 }
