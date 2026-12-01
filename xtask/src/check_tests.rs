@@ -692,3 +692,131 @@ fn check_forwards_the_real_qemu_environment() {
         assert!(!lines.contains(&"check passed"), "{value:?}: {stdout}");
     }
 }
+
+// The observer only reads waited statuses; it never performs cleanup or panics.
+type PanicCleanupObserver = Box<dyn Fn(&[(u32, std::io::Result<std::process::ExitStatus>)])>;
+thread_local! {
+    pub(super) static PANIC_CLEANUP_OBSERVER: RefCell<Option<PanicCleanupObserver>> =
+        const { RefCell::new(None) };
+}
+
+#[test]
+#[ignore = "subprocess helper for check's installed panic hook"]
+fn check_panic_helper() {
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_PANIC_HELPER").as_deref(),
+        Ok("run")
+    );
+    crate::CHECK_STEPS_OVERRIDE.with(|steps| {
+        *steps.borrow_mut() = Some(vec![
+            ("before panic", Box::new(|| Ok(String::new()))),
+            (
+                "waiting child panic",
+                Box::new(|| {
+                    let (id, _) = crate::CHILDREN
+                        .spawn(&mut waiting_child())
+                        .expect("git starts");
+                    assert!(
+                        matches!(crate::CHILDREN.try_wait(id), Ok(None)),
+                        "the exact child is live"
+                    );
+                    PANIC_CLEANUP_OBSERVER.with(|observer| {
+                        *observer.borrow_mut() = Some(Box::new(move |stopped| {
+                            if stopped.iter().any(|(stopped_id, status)| {
+                                *stopped_id == id
+                                    && status.as_ref().is_ok_and(|status| !status.success())
+                            }) {
+                                // Ignore output errors: a hook observer must not panic.
+                                use std::io::Write;
+                                let _ = writeln!(
+                                    std::io::stdout().lock(),
+                                    "BISMUTH_CHECK_PANIC_KILLED_132"
+                                );
+                            }
+                        }));
+                    });
+                    panic!("controlled waiting child panic");
+                }),
+            ),
+        ]);
+    });
+    println!("\nBISMUTH_CHECK_PANIC_HELPER_REACHED_132");
+    crate::check().expect("check returns only on success");
+    panic!("check unexpectedly returned");
+}
+
+#[test]
+fn check_installs_the_panic_hook_and_waits_for_its_live_child() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::check_panic_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_CHECK_PANIC_HELPER", "run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Killing the helper also closes git's input if a broken hook leaves it
+    // waiting. That fallback is not the waited unsuccessful status proved above.
+    let mut child = CheckHelper(command.spawn().expect("panic helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("panic helper can be waited for") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "panic helper timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stdout}\n{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_PANIC_HELPER_REACHED_132"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_PANIC_KILLED_132"),
+        "no waited killed-child proof: {stdout}\n{stderr}"
+    );
+    let proof_and_report: Vec<_> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("check") || *line == "BISMUTH_CHECK_PANIC_KILLED_132")
+        .collect();
+    assert_eq!(
+        proof_and_report,
+        [
+            "check: before panic: ok",
+            "BISMUTH_CHECK_PANIC_KILLED_132",
+            "check: waiting child panic: FAILED: panicked: controlled waiting child panic",
+            "check FAILED at waiting child panic",
+        ],
+        "{stdout}\n{stderr}"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("check FAILED at waiting child panic"),
+        "{stdout}\n{stderr}"
+    );
+}
