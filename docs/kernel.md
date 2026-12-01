@@ -3228,7 +3228,7 @@ the flag taken for good: the screen stays as it was, and every later
 line, the fault's report among them, goes to the serial port only.
 
 The host test in `kernel/src/mirror.rs`, compiled through `xtask`, follows
-the actual static from Early to Off in one sequence. It checks split-line
+the actual static from Early (keeping text until the screen is ready) to Off (no screen) in one sequence. It checks split-line
 collection and replay, release after normal calls, refusal with the flag
 already held and no borrow alive, successful later text, and no collection
 after Off. It does not deliver interrupts or faults or test multicore

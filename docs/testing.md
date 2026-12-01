@@ -174,8 +174,8 @@ value seen is shown.
 ## The screen
 
 The host regression `cargo test -p xtask kernel_mirror` compiles the
-actual mirror module with only its hardware setup excluded. One test
-uses its existing static from Early through Off: split pieces become
+actual mirror module with screen setup and the transition to Shown excluded. One test
+uses its existing static from Early (keeping text until the screen is ready) through Off (no screen): split pieces become
 complete early lines, replay preserves them, normal calls release the
 flag, text arriving with the flag held is neither collected nor
 dispatched, a later line succeeds, and Off stops collection. The held
