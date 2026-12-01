@@ -1387,16 +1387,19 @@ tested through `xtask`. In order:
    **The return path's own test.** Then, interrupts still off, the kernel
    loads every general register but `rsp` with a known value in one
    `asm!` block (saving and restoring `rbx` and `rbp` itself, which cannot
-   be operands), sets every arithmetic flag, raises `int 255`, and
+   be operands), sets DF and every arithmetic flag, raises `int 255`, and
    requires every register, the stack pointer and the flags back as they
    were, the spurious count one higher, and the handler's count of ends
    of interrupt unchanged: the spurious vector must send none
    (`vectors::check_return_path`). The path gives the registers it saved
    a pattern before restoring them, so a register it stopped saving comes
-   back wrong whatever the handler happened to leave in it. No test sets
-   the direction flag before an interrupt, so removing the path's `cld`
-   would not be noticed by any test. The same test
-   runs again across a real tick once the ticks are counted ("The ticks"
+   back wrong whatever the handler happened to leave in it. DF is set only
+   inside assembly. The returning path captures the live flags immediately
+   after its production `cld`; if DF is still set, it poisons saved `rax`
+   and clears DF before calling Rust, so the register comparison reports
+   the failure without breaking Rust's entry contract. The probe captures
+   the flags restored by `iretq` before clearing DF to return to Rust.
+   The same test runs again across a real tick once the ticks are counted ("The ticks"
    below). Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
    timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2
    returned=1`.
@@ -1625,7 +1628,7 @@ condition saw, never read again after it, so a tick that lands just after
 can neither add an eleventh nor move the start by a period. Then, with
 the ticks counted, it waits with `hlt` for one more tick with every
 general register holding a known value, as the `int 255` test does, and
-requires them, the stack pointer and the arithmetic flags back
+requires them, the stack pointer, DF and the arithmetic flags back
 (`vectors::check_tick_return`). Then it turns interrupts off, masks the
 timer and stops it, whatever happened, before it reports anything.
 
@@ -1793,7 +1796,12 @@ stubs (`kernel/src/vectors.rs`) push their vector and jump to one path,
 2. passes the vector in `rdi`, keeps the stack pointer in `rbp`, aligns
    the stack down to 16 bytes so the call leaves it 8 below a 16-byte
    boundary at the function's entry, as the convention requires, and
-   clears the direction flag, which the convention requires clear;
+   clears the direction flag, which the convention requires clear. It
+   captures the flags immediately after `cld` and tests DF (bit 10). If
+   still set, it writes all ones to saved `rax`, 72 bytes above `rbp`
+   (nine saved words above saved `rbp`), so the probe fails, and clears
+   DF before the Rust call. This fallback makes removal of the original
+   `cld` observable without ever calling Rust with DF set;
 3. calls `vectors::interrupt`, which counts the tick in an atomic static
    and writes 0 to the end-of-interrupt register (SDM vol. 3A,
    "End-of-Interrupt (EOI)"), or for the spurious vector counts it and
