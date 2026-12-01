@@ -772,3 +772,87 @@ fn random_operations_match_the_model() {
         assert!(count >= 300, "{name}: {outcomes:?}");
     }
 }
+
+#[test]
+fn adding_visits_each_touched_word_pair_twice() {
+    for (first, pages) in [(0, 6400), (1, 6398), (63, 2), (64, 64), (65, 1)] {
+        let mut words = bitmap(6400);
+        let mut tracker = Tracker::new(&mut words, BASE, 6400).unwrap();
+        tracker.add_usable(at(first), pages).unwrap();
+        let groups = (first + pages - 1) / 64 - first / 64 + 1;
+        assert_eq!(tracker.add_examined, 2 * groups);
+    }
+}
+
+#[test]
+fn adding_preserves_every_edge_offset_and_neighbor() {
+    for first in 0..64 {
+        for end_offset in 1..=64 {
+            for middle in [0, 64, 128] {
+                let end = first + middle + end_offset;
+                let covered = end + 1;
+                let mut words = vec![0; bitmap_words(covered) as usize + 3];
+                let mut tracker = Tracker::new(&mut words, BASE, covered).unwrap();
+                // Both neighbors, including in-use bits sharing an edge word.
+                if first > 0 {
+                    tracker.add_usable(at(first - 1), 1).unwrap();
+                    assert_eq!(tracker.allocate(), Some(at(first - 1)));
+                }
+                tracker.add_usable(at(end), 1).unwrap();
+                let before = tracker.bitmap.to_vec();
+                tracker.add_usable(at(first), end - first).unwrap();
+                let mut expected = before;
+                for frame in first..end {
+                    expected[(frame / 64 * 2) as usize] |= 1 << (frame % 64);
+                }
+                assert_eq!(tracker.bitmap, expected);
+                assert_eq!(tracker.next, first / 64);
+                assert_counts(
+                    &tracker,
+                    end - first + 1 + u64::from(first > 0),
+                    end - first + 1,
+                    u64::from(first > 0),
+                );
+                assert_eq!(drain(&mut tracker), frames(first, end + 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn adding_overlap_in_later_word_changes_nothing() {
+    for in_use in [false, true] {
+        let mut words = bitmap(257);
+        let mut tracker = Tracker::new(&mut words, BASE, 257).unwrap();
+        tracker.add_usable(at(192), 1).unwrap();
+        if in_use {
+            assert_eq!(tracker.allocate(), Some(at(192)));
+        }
+        assert_eq!(
+            refused(&mut tracker, |t| t.add_usable(at(1), 256)),
+            Error::Overlap
+        );
+    }
+}
+
+/// Host bitmap work only, with allocation and clearing outside the timer.
+#[test]
+#[ignore]
+fn host_add_usable_measurement() {
+    for gib in [5_u64, 64] {
+        let pages = gib * 1024 * 1024 * 1024 / PAGE;
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            let mut words = bitmap(pages);
+            let mut tracker = Tracker::new(&mut words, 0, pages).unwrap();
+            let start = std::time::Instant::now();
+            std::hint::black_box(&mut tracker)
+                .add_usable(std::hint::black_box(0), std::hint::black_box(pages))
+                .unwrap();
+            samples.push(start.elapsed().as_micros());
+            assert_eq!(std::hint::black_box(tracker.counts()).free, pages);
+            std::hint::black_box(&tracker.bitmap);
+        }
+        println!("host bitmap addition: {gib} GiB, microseconds {samples:?}");
+    }
+}
