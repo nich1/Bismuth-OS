@@ -1387,7 +1387,7 @@ tested through `xtask`. In order:
    **The return path's own test.** Then, interrupts still off, the kernel
    loads every general register but `rsp` with a known value in one
    `asm!` block (saving and restoring `rbx` and `rbp` itself, which cannot
-   be operands), sets DF and every arithmetic flag, raises `int 255`, and
+   be operands), sets the direction flag (DF) and every arithmetic flag, raises `int 255`, and
    requires every register, the stack pointer and the flags back as they
    were, the spurious count one higher, and the handler's count of ends
    of interrupt unchanged: the spurious vector must send none
