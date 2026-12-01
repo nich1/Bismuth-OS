@@ -820,3 +820,190 @@ fn check_installs_the_panic_hook_and_waits_for_its_live_child() {
         "{stdout}\n{stderr}"
     );
 }
+
+// Only command preparation is replaced: boot still owns spawn and registration.
+type BootRegisteredObserver = Box<dyn FnOnce(u32)>;
+thread_local! {
+    pub(super) static BOOT_COMMAND_OVERRIDE: RefCell<Option<Command>> = const { RefCell::new(None) };
+    pub(super) static BOOT_REGISTERED_OBSERVER: RefCell<Option<BootRegisteredObserver>> =
+        const { RefCell::new(None) };
+}
+
+/// Native stand-in for QEMU. Stdin is null in boot, so readiness and the
+/// fallback release use files. Its own deadline also bounds orphan lifetime
+/// if the parent is killed or registration loses ownership of the child.
+#[test]
+#[ignore = "native waiting child for boot registration"]
+fn boot_waiting_child() {
+    use std::time::{Duration, Instant};
+    let directory =
+        PathBuf::from(std::env::var_os("BISMUTH_BOOT_CHILD_DIR").expect("child directory"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::fs::write(
+        directory.join("ready"),
+        format!("BISMUTH_BOOT_CHILD_READY_142 {}", std::process::id()),
+    )
+    .unwrap();
+    while Instant::now() < deadline && !directory.join("release").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Natural expiry and fallback both succeed, unlike stop_all's kill.
+}
+
+#[test]
+#[ignore = "subprocess helper for actual boot registration"]
+fn boot_registration_helper() {
+    use std::time::{Duration, Instant};
+    let directory =
+        PathBuf::from(std::env::var_os("BISMUTH_BOOT_PROBE_DIR").expect("probe directory"));
+    println!("\nBISMUTH_BOOT_HELPER_REACHED_142");
+    assert!(crate::CHILDREN.list().is_empty());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::boot_waiting_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_BOOT_CHILD_DIR", &directory)
+        .stderr(Stdio::null());
+    BOOT_COMMAND_OVERRIDE.with(|replacement| *replacement.borrow_mut() = Some(command));
+    BOOT_REGISTERED_OBSERVER.with(|observer| {
+        *observer.borrow_mut() = Some(Box::new(move |id| {
+            let ready = format!("BISMUTH_BOOT_CHILD_READY_142 {id}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while std::fs::read_to_string(directory.join("ready"))
+                .ok()
+                .as_deref()
+                != Some(&ready)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "exact native child did not become ready"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                crate::CHILDREN
+                    .list()
+                    .iter()
+                    .map(|child| child.id())
+                    .collect::<Vec<_>>(),
+                [id]
+            );
+            assert!(
+                matches!(crate::CHILDREN.try_wait(id), Ok(None)),
+                "exact registered child is live"
+            );
+            let stopped = crate::CHILDREN.stop_all();
+            assert_eq!(stopped.len(), 1, "cleanup waited for one child");
+            let (stopped_id, status) = &stopped[0];
+            assert_eq!(*stopped_id, id, "cleanup waited for the exact child");
+            assert!(
+                !status.as_ref().expect("waited exit status").success(),
+                "cleanup killed the live child"
+            );
+            assert!(
+                crate::CHILDREN.list().is_empty(),
+                "cleanup emptied the registry"
+            );
+            println!("BISMUTH_BOOT_REGISTERED_KILLED_142 {id}");
+        }));
+    });
+    // No monitor, firmware, discovery or QEMU-specific arguments are needed.
+    let result = crate::boot(
+        "unused",
+        None,
+        "unused",
+        None,
+        false,
+        false,
+        None,
+        None,
+        &[],
+    );
+    // stop_all removed the child before boot's ordinary wait, so this error
+    // is expected. The observer's proof must precede any fallback cleanup.
+    assert!(
+        result.is_err(),
+        "boot must notice the child was removed by cleanup"
+    );
+    assert!(
+        BOOT_REGISTERED_OBSERVER.with(|observer| observer.borrow().is_none()),
+        "registration observer ran"
+    );
+}
+
+/// A failed probe releases the native child without claiming cleanup proof.
+/// Failed runs leave this small directory for diagnosis; a hard-killed test
+/// may leave it too. The child's own deadline does not depend on this guard.
+struct BootProbeDirectory(PathBuf);
+impl Drop for BootProbeDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("release"), b"fallback");
+    }
+}
+
+#[test]
+fn boot_registers_its_live_child_for_cleanup() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let directory = BootProbeDirectory(std::env::temp_dir().join(format!(
+        "bismuth-boot-registration-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let stdout_path = directory.0.join("stdout");
+    let stderr_path = directory.0.join("stderr");
+    // Regular files avoid unbounded pipe reads if a faulty helper inherits
+    // output handles. Only this exact ignored test runs in the subprocess.
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::boot_registration_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_BOOT_PROBE_DIR", &directory.0)
+        .stdout(std::fs::File::create(&stdout_path).unwrap())
+        .stderr(std::fs::File::create(&stderr_path).unwrap());
+    let mut child = CheckHelper(command.spawn().expect("boot registration helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("boot helper can be waited for") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot registration helper timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = std::fs::read_to_string(stdout_path).unwrap();
+    let stderr = std::fs::read_to_string(stderr_path).unwrap();
+    assert!(status.success(), "{stdout}\n{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_BOOT_HELPER_REACHED_142"),
+        "{stdout}"
+    );
+    let ready = std::fs::read_to_string(directory.0.join("ready")).expect("native helper reached");
+    let id: u32 = ready
+        .strip_prefix("BISMUTH_BOOT_CHILD_READY_142 ")
+        .expect("native helper marker")
+        .parse()
+        .unwrap();
+    assert!(
+        lines.contains(&format!("BISMUTH_BOOT_REGISTERED_KILLED_142 {id}").as_str()),
+        "no waited killed-child proof: {stdout}"
+    );
+    assert!(
+        !directory.0.join("release").exists(),
+        "proof preceded fallback"
+    );
+    std::fs::remove_dir_all(&directory.0).unwrap();
+}
