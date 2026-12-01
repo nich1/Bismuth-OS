@@ -80,6 +80,10 @@ mod kernel_frames;
 #[cfg(test)]
 #[path = "../../kernel/src/space.rs"]
 mod kernel_space;
+// And for device mapping failure retention, without lending host memory.
+#[cfg(test)]
+#[path = "../../kernel/src/device.rs"]
+mod kernel_device;
 // And for what it programs the interrupt controllers with, its calibration
 // of the timer and its lines.
 #[cfg(test)]

@@ -128,7 +128,7 @@ unsafe blocks in kernel/src/acpi.rs: 0
 unsafe blocks in kernel/src/controllers.rs: 38
 unsafe blocks in kernel/src/cpu.rs: 14
 unsafe blocks in kernel/src/deliberate.rs: 12
-unsafe blocks in kernel/src/device.rs: 3
+unsafe blocks in kernel/src/device.rs: 5
 unsafe blocks in kernel/src/dma.rs: 7
 unsafe blocks in kernel/src/ecam.rs: 5
 unsafe blocks in kernel/src/entry.rs: 0
