@@ -1511,9 +1511,10 @@ nanoseconds with rounding up; exactly 100 us is accepted. A wider bracket
 is inconclusive, rather than evidence that the clocks disagree.
 A host that stalls the guest for longer than one turn of the interval
 timer's 16-bit count (54.9 ms) between readings makes it lose that turn,
-which one attempt cannot tell from a wrong clock. Every comparison error
-is retried up to `timing::CHECK_ATTEMPTS`, 3, times, then the last error is
-returned. Three wide attempts on a busy host can therefore stop the boot.
+which one attempt cannot tell from a wrong clock. An error from `timing::check_clocks` starts another attempt, up to
+`timing::CHECK_ATTEMPTS`, 3 attempts in total; if none succeeds, the last
+error is returned. Errors while reading the counters or waiting end the
+comparison immediately. Three wide attempts on a busy host can therefore stop the boot.
 The bound limits measurement uncertainty; it does not guarantee that
 accepted clocks differ by strictly no more than 1%. The bracket still
 widens the tolerance, but a multi-millisecond stall can no longer conceal
