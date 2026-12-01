@@ -604,16 +604,36 @@ pub fn device_area() -> Option<&'static mut DeviceArea> {
     DEVICE_AREA.take()
 }
 
-/// A device range [`plan`] accepted.
+/// A device range [`plan`] accepted. Only this module can construct or
+/// change it; callers can read the validated values through its accessors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planned {
-    /// Where its pages go in the device area, the first page of the range,
-    /// and how many bytes of whole pages.
-    pub virtual_start: u64,
-    pub physical_start: u64,
-    pub length: u64,
-    /// The address of the first byte asked for.
-    pub address: u64,
+    virtual_start: u64,
+    physical_start: u64,
+    length: u64,
+    address: u64,
+}
+
+impl Planned {
+    /// Where the first page goes in the device area.
+    pub fn virtual_start(&self) -> u64 {
+        self.virtual_start
+    }
+
+    /// The physical address of the first whole page.
+    pub fn physical_start(&self) -> u64 {
+        self.physical_start
+    }
+
+    /// How many bytes of whole pages the range occupies.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// The device-area address of the first byte asked for.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
 }
 
 /// A way a device range is refused, or its mapping failed.
@@ -1275,6 +1295,23 @@ mod tests {
             plan_of(&area, REACH, 4096).map(|p| p.physical_start),
             Ok(REACH)
         );
+    }
+
+    #[test]
+    fn plan_accessors_preserve_the_validated_range() {
+        let mut area = DeviceArea::new();
+        let first = plan_of(&area, 0xFEE0_0000, 0x400).unwrap();
+        assert_eq!(first.virtual_start(), DEVICE_BASE);
+        assert_eq!(first.physical_start(), 0xFEE0_0000);
+        assert_eq!(first.length(), PAGE_SIZE);
+        assert_eq!(first.address(), DEVICE_BASE);
+        commit(&mut area, &first).unwrap();
+
+        let across = plan_of(&area, 0xFEC0_0FF0, 0x20).unwrap();
+        assert_eq!(across.virtual_start(), DEVICE_BASE + PAGE_SIZE);
+        assert_eq!(across.physical_start(), 0xFEC0_0000);
+        assert_eq!(across.length(), 2 * PAGE_SIZE);
+        assert_eq!(across.address(), DEVICE_BASE + PAGE_SIZE + 0xFF0);
     }
 
     #[test]
