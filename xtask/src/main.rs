@@ -4182,7 +4182,12 @@ fn check_map() -> Result<usize> {
 /// for a file.
 fn map_problems(text: &str, exists: impl Fn(&str) -> bool, files: &[String]) -> Result<usize> {
     let paths = paths_in_markdown(text);
-    let missing: Vec<&str> = paths.iter().copied().filter(|path| !exists(path)).collect();
+    let mut missing = Vec::new();
+    for path in &paths {
+        if !exists(path) && !missing.contains(path) {
+            missing.push(*path);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "{MAP_FILE} names paths that do not exist: {}",
@@ -6869,10 +6874,38 @@ LEFT u=42
         // A path in prose that does not exist still fails.
         assert_eq!(
             map_problems(&map, |path| path != "tools/a.sh", &files),
-            Err("docs/map.md names paths that do not exist: tools/a.sh, tools/a.sh".to_string())
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
         );
     }
 
+    #[test]
+    fn map_missing_paths_are_unique_in_first_mention_order() {
+        let map = "See `tools/z.sh`, `tools/existing.sh`, `tools/a.sh`, `tools/z.sh`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Paths | `tools/a.sh`, `tools/existing.sh`, `tools/b.sh`, `tools/z.sh` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing.sh", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/z.sh, tools/a.sh, tools/b.sh"
+                    .to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(8));
+    }
+
+    #[test]
+    fn map_missing_folder_aliases_are_unique_after_normalization() {
+        let map = "See `tools/missing/`, `tools/existing/`, `tools/other`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Folders | `tools/missing`, `tools/other/`, `tools/missing//`, `tools/existing` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/missing, tools/other".to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(7));
+    }
     #[test]
     fn ignores_text_outside_code_spans() {
         assert!(paths_in_markdown("A path like boot/src/main.rs in prose.").is_empty());
