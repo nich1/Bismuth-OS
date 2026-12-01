@@ -574,3 +574,91 @@ fn a_passing_scenario_shows_the_lines_the_boot_printed() {
         Err("serial output did not contain \"PLACED wp=?\" in order".to_string())
     );
 }
+
+const BOOT_PANIC_HELPER: &str = "check_tests::helper_for_boot_test_panic";
+const BOOT_PANIC_DONE: &str = "boot-test-panic-hook-cleared-live-child";
+const BOOT_PANIC: &str = "deliberate boot workload panic";
+
+#[test]
+fn boot_test_installs_the_child_cleanup_hook() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut helper = Command::new(std::env::current_exe().expect("this test program"))
+        .args(["--ignored", "--exact", BOOT_PANIC_HELPER, "--nocapture"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("helper starts");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Err(error) => break Err(format!("waiting for helper: {error}")),
+            Ok(None) if Instant::now() >= deadline => break Err("helper timed out".into()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // Also on timeout or a wait error. Killing the helper closes the waiting
+    // git child's input, so even a broken cleanup hook cannot leave it running.
+    let _ = helper.kill();
+    let _ = helper.wait();
+    let mut output = String::new();
+    helper
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert!(
+        ended.expect("helper finishes on time").success(),
+        "{output}"
+    );
+    assert!(
+        output.lines().any(|line| line == BOOT_PANIC_DONE),
+        "{output}"
+    );
+}
+
+#[test]
+#[ignore = "run in isolation by boot_test_installs_the_child_cleanup_hook"]
+fn helper_for_boot_test_panic() {
+    if !std::env::args().any(|argument| argument == BOOT_PANIC_HELPER) {
+        return;
+    }
+    // Covers an unexpected assertion too, without installing a hook here.
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            crate::BOOT_WORKLOAD.set(None);
+            crate::CHILDREN.stop_all();
+        }
+    }
+    let cleanup = Cleanup;
+    crate::BOOT_WORKLOAD.set(Some(|update| {
+        assert!(!update);
+        let (id, _) = crate::CHILDREN
+            .spawn(&mut waiting_child())
+            .expect("git starts");
+        assert!(
+            matches!(crate::CHILDREN.try_wait(id), Ok(None)),
+            "the child runs"
+        );
+        panic!("{BOOT_PANIC}");
+    }));
+    let result = std::panic::catch_unwind(|| crate::test(false));
+    // Take the observation before fallback cleanup; otherwise fallback could
+    // hide a missing hook. The unique panic proves the workload reached it.
+    let cleared = crate::CHILDREN.list().is_empty();
+    drop(cleanup);
+    let payload = result.expect_err("the boot workload panics");
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    assert_eq!(message, Some(BOOT_PANIC));
+    assert!(
+        cleared,
+        "test() did not clean up its live child before fallback cleanup"
+    );
+    println!("{BOOT_PANIC_DONE}");
+}
