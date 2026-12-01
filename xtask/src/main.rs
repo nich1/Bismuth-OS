@@ -801,7 +801,7 @@ fn kernel_physical_line(machine: &Machine) -> String {
     let (least, most) = machine.frame;
     format!(
         "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-         frame=[{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
+         frame=[proof-frame:{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
     )
 }
 
@@ -1962,6 +1962,8 @@ struct FaultLine {
     /// Where the address in CR2 must be, for a page fault; `None` means the
     /// line must have no `cr2`.
     cr2: Option<Range<u64>>,
+    /// RIP and CR2 must both equal the earlier proof frame in the map.
+    proof_frame: bool,
 }
 
 /// How every fault report starts.
@@ -1970,7 +1972,22 @@ const FAULT_MARKER: &str = "BISMUTH KERNEL FAULT ";
 impl FaultLine {
     /// Says why the kernel's fault report `line` is not this one, or `None`
     /// if it is.
-    fn mismatch(&self, line: &str) -> Option<String> {
+    fn mismatch(&self, line: &str, named: &Named) -> Option<String> {
+        let target = if self.proof_frame {
+            let Some((_, frame)) = named.iter().rev().find(|(name, _)| name == "proof-frame")
+            else {
+                return Some("fault report needs the earlier proof frame".to_string());
+            };
+            let Some(address) = frame
+                .checked_mul(place::PAGE_SIZE)
+                .and_then(|physical| PHYSICAL_MAP.start.checked_add(physical))
+            else {
+                return Some("proof frame address overflows".to_string());
+            };
+            Some(address)
+        } else {
+            None
+        };
         let Some(rest) = line.strip_prefix(&self.start) else {
             return Some(format!("{line:?} does not start {:?}", self.start));
         };
@@ -1991,6 +2008,14 @@ impl FaultLine {
                 (None, _) => return Some(format!("{field:?} is not {name}=0x<hexadecimal>")),
                 (Some(value), Some(range)) if !range.contains(&value) => {
                     return Some(format!("{name}={value:#x} is outside {range:#x?}"));
+                }
+                (Some(value), _)
+                    if (name == "rip" || name == "cr2")
+                        && target.is_some_and(|target| value != target) =>
+                {
+                    return Some(format!(
+                        "{name}={value:#x} is not the proof frame address {target:#x?}"
+                    ));
                 }
                 _ => {}
             }
@@ -2030,6 +2055,8 @@ enum Place {
     Guard,
     /// The map of physical memory: its top-level entry's 512 GiB.
     Map,
+    /// The first missing block of the host's 5 GiB fixture, at physical 2 GiB.
+    Hole,
     /// The pages the page the kernel's proof writes to may be on the
     /// fault's machine, read as lower-half addresses.
     Lower,
@@ -2153,7 +2180,7 @@ const DELIBERATE_FAULTS: [DeliberateFault; 12] = [
         error: 0,
         rip: Place::Code,
         rsp: KERNEL_STACK,
-        cr2: Some(Place::Map),
+        cr2: Some(Place::Hole),
         machine: &LARGE,
     },
     // A read of the free page's physical address as a lower-half address,
@@ -2219,11 +2246,20 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             Place::Code => flags.execute,
             Place::ReadOnly => !flags.write && !flags.execute,
             Place::Writable => flags.write,
-            Place::Guard | Place::Map | Place::Lower | Place::Device | Place::Undefined => false,
+            Place::Guard
+            | Place::Map
+            | Place::Hole
+            | Place::Lower
+            | Place::Device
+            | Place::Undefined => false,
         };
         match place {
             Place::Guard => return Ok(place::STACK_GUARD..place::STACK_BOTTOM),
             Place::Map => return Ok(PHYSICAL_MAP),
+            // Host fixture expectation, independent of the kernel's hole search.
+            Place::Hole => {
+                return Ok(PHYSICAL_MAP.start + (2 << 30)..PHYSICAL_MAP.start + (2 << 30) + 1);
+            }
             Place::Lower => {
                 let (least, most) = fault.machine.frame;
                 return Ok(least * place::PAGE_SIZE..(most + 1) * place::PAGE_SIZE);
@@ -2270,6 +2306,7 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             .transpose()?,
         rsp: fault.rsp.clone(),
         cr2: fault.cr2.map(range).transpose()?,
+        proof_frame: fault.rip == Place::Map,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
@@ -2332,6 +2369,7 @@ fn moved_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
         rip: Some(kernel_code(kernel)?),
         rsp: KERNEL_STACK,
         cr2: Some(PHYSICAL_MAP.end..PHYSICAL_MAP.end + (PHYSICAL_MAP.end - PHYSICAL_MAP.start)),
+        proof_frame: false,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     scenario.boot = Some(boot);
@@ -3363,7 +3401,23 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             scenario.exit_code
         ));
     }
-    if let Err(reason) = seen_lines(&scenario.lines, serial) {
+    // A run-map target must come from proof completed before the fault.
+    let evidence = if scenario
+        .fault
+        .as_ref()
+        .is_some_and(|fault| fault.proof_frame)
+    {
+        let end = serial
+            .split_inclusive('\n')
+            .take_while(|line| !line.starts_with(FAULT_MARKER))
+            .map(str::len)
+            .sum();
+        &serial[..end]
+    } else {
+        serial
+    };
+    let mut named = Named::new();
+    if let Err(reason) = seen_lines_named(&scenario.lines, evidence, &mut named) {
         return Some(reason);
     }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
@@ -3373,7 +3427,7 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
     let fault = scenario.fault.as_ref()?;
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
     match all.find(|line| line.starts_with(FAULT_MARKER)) {
-        Some(line) => fault.mismatch(line),
+        Some(line) => fault.mismatch(line, &named),
         None => Some(format!(
             "serial output did not contain a {FAULT_MARKER:?}line"
         )),
@@ -3387,11 +3441,19 @@ fn seen_lines<'s>(
     expected: &[String],
     serial: &'s str,
 ) -> std::result::Result<Vec<&'s str>, String> {
+    seen_lines_named(expected, serial, &mut Named::new())
+}
+
+/// Matches the expected lines while keeping their evidence for fault checks.
+fn seen_lines_named<'s>(
+    expected: &[String],
+    serial: &'s str,
+    named: &mut Named,
+) -> std::result::Result<Vec<&'s str>, String> {
     let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
-    let mut named = Named::new();
     let mut seen = Vec::new();
     for line in expected {
-        match printed.find(|printed| line_matches_named(line, printed, &mut named)) {
+        match printed.find(|printed| line_matches_named(line, printed, named)) {
             Some(found) => seen.push(found),
             None => return Err(format!("serial output did not contain {line:?} in order")),
         }
@@ -4833,7 +4895,7 @@ mod tests {
             assert_eq!(
                 scenario.lines[12],
                 "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-                 frame=[1..=65535] stack=[1..=24576]"
+                 frame=[proof-frame:1..=65535] stack=[1..=24576]"
             );
             assert_eq!(
                 scenario.lines[13],
@@ -4939,7 +5001,7 @@ mod tests {
         ));
         assert!(large.lines[7].contains("usable=[usable:1200000..=1310720]"));
         assert!(
-            large.lines[12].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
+            large.lines[12].ends_with("frame=[proof-frame:1048576..=1835007] stack=[1..=24576]"),
             "{}",
             large.lines[12]
         );
@@ -6377,6 +6439,7 @@ LEFT u=42
         let writable = KERNEL_BASE + 0x2000..KERNEL_BASE + 0x5000;
         let guard = STACK_GUARD..STACK_BOTTOM;
         let map = 0xFFFF_8000_0000_0000..0xFFFF_8080_0000_0000;
+        let hole = 0xffff800080000000..0xffff800080000001;
         // The pages the proof's free page may be on with 256 MiB, as
         // lower-half addresses, and the device area's first page.
         let lower = 0x1000..0x1000_0000;
@@ -6424,7 +6487,7 @@ LEFT u=42
                 "fault-read-hole",
                 "vector=14 #PF error=0x0",
                 Some(&code),
-                Some(&map),
+                Some(&hole),
             ),
             (
                 "fault-read-lower",
@@ -6489,6 +6552,153 @@ LEFT u=42
         assert!(fault_scenario(fault, &two_segment_kernel()).is_err());
     }
 
+    fn physical_map_fault_fixture(feature: &str, frame: u64) -> (Scenario, String) {
+        let fault = DELIBERATE_FAULTS
+            .iter()
+            .find(|fault| fault.feature == feature)
+            .unwrap();
+        let mut scenario = fault_scenario(fault, &three_segment_kernel()).unwrap();
+        let proof = scenario
+            .lines
+            .iter()
+            .find(|line| line.starts_with("BISMUTH KERNEL PHYSICAL MAP "))
+            .unwrap();
+        // Keep the production frame bounds and capture, with the other proof
+        // fields fixed so this fixture needs only the earlier proof line.
+        scenario.lines = vec![
+            proof
+                .replace("[=blocks]", "128")
+                .replace("[=tables]", "2")
+                .replace("[=reach]", "256"),
+        ];
+        let serial = format!(
+            "BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB frame={frame} stack=1\n"
+        );
+        (scenario, serial)
+    }
+
+    fn physical_map_fault_report(scenario: &Scenario, rip: u64, cr2: u64) -> String {
+        format!(
+            "{} rip={rip:#x} rsp={:#x} cr2={cr2:#x}\n",
+            scenario.fault.as_ref().unwrap().start,
+            STACK_TOP - 0x100
+        )
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_the_exact_earlier_frame() {
+        for (frame, address) in [
+            (1, 0xffff800000001000),
+            (65093, 0xffff80000fe45000),
+            (65535, 0xffff80000ffff000),
+        ] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let check = |rip, cr2| {
+                boot_failure(
+                    &scenario,
+                    Some(67),
+                    &format!("{proof}{}", physical_map_fault_report(&scenario, rip, cr2)),
+                )
+            };
+            assert_eq!(check(address, address), None);
+            for wrong in [
+                address - 4096,
+                address - 1,
+                address + 1,
+                address + 4096,
+                0xffff800080000000,
+            ] {
+                assert!(
+                    check(wrong, wrong).is_some(),
+                    "accepted different page/byte {wrong:#x}"
+                );
+                assert!(
+                    check(wrong, address).is_some(),
+                    "accepted wrong RIP {wrong:#x}"
+                );
+                assert!(
+                    check(address, wrong).is_some(),
+                    "accepted wrong CR2 {wrong:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_evidence_stops_only_at_a_fault_line() {
+        let (scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        for ending in ["\n", "\r\n"] {
+            let chatter = format!("diagnostic quotes: {report}");
+            let serial = format!("{chatter}{proof}{report}").replace('\n', ending);
+            assert_eq!(boot_failure(&scenario, Some(67), &serial), None);
+            assert_eq!(
+                boot_failure(&scenario, Some(67), serial.trim_end_matches(['\r', '\n'])),
+                None
+            );
+            let late = format!("{chatter}{report}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &late).is_some());
+            let missing = format!("{chatter}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &missing).is_some());
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_frame_evidence_and_checked_arithmetic() {
+        let (mut scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        assert!(
+            boot_failure(&scenario, Some(67), &format!("{report}{proof}")).is_some(),
+            "late evidence accepted"
+        );
+        for frame in [0, 65536] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let address = 0xffff800000000000 + frame * 4096;
+            let report = physical_map_fault_report(&scenario, address, address);
+            assert!(
+                boot_failure(&scenario, Some(67), &format!("{proof}{report}")).is_some(),
+                "out-of-bounds frame accepted"
+            );
+        }
+        scenario.lines.clear();
+        assert!(
+            boot_failure(&scenario, Some(67), &report).is_some(),
+            "missing proof frame accepted"
+        );
+        // Even a widened input bound must not permit arithmetic overflow.
+        scenario.lines = vec!["frame=[proof-frame:0..=18446744073709551615]".to_string()];
+        for frame in [u64::MAX, 1 << 52, 1 << 35] {
+            assert_eq!(
+                boot_failure(&scenario, Some(67), &format!("frame={frame}\n{report}")),
+                Some("proof frame address overflows".to_string()),
+                "overflow accepted for {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_hole_requires_the_host_fixture_target() {
+        let (mut scenario, _) = physical_map_fault_fixture("fault-read-hole", 1048576);
+        scenario.lines.clear();
+        let check = |cr2| {
+            boot_failure(
+                &scenario,
+                Some(67),
+                &physical_map_fault_report(&scenario, KERNEL_BASE + 0x1800, cr2),
+            )
+        };
+        assert_eq!(check(0xffff800080000000), None);
+        for wrong in [
+            0xffff80007ffff000,
+            0xffff80007fffffff,
+            0xffff800080000001,
+            0xffff800080001000,
+            0xffff80000fe45000,
+        ] {
+            assert!(check(wrong).is_some(), "accepted wrong hole {wrong:#x}");
+        }
+    }
+
     #[test]
     fn a_fault_report_must_match_in_every_field() {
         let fault = FaultLine {
@@ -6496,9 +6706,10 @@ LEFT u=42
             rip: Some(0x1000..0x2000),
             rsp: 0x8000..0x9000,
             cr2: Some(0x3000..0x4000),
+            proof_frame: false,
         };
         let good = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x1abc rsp=0x8ff0 cr2=0x3001";
-        assert_eq!(fault.mismatch(good), None);
+        assert_eq!(fault.mismatch(good, &vec![]), None);
         for (line, reason) in [
             (
                 "BISMUTH KERNEL FAULT vector=14 #PF error=0x2 rip=0x1abc rsp=0x8ff0 cr2=0x3001",
@@ -6537,7 +6748,7 @@ LEFT u=42
                 "is not rip=",
             ),
         ] {
-            let found = fault.mismatch(line).expect("mismatch");
+            let found = fault.mismatch(line, &vec![]).expect("mismatch");
             assert!(found.contains(reason), "{line}: {found}");
         }
         // A double fault's instruction is not checked, and it has no `cr2`.
@@ -6547,7 +6758,7 @@ LEFT u=42
             ..fault
         };
         let line = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x0 rsp=0x8ff0";
-        assert_eq!(double.mismatch(line), None);
+        assert_eq!(double.mismatch(line, &vec![]), None);
     }
 
     #[test]
