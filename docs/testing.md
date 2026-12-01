@@ -171,6 +171,32 @@ prints its name and time, and a passing one the lines it matched as the
 boot printed them, so where an expected line has a range or a `?`, the
 value seen is shown.
 
+## Installed interrupt-gate policy
+
+Before `TABLES OK`, every takeover reads the installed IDT base and
+checks the actual owned static's 256 encoded gates: interrupt type `0xE`,
+DPL 3 exactly for vectors 3 and 4 and 0 elsewhere, IST 1 for vector 8,
+2 for vector 2, 3 for vector 18 and 0 elsewhere. The check uses independent
+expectations, not the builder's privilege match or emergency-stack table.
+The existing normal boot assertion therefore fails if this check reports
+`TABLES ERROR` and exits with failure code 67 instead of 65.
+
+For this check's construction-fault evidence, a scratch copy ran just the
+normal scenario through the existing QEMU runner and assertions. Before
+the check, vector 3 built with DPL 0 still printed `TABLES OK` and passed.
+With the check, that same fault, DPL 3 on vector 255, trap gates instead
+of interrupt gates, and IST 4 instead of 1 for vector 8 each printed
+`TABLES ERROR` with the vector and observed fields; the normal assertion
+failed on exit 67. Installing the base 16 bytes past the owned IDT also
+failed with the observed and expected base. Restored construction passed.
+These were scratch changes, not additional permanent boot scenarios.
+
+`cargo xtask mutate --file kernel/src/takeover.rs` refuses this file:
+no host test compiles it. Host mutation testing provides no coverage of
+these hardware-only checks. The scratch boots check policy rejection;
+they do not exercise ring 3, hardware DPL enforcement, the IDTR limit,
+or NMI or machine-check delivery.
+
 ## The screen
 
 Three scenarios look at QEMU's screen, not only the serial port. Their
