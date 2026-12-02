@@ -1826,8 +1826,7 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     // gABI ch. 4, "ELF Header": `e_entry` is the eight bytes at 24; ch. 5,
     // "Program Header": `p_vaddr` is at 16 and `p_memsz` at 40 in a header.
     let loads = load_headers(kernel)?;
-    let (Some(&first), Some(&second), Some(&last)) = (loads.first(), loads.get(1), loads.last())
-    else {
+    let &[first, .., last] = loads.as_slice() else {
         return Err("the kernel needs two loadable segments for the boot scenarios".into());
     };
     // Moved by a whole number of pages, so the ELF reader's alignment check
@@ -1838,11 +1837,26 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     for &at in &loads {
         set_u64(&mut linked_low, at + 16, low(get_u64(kernel, at + 16)));
     }
-    // The second segment moved onto the first one's first page, at the
-    // same place in the page.
+    // Duplicate a whole nonempty PT_LOAD so its address, file extent and
+    // alignment still agree. Placement numbers every loadable header,
+    // including empty ones, but compares only segments that take pages.
+    let mut nonempty = elf
+        .segments()
+        .enumerate()
+        .filter_map(|(index, segment)| (segment.memory_size != 0).then_some(index));
+    let source_index = nonempty.next().ok_or("no segment takes a page")?;
+    // With only one populated segment, use a different loadable slot.
+    let target_index = nonempty
+        .next()
+        .unwrap_or(if source_index == 0 { 1 } else { 0 });
     let mut shared_page = kernel.to_vec();
-    let address = get_u64(kernel, first + 16) & !0xFFF | get_u64(kernel, second + 16) & 0xFFF;
-    set_u64(&mut shared_page, second + 16, address);
+    let source = loads[source_index];
+    shared_page.copy_within(source..source + 56, loads[target_index]);
+    let shared_reason = format!(
+        "segments {} and {} share a page",
+        source_index.min(target_index),
+        source_index.max(target_index)
+    );
     // The last segment grown to the whole limit on its own.
     let mut too_large = kernel.to_vec();
     set_u64(
@@ -1924,7 +1938,7 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
             &linked_low,
             "entry point below 0xffffffff80000000",
         ),
-        Scenario::place_error("shared-page", &shared_page, "segments 0 and 1 share a page"),
+        Scenario::place_error("shared-page", &shared_page, &shared_reason),
         Scenario::place_error(
             "too-large",
             &too_large,
@@ -4477,6 +4491,69 @@ mod tests {
         // A line without a range must be the same.
         assert!(super::line_matches("plain", "plain"));
         assert!(!super::line_matches("plain", "plainer"));
+    }
+
+    #[test]
+    fn shared_page_refuses_two_segments_with_an_empty_load_between_them() {
+        let mut kernel = three_segment_kernel();
+        // Enter the first segment. The middle PT_LOAD takes no memory.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        assert_shared_page_refusal(&kernel, 0, 2);
+    }
+
+    #[test]
+    fn shared_page_refuses_a_pair_with_stricter_than_page_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The first starts on an odd 4 KiB page. The second, entered at
+        // byte 0x40, starts at file offset zero and is 8 KiB aligned.
+        set_u64(&mut kernel, 80, KERNEL_BASE + 0x1000);
+        set_u64(&mut kernel, 128, 0);
+        set_u64(&mut kernel, 136, KERNEL_BASE + 0x2000);
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x2040);
+        set_u64(&mut kernel, 168, 0x2000);
+        set_u64(&mut kernel, 192, KERNEL_BASE + 0x4000);
+        assert_shared_page_refusal(&kernel, 0, 1);
+    }
+
+    #[test]
+    fn shared_page_uses_an_empty_slot_when_only_one_segment_takes_pages() {
+        let mut kernel = two_segment_kernel();
+        // Only the second segment has memory and contains the entry.
+        set_u64(&mut kernel, 96, 0);
+        set_u64(&mut kernel, 104, 0);
+        assert_shared_page_refusal(&kernel, 0, 1);
+
+        let mut kernel = two_segment_kernel();
+        // Only the first segment has memory and contains the entry.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        assert_shared_page_refusal(&kernel, 0, 1);
+    }
+
+    fn assert_shared_page_refusal(kernel: &[u8], first: usize, second: usize) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let case = scenarios(kernel)
+            .expect("scenarios")
+            .into_iter()
+            .find(|case| case.name == "shared-page")
+            .expect("shared-page scenario");
+        let image = case.kernel.as_deref().expect("kernel file");
+        let elf = bismuth_elf::Elf::parse(image).expect("generated ELF parses");
+        assert_eq!(
+            bismuth_elf::place::place(&elf).unwrap_err(),
+            PlaceError::SharedPage { first, second }
+        );
+        assert_eq!(
+            case.lines.last().expect("placement error"),
+            &format!("BISMUTH KERNEL PLACE ERROR: segments {first} and {second} share a page")
+        );
+        assert_eq!(case.exit_code, 35);
     }
 
     #[test]
