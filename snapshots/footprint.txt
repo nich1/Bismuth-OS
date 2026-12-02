@@ -1,6 +1,6 @@
 boot image bytes: 218624
-kernel file bytes: 624373
-kernel loaded pages: 178
+kernel file bytes: 627141
+kernel loaded pages: 177
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
@@ -149,7 +149,7 @@ unsafe blocks in kernel/src/screen.rs: 0
 unsafe blocks in kernel/src/serial.rs: 3
 unsafe blocks in kernel/src/space.rs: 0
 unsafe blocks in kernel/src/storage.rs: 6
-unsafe blocks in kernel/src/takeover.rs: 5
+unsafe blocks in kernel/src/takeover.rs: 6
 unsafe blocks in kernel/src/timing.rs: 0
 unsafe blocks in kernel/src/vectors.rs: 4
 unsafe blocks in nvme/src/lib.rs: 0

@@ -196,6 +196,27 @@ or arithmetic overflow fails. `fault-read-hole` must report CR2 at
 independently of the kernel's hole search. Another byte or page inside
 the same map is not accepted. Other fault address ranges are unchanged.
 
+## Installed interrupt-gate policy
+
+Before `TABLES OK`, every takeover reads the installed IDT base and
+checks the actual owned static's 256 encoded gates: interrupt type `0xE`,
+DPL 3 exactly for vectors 3 and 4 and 0 elsewhere, IST 1 for vector 8,
+2 for vector 2, 3 for vector 18 and 0 elsewhere. The check uses independent
+expectations, not the builder's privilege match or emergency-stack table.
+The existing normal boot assertion therefore fails if this check reports
+`TABLES ERROR` and exits with failure code 67 instead of 65.
+
+These are not separate permanent boot scenarios. Construction faults
+such as DPL 0 on vector 3, DPL 3 on vector 255, trap gates, IST 4 on
+vector 8, or an installed base 16 bytes past the owned table are rejected
+before `TABLES OK`; the normal scenario then fails.
+
+`cargo xtask mutate --file kernel/src/takeover.rs` refuses this file:
+no host test compiles it. Host mutation testing provides no coverage of
+these hardware-only checks. The boot check detects policy mismatches;
+it does not exercise ring 3, hardware DPL enforcement, the IDTR limit,
+or NMI or machine-check delivery.
+
 ## The screen
 
 The host regression `cargo test -p xtask kernel_mirror` compiles the

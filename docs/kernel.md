@@ -96,7 +96,20 @@ needs what the one before it set up:
 6. **`lidt`** makes the new interrupt table current. It comes last so that
    every gate's code segment and stack are in force the moment an
    exception can first use them.
-7. **Read back.** The kernel reads CS, DS, ES, SS, FS, GS and the task
+7. **Read back.** The kernel first reads the installed IDT base with
+   `cpu::descriptor_bases` and requires its own static's address. It then
+   reads each actual encoded gate from that static, one at a time.
+   DPL (descriptor privilege level) controls which privilege levels may
+   invoke a gate with a software interrupt. IST (interrupt stack table)
+   selects an emergency stack; 0 keeps the normal stack choice. It
+   checks type `0xE` for all 256, DPL 3 only for vectors 3 and 4 (0 for
+   all others), and IST 1 for vector 8, 2 for vector 2, 3 for vector 18,
+   and 0 otherwise. These expectations are written independently of the
+   construction's privilege match and emergency-stack table. A wrong
+   base is refused before any gate is read; no read uses that base as a
+   pointer. This checks the base, not the size limit in the interrupt
+   descriptor table register (IDTR).
+   The kernel also reads CS, DS, ES, SS, FS, GS and the task
    register and compares them with what it loaded. A missing far return
    would otherwise go unnoticed: everything keeps working on the firmware's
    code segment, since nothing in the kernel reloads CS.
@@ -106,7 +119,10 @@ Then it prints `BISMUTH KERNEL TABLES OK` and goes on to read the
 hand-off structure the boot stage left it, so that a fault while reading
 it is reported by the kernel's own handlers. If anything is wrong it prints
 `BISMUTH KERNEL TABLES ERROR:` and the reason instead, for example the
-selectors it read back, and stops with the kernel's failure code.
+selectors it read back, or the offending IDT vector with its observed
+type, DPL and IST, and stops with the kernel's failure code. This is a
+check of the installed encoding; it does not execute ring 3, prove the
+processor's DPL enforcement or deliver an NMI or machine check.
 
 Between steps 2 and 6 the firmware's interrupt table is still in use but
 its gates name the firmware's code selector (0x38 in QEMU), which is past
@@ -126,7 +142,10 @@ puts it in writable memory. `takeover` writes each one exactly once,
 through a raw pointer, before loading it; a flag makes a second call an
 error. No Rust reference to their contents is ever made, so the processor's
 own writes (the busy bit, pushes onto the emergency stacks) cannot break
-what a reference promises. After loading, only the processor uses them.
+what a reference promises. After loading, software reads only the IDT,
+one entry at a time through a raw pointer to the initialized, aligned
+static. It has no further software writer, and the processor only reads
+it too. The other contents remain for the processor alone.
 
 ## What happens when the processor takes a fault
 
