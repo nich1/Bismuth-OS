@@ -1292,11 +1292,6 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// tried after it.
 /// Everything else must be the same.
 fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool {
-    if let Some(start) = expected.strip_suffix(BIT) {
-        return printed
-            .strip_prefix(start)
-            .is_some_and(|rest| rest == "0" || rest == "1");
-    }
     let mut found = Vec::new();
     let (mut expected, mut printed) = (expected, printed);
     while let Some(open) = expected.find('[') {
@@ -1409,7 +1404,13 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         }
         (expected, printed) = (rest, &after[digits..]);
     }
-    let matched = printed == expected;
+    let matched = if let Some(start) = expected.strip_suffix(BIT) {
+        printed
+            .strip_prefix(start)
+            .is_some_and(|rest| rest == "0" || rest == "1")
+    } else {
+        printed == expected
+    };
     if matched {
         named.extend(found);
     }
@@ -4447,6 +4448,51 @@ mod tests {
         ] {
             assert_eq!(
                 boot_failure(&scenario, Some(33), serial).is_none(),
+                passes,
+                "{serial}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bit_checks_preceding_fields_and_their_captures() {
+        let mut scenario = Scenario::new("bit", None, "LINE a=[hex] n=[n:1..=2] bit=?".into(), 33);
+        scenario.lines.push("NEXT n=[=n]".into());
+        for (line, next, passes) in [
+            ("LINE a=0xa n=1 bit=0", 1, true),
+            ("LINE a=0x10 n=2 bit=1", 2, true),
+            ("LINE a=0xa n=2 bit=0", 1, false),
+            ("LINE a=0xa n=3 bit=1", 3, false),
+            ("LINE a=0xA n=1 bit=0", 1, false),
+            ("other LINE a=0xa n=1 bit=0", 1, false),
+            ("LINE a=0xa n=1 bit=10", 1, false),
+            ("LINE a=0xa n=1 bit=1 more", 1, false),
+        ] {
+            let serial = format!("BISMUTH BOOT OK\n{line}\nNEXT n={next}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(33), &serial).is_none(),
+                passes,
+                "{serial}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bit_rejects_printed_placeholders() {
+        let scenario = Scenario::new("bit", None, "LINE a=[hex] n=[n:1..=2] bit=?".into(), 33);
+        let serial = "BISMUTH BOOT OK\nLINE a=[hex] n=[n:1..=2] bit=0\n";
+        assert!(boot_failure(&scenario, Some(33), serial).is_some());
+    }
+
+    #[test]
+    fn trailing_bit_failure_discards_captures_from_that_line() {
+        let mut scenario = Scenario::new("bit", None, "LINE n=[n:1..=2] bit=?".into(), 33);
+        scenario.lines.push("NEXT n=[=n]".into());
+        for (next, passes) in [(1, false), (2, true)] {
+            let serial =
+                format!("BISMUTH BOOT OK\nLINE n=1 bit=2\nLINE n=2 bit=1\nNEXT n={next}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(33), &serial).is_none(),
                 passes,
                 "{serial}"
             );
