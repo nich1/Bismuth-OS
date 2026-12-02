@@ -188,6 +188,14 @@ prints its name and time, and a passing one the lines it matched as the
 boot printed them, so where an expected line has a range or a `?`, the
 value seen is shown.
 
+The physical-map fault addresses are exact. `fault-run-map` must report
+both RIP and CR2 at the physical-map base plus the frame page number from
+its earlier, bounded `PHYSICAL MAP` proof line times 4096. Missing evidence
+or arithmetic overflow fails. `fault-read-hole` must report CR2 at
+`0xffff800080000000`: physical 2 GiB in the host's 5 GiB fixture,
+independently of the kernel's hole search. Another byte or page inside
+the same map is not accepted. Other fault address ranges are unchanged.
+
 ## The screen
 
 Three scenarios look at QEMU's screen, not only the serial port. Their
