@@ -2178,8 +2178,8 @@ is read, the reset and the lines in `kernel/src/nvme.rs`; both have no
 hardware code and are tested through `xtask`. `kernel/src/ecam.rs` gives
 them configuration space and `kernel/src/storage.rs` takes the steps,
 called once from `kernel_main` after the walk and before the screen.
-If a configuration register access is refused, the error names the read
-or write and gives the refused register offset.
+A refused configuration read or write names the operation. If the
+register lies outside the allowed range, the message gives its offset.
 
 **What the walk keeps.** The walk used to print each function and drop
 each bus's mapping once it moved on. It now keeps, in a record that
