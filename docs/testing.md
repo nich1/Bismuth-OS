@@ -22,6 +22,23 @@ agent and the pull request checks all run exactly the same thing.
 Nightly jobs run on the code host's own machines. Agents only look at what
 fails.
 
+## Feature-map inline spans
+
+The map tests in `xtask/src/main.rs` check equal-length maximal backtick
+runs (including double, triple and longer delimiters), unequal runs inside
+spans, unmatched runs and recovery to later spans, adjacent spans, Unicode
+and empty input. They exercise required-row coverage and missing-path errors
+through `map_problems`, as well as extraction. Existing fence tests apply
+to both extraction and coverage.
+
+The scanner follows only the delimiter-matching rule of
+[CommonMark 0.31.2 section 6.1](https://spec.commonmark.org/0.31.2/#code-spans)
+on each eligible line. It is not a conforming Markdown parser: multiline
+spans and normalization, HTML/autolink precedence and backslash-escape
+interpretation are outside its scope. Raw span content still needs a slash
+and no whitespace, and trailing slashes are removed. Only lines starting
+with a pipe after leading whitespace can cover required files.
+
 ## Boot scenarios
 
 `cargo xtask test` builds the boot stage and the kernel with their
