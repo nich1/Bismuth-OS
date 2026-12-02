@@ -4,7 +4,7 @@ Bismuth is an original operating system written in Rust. It is not based on Linu
 
 ## Status
 
-Early. A boot stage starts under UEFI firmware in QEMU, prints a line, and reads and checks the kernel file from its disk. The kernel program is built alongside it, but nothing loads it yet.
+Bismuth is in early development. See the [feature map](docs/map.md) for current features and [testing documentation](docs/testing.md) for how they are verified.
 
 ## Direction
 
