@@ -645,9 +645,28 @@ a controlled missing-QEMU boot step. It checks the real environment read,
 forwarding, output and exit status for absent, empty and `0` values (exit
 3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
 and panic hook change; installed QEMU is untouched. This does not test real
-QEMU discovery, actual rule-table dispatch, or boot child registration.
-The line making each step runnable with the real rule table remains
-unguarded: a different table there would pass.
+QEMU discovery or boot child registration.
+
+A separate subprocess calls actual `check()` with its real plan. At the
+entry to `runnable`, a replacement used only by this test thread records
+each step's name and action and checks the addresses of all six supplied
+rule functions. It returns work that only records when it runs and reports
+success, before `runnable` reaches its normal action-to-work conversion.
+The recorded calls and executions must match a separately specified ordered
+plan, which is also checked against the workspace and allowed command
+arguments. The parent checks every report and the success verdict.
+
+Before entering `check`, the helper calls `runnable` once and discards the
+returned work. The recorded call must show that the replacement is active;
+removing it therefore fails before recursive cargo, build or QEMU work can
+start. The parent runs only this helper, which is excluded from ordinary
+test runs, with one test thread and a ten-second limit. It requires separate
+entry and completion lines. This checks the plan and rule functions passed
+to `runnable`, and the order and completeness of executing its returned
+replacements. It does not exercise `runnable`'s normal conversion body,
+the actual rule bodies, command-line command selection, or the external
+programs those steps would start. The initial probe cannot prevent a fault
+that bypasses the replacement selectively after the probe.
 
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
