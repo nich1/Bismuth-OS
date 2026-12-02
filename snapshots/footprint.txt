@@ -102,7 +102,7 @@ unsafe blocks in boot/src/report.rs: 0
 unsafe blocks in boot/src/serial.rs: 3
 unsafe blocks in boot/src/uefi.rs: 4
 unsafe blocks in boot/src/uefi/boot_services.rs: 13
-unsafe blocks in boot/src/uefi/file.rs: 13
+unsafe blocks in boot/src/uefi/file.rs: 16
 unsafe blocks in boot/src/uefi/graphics.rs: 3
 unsafe blocks in descriptors/src/lib.rs: 0
 unsafe blocks in descriptors/src/tests.rs: 0
@@ -266,7 +266,7 @@ unsafe fn declarations in boot/src/report.rs: 0
 unsafe fn declarations in boot/src/serial.rs: 0
 unsafe fn declarations in boot/src/uefi.rs: 2
 unsafe fn declarations in boot/src/uefi/boot_services.rs: 3
-unsafe fn declarations in boot/src/uefi/file.rs: 1
+unsafe fn declarations in boot/src/uefi/file.rs: 2
 unsafe fn declarations in boot/src/uefi/graphics.rs: 0
 unsafe fn declarations in descriptors/src/lib.rs: 0
 unsafe fn declarations in descriptors/src/tests.rs: 0
