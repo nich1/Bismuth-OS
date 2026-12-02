@@ -1168,9 +1168,15 @@ refused with `the record of device mappings is full, ranges: 32` before
 anything is mapped; a range is never mapped and then forgotten. Whole
 pages are recorded, so two devices whose registers share a page cannot
 both be mapped; a driver needing both would share the one mapping.
-`space::commit` records a plan only if it still fits: one made before
-another was committed is refused, changing nothing. All of this holds
-only if every mapping is recorded in the same area, and there is one:
+`space::commit` first checks that the plan starts at the next address
+still available. If another plan was committed meanwhile, it refuses
+with `the device area has advanced since the mapping was planned`, even
+when enough space remains. A plan at the current starting address that
+is too long instead reports `the range does not fit what is left of the
+device area, pages: <count>`. Each refusal leaves both the next address
+and the record of physical ranges unchanged. `device::map` makes its
+plan and commits it immediately, before building the mapping. All of
+this holds only if every mapping is recorded in the same area, and there is one:
 the kernel's, lent once by `space::device_area`, its constructor private
 outside the tests ("Records that live for the whole run").
 
