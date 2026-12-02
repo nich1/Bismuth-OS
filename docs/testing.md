@@ -639,10 +639,15 @@ the check's own steps names the rule it runs (map, footprint, kernel file,
 reproducible kernel file, boot test). One test holds each rule to the part
 of the rule table it calls, and another holds each entry of the real table
 to the function it must be, compared by address so the slow ones do not
-run. Two lines in `check()` no unit test reaches: the one that passes what
-it reads of `BISMUTH_REQUIRE_QEMU` on to the step runner, and the one that
-makes each step runnable with the real rule table. A different table there
-would pass every unit test.
+run. A bounded subprocess test calls actual `check()` with a thread-local,
+test-only replacement for its runnable steps: a successful step followed by
+a controlled missing-QEMU boot step. It checks the real environment read,
+forwarding, output and exit status for absent, empty and `0` values (exit
+3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
+and panic hook change; installed QEMU is untouched. This does not test real
+QEMU discovery, actual rule-table dispatch, panic cleanup through `check`,
+or boot child registration. The line making each step runnable with the
+real rule table remains unguarded: a different table there would pass.
 
 A panic in `check` or `test` stops the QEMU process that is running before
 the program ends. With `panic = "abort"` nothing is dropped on a panic, so

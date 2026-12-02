@@ -3935,6 +3935,14 @@ fn qemu_required(variable: impl FnOnce(&str) -> Option<String>) -> bool {
     variable("BISMUTH_REQUIRE_QEMU").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+#[cfg(test)]
+thread_local! {
+    // A subprocess can replace the work without bypassing check's environment,
+    // panic hook, reporting or exit path. Other test threads keep the real steps.
+    static CHECK_STEPS_OVERRIDE: std::cell::RefCell<Option<Vec<Runnable<'static>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Runs every check the pull request pipeline runs, printing a line per step
 /// and a last line saying how it ended. Exits with [`CHECK_NOT_RUN_EXIT`] if
 /// only the boot test could not run, for lack of QEMU; with
@@ -3955,6 +3963,9 @@ fn check() -> Result<()> {
         .into_iter()
         .map(|(name, action)| runnable(name, action, RULES))
         .collect();
+    #[cfg(test)]
+    let steps =
+        CHECK_STEPS_OVERRIDE.with(|replacement| replacement.borrow_mut().take().unwrap_or(steps));
     match run_steps(steps, require_qemu, &CURRENT_STEP, &mut |line| {
         println!("{line}")
     }) {

@@ -574,3 +574,121 @@ fn a_passing_scenario_shows_the_lines_the_boot_printed() {
         Err("serial output did not contain \"PLACED wp=?\" in order".to_string())
     );
 }
+
+/// Re-executed alone: check changes the panic hook and exits the process.
+#[test]
+#[ignore = "subprocess helper for check's environment forwarding"]
+fn check_environment_helper() {
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_ENV_HELPER").as_deref(),
+        Ok("run")
+    );
+    crate::CHECK_STEPS_OVERRIDE.with(|steps| {
+        *steps.borrow_mut() = Some(vec![
+            ("environment probe", Box::new(|| Ok(String::new()))),
+            (
+                "boot test",
+                Box::new(|| Err(Stop::QemuMissing("controlled missing QEMU".into()))),
+            ),
+        ]);
+    });
+    // With one test thread, libtest leaves its test-name prefix on this line.
+    println!("\nBISMUTH_CHECK_ENV_HELPER_REACHED_126");
+    crate::check().expect("check returns only on success");
+    panic!("check unexpectedly returned");
+}
+
+/// Own the helper until it has exited, including on an assertion or timeout.
+struct CheckHelper(std::process::Child);
+
+impl Drop for CheckHelper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn check_forwards_the_real_qemu_environment() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    for (value, exit, verdict) in [
+        (None, 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some(""), 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some("0"), 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some("1"), 1, "check FAILED at boot test"),
+        (Some("false"), 1, "check FAILED at boot test"),
+        (Some("00"), 1, "check FAILED at boot test"),
+        (Some(" 0"), 1, "check FAILED at boot test"),
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "check_tests::check_environment_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_CHECK_ENV_HELPER", "run")
+            .env_remove("BISMUTH_REQUIRE_QEMU")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(value) = value {
+            command.env("BISMUTH_REQUIRE_QEMU", value);
+        }
+        let mut child = CheckHelper(command.spawn().expect("check helper starts"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "check helper timed out: {value:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut stdout = String::new();
+        child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(exit), "{value:?}: {stdout}\n{stderr}");
+        assert!(stderr.is_empty(), "{value:?}: {stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        assert!(
+            lines.contains(&"BISMUTH_CHECK_ENV_HELPER_REACHED_126"),
+            "{stdout}"
+        );
+        let check_lines: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("check") || line.starts_with("boot test"))
+            .collect();
+        let missing = if exit == 3 {
+            "check: boot test: NOT RUN: controlled missing QEMU"
+        } else {
+            "check: boot test: FAILED: QEMU is not installed and BISMUTH_REQUIRE_QEMU is set: controlled missing QEMU"
+        };
+        assert_eq!(
+            check_lines,
+            ["check: environment probe: ok", missing, verdict],
+            "{value:?}: {stdout}"
+        );
+        assert_eq!(lines.last().copied(), Some(verdict), "{value:?}: {stdout}");
+        assert!(!lines.contains(&"check passed"), "{value:?}: {stdout}");
+    }
+}
