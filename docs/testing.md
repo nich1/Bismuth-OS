@@ -22,6 +22,23 @@ agent and the pull request checks all run exactly the same thing.
 Nightly jobs run on the code host's own machines. Agents only look at what
 fails.
 
+## Feature-map inline spans
+
+The map tests in `xtask/src/main.rs` check equal-length maximal backtick
+runs (including double, triple and longer delimiters), unequal runs inside
+spans, unmatched runs and recovery to later spans, adjacent spans, Unicode
+and empty input. They exercise required-row coverage and missing-path errors
+through `map_problems`, as well as extraction. Existing fence tests apply
+to both extraction and coverage.
+
+The scanner follows only the delimiter-matching rule of
+[CommonMark 0.31.2 section 6.1](https://spec.commonmark.org/0.31.2/#code-spans)
+on each eligible line. It is not a conforming Markdown parser: multiline
+spans and normalization, HTML/autolink precedence and backslash-escape
+interpretation are outside its scope. Raw span content still needs a slash
+and no whitespace, and trailing slashes are removed. Only lines starting
+with a pipe after leading whitespace can cover required files.
+
 ## Boot scenarios
 
 `cargo xtask test` builds the boot stage and the kernel with their
@@ -171,7 +188,60 @@ prints its name and time, and a passing one the lines it matched as the
 boot printed them, so where an expected line has a range or a `?`, the
 value seen is shown.
 
+The physical-map fault addresses are exact. `fault-run-map` must report
+both RIP and CR2 at the physical-map base plus the frame page number from
+its earlier, bounded `PHYSICAL MAP` proof line times 4096. Missing evidence
+or arithmetic overflow fails. `fault-read-hole` must report CR2 at
+`0xffff800080000000`: physical 2 GiB in the host's 5 GiB fixture,
+independently of the kernel's hole search. Another byte or page inside
+the same map is not accepted. Other fault address ranges are unchanged.
+
+## Installed interrupt-gate policy
+
+Before `TABLES OK`, every takeover reads the installed IDT base and
+checks the actual owned static's 256 encoded gates: interrupt type `0xE`,
+DPL 3 exactly for vectors 3 and 4 and 0 elsewhere, IST 1 for vector 8,
+2 for vector 2, 3 for vector 18 and 0 elsewhere. The check uses independent
+expectations, not the builder's privilege match or emergency-stack table.
+The existing normal boot assertion therefore fails if this check reports
+`TABLES ERROR` and exits with failure code 67 instead of 65.
+
+These are not separate permanent boot scenarios. Construction faults
+such as DPL 0 on vector 3, DPL 3 on vector 255, trap gates, IST 4 on
+vector 8, or an installed base 16 bytes past the owned table are rejected
+before `TABLES OK`; the normal scenario then fails.
+
+`cargo xtask mutate --file kernel/src/takeover.rs` refuses this file:
+no host test compiles it. Host mutation testing provides no coverage of
+these hardware-only checks. The boot check detects policy mismatches;
+it does not exercise ring 3, hardware DPL enforcement, the IDTR limit,
+or NMI or machine-check delivery.
+
 ## The screen
+
+The host regression `cargo test -p xtask kernel_mirror` compiles the
+actual mirror module, including `show`, with hardware screen setup excluded.
+One test uses its existing static through Early, Shown and Off: split
+pieces become complete early lines, normal calls release the flag, text
+arriving with the flag held is neither collected nor dispatched, a later
+line succeeds, and Off stops collection. The held flag is set with no
+reference into the static alive, so removing the refusal guard during
+mutation testing cannot alias a live mutable borrow.
+
+The same sequence fills the early buffer, checks exact retained/lost byte
+counts and truncated replay with its added newline, and checks that an
+unfinished line survives `show` without drawing until completed. A second
+`show` clears a fresh dirty console and returns zero replay counts; later
+complete lines draw there. Both consoles have bounded pixel and grid
+allocations safely lent for the static lifetime. Pixel snapshots are copied
+under the ordinary flag through the display library's existing host
+read-back API; no backing alias or reset is kept. Explicit expected text
+rendered by an independent local console supplies the pixel oracle, with
+separate cursor, count and background checks. This tests mirror integration,
+not the renderer independently. It does not exercise serial-before-screen
+integration, actual fault or interrupt delivery, multicore ordering,
+frame-buffer mapping or grid lending; the helper tests and QEMU scenarios
+remain.
 
 Three scenarios look at QEMU's screen, not only the serial port. Their
 kernel files are built with the `wait-at-end` feature, which makes the
@@ -323,7 +393,15 @@ boot test exercises it. Naming that package with `--package` for a file
 The first line of the output names the tests and why
 they were chosen. `--test "<arguments>"` gives other arguments for `cargo
 test`, and is taken whatever the default would have been, refused file
-included. `--only` and `--lines` narrow the changes. `--lines` takes one
+included. With an explicit `--file`, it also allows a test-only helper file
+(for example, `--file xtask/src/skills.rs --test "--package xtask skills::"`),
+including a `tests.rs` file or one in a `tests` folder. The file must still
+be a Rust file git sees in the repository and belong to the selected package.
+The scanner still excludes `#[test]` bodies and items under a test-only `cfg`
+inside that file; helpers must be outside those items. Package selection
+continues to exclude test-only files even with `--test`. The caller must choose
+tests that compile and exercise the helper; code those tests do not build
+comes back as not noticed. `--only` and `--lines` narrow the changes. `--lines` takes one
 range of lines or several separated by commas, and may be given more than
 once; the ranges are merged where they overlap or meet, and a range that
 is reversed, starts at 0 or ends past the file's last line is refused.
@@ -567,9 +645,28 @@ a controlled missing-QEMU boot step. It checks the real environment read,
 forwarding, output and exit status for absent, empty and `0` values (exit
 3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
 and panic hook change; installed QEMU is untouched. This does not test real
-QEMU discovery, actual rule-table dispatch, or boot child registration.
-The line making each step runnable with the real rule table remains
-unguarded: a different table there would pass.
+QEMU discovery or boot child registration.
+
+A separate subprocess calls actual `check()` with its real plan. At the
+entry to `runnable`, a replacement used only by this test thread records
+each step's name and action and checks the addresses of all six supplied
+rule functions. It returns work that only records when it runs and reports
+success, before `runnable` reaches its normal action-to-work conversion.
+The recorded calls and executions must match a separately specified ordered
+plan, which is also checked against the workspace and allowed command
+arguments. The parent checks every report and the success verdict.
+
+Before entering `check`, the helper calls `runnable` once and discards the
+returned work. The recorded call must show that the replacement is active;
+removing it therefore fails before recursive cargo, build or QEMU work can
+start. The parent runs only this helper, which is excluded from ordinary
+test runs, with one test thread and a ten-second limit. It requires separate
+entry and completion lines. This checks the plan and rule functions passed
+to `runnable`, and the order and completeness of executing its returned
+replacements. It does not exercise `runnable`'s normal conversion body,
+the actual rule bodies, command-line command selection, or the external
+programs those steps would start. The initial probe cannot prevent a fault
+that bypasses the replacement selectively after the probe.
 
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
