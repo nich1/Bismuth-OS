@@ -5967,8 +5967,13 @@ mod tests {
         assert_eq!(scrolling.lines[..count - 1], normal.lines[..count - 1]);
         assert_eq!(scrolling.lines.last(), normal.lines.last());
         assert!(scrolling.lines[count - 1].starts_with("BISMUTH KERNEL SCROLL line=1 bcd"));
-        assert!(scrolling.lines[count + 38].starts_with("BISMUTH KERNEL SCROLL line=40 "));
-        assert_eq!(scrolling.lines[count + 38].len(), 200);
+        let final_scroll = &scrolling.lines[count + 38];
+        assert!(final_scroll.starts_with("BISMUTH KERNEL SCROLL line=40 "));
+        assert_eq!(final_scroll.len(), 545);
+        assert_eq!(
+            final_scroll.get(512..),
+            Some("cdefghijklmnopqrstuvwxyzabcdefghi")
+        );
     }
 
     #[test]

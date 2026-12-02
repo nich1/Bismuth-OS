@@ -248,8 +248,9 @@ kernel files are built with the `wait-at-end` feature, which makes the
 kernel halt at its last line instead of making QEMU exit, so that the
 screen stays as it was drawn: `screen`, a normal boot; `screen-scroll`,
 a normal boot whose kernel is built with `screen-scroll` too and prints
-forty lines more just before its last (`screen::scroll_line`, every
-fifth 200 characters long, so that it wraps), so that with the boot's
+forty lines more just before its last (`screen::scroll_line`, seven
+lines wrap at 200 characters and the fortieth is 545, crossing the
+512-byte line buffer), so that with the boot's
 own lines the 50 rows scroll many times; and `screen-fault`, the
 `fault-invalid-opcode` fault, whose `FAULT` line must be on the screen
 as well. QEMU runs with no window, as always; the test
