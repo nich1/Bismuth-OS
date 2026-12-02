@@ -3085,9 +3085,23 @@ fn test(update: bool) -> Result<()> {
     boot_scenarios(update)
 }
 
+// Only the isolated test helper replaces the expensive boot workload.
+#[cfg(test)]
+type BootWorkload = fn(bool) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static BOOT_WORKLOAD: std::cell::Cell<Option<BootWorkload>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds and boots the boot scenarios, as [`test`] says, without a panic
 /// hook of its own: `check` runs it with its own.
 fn boot_scenarios(update: bool) -> Result<()> {
+    #[cfg(test)]
+    if let Some(workload) = BOOT_WORKLOAD.get() {
+        return workload(update);
+    }
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);

@@ -705,6 +705,18 @@ shown with a firmware that has nothing to start, and to be expected of a
 hung boot. A guest still printing ended QEMU by itself in every try, once
 its output had no reader.
 
+The boot-test entry has a separate subprocess regression in
+`xtask/src/check_tests.rs`. An ignored helper calls the real
+`test(false)` with a thread-local, test-only boot workload that registers
+a live waiting git child and then panics. It checks that the installed hook
+cleared the child before its fallback cleanup, and prints a completion
+marker only after that check. The parent bounds its wait and requires both
+success and the marker. Removing the installation call fails this test;
+fallback cleanup still stops the child. The parent installs no hooks and
+changes no environment variables. This covers the unwinding test executable
+and the test-entry installation, not production abort behavior, the check
+entry's installation, or boot's child-registration wiring.
+
 ## Rules
 
 - **Nothing merges with a failing check.**
