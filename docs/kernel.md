@@ -829,7 +829,13 @@ lists more regions than the kernel copies (256): <n>`, `the regions are
 out of order at <address>`, `no usable memory at or above 1 MiB`, `no
 usable range holds the copy of the regions and the bitmap, pages: <n>`,
 `the block is not usable memory at <address>` (the lend refused it), `the
-tracker refused the range at <address>`, `the block's frame was not
+tracker requires a 4 KiB aligned address at <address>`, `the tracker refused
+a range with zero pages at <address>`, `the tracker refused an overflowing
+range at <address>`, `the tracker's bitmap is too small at <address>`, `the
+address or range is outside the tracker at <address>`, `the range overlaps
+usable frames in the tracker at <address>`, `the range contains a frame in
+use in the tracker at <address>`, `the frame is not in use in the tracker
+at <address>`, `the block's frame was not
 handed out at <address>`, `the counts are not the ones expected`, `the
 recount differs from the counts`, `the frame tracker is set up already`
 (a second setup, refused before anything is lent; no boot reaches it,
