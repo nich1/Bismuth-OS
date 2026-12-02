@@ -487,12 +487,13 @@ its own segment, task state segment and interrupt tables
 address, makes the window into bytes (`kernel/src/handoff.rs`) and reads
 the structure with the `handoff` library's reader. If either fails it
 prints `BISMUTH KERNEL HANDOFF ERROR:` and what is wrong (for example
-`the marker is wrong`) and stops the same way; otherwise it prints
-`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`: the
-number of regions, the reader's sum of usable pages, and the sum of the
-pages of the kernel's own kind. A structure of version 1.0, which has no
-physical map, is refused with `BISMUTH KERNEL HANDOFF ERROR: version 1.0
-has no physical map`. Then it checks the map of physical memory from its
+`the marker is wrong`) and stops the same way. After reading the structure,
+the kernel looks for the physical map. Version 1.0 has none, so the kernel
+prints `BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map`
+and stops. With valid map fields it prints
+`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`, giving
+the number of regions, the reader's sum of usable pages, and the sum of the
+pages of the kernel's own kind. Then it checks the map of physical memory from its
 own side (`docs/kernel.md`, "The map of physical memory"). The rest of
 the list it does not check: a broken mapping or a missing `NXE` makes it
 fault instead, and the boot stage's own checks come first.
@@ -825,8 +826,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
    target/boot-damaged-madt-copy), one with `damage-hpet` (kept in
    target/boot-damaged-hpet), one with `unreadable-tables` (kept in
-   target/boot-unreadable-tables), one more
-   kernel file for each of the kernel's `fault-*` features, which
+   target/boot-unreadable-tables), and one with `legacy-handoff`, which
+   writes a version 1.0 hand-off (kept in target/boot-legacy). It builds
+   one more kernel file for each of the kernel's `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses, its NVMe line and its screen line are printed, on the kernel's own address
    table,
