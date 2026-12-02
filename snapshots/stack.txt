@@ -11,11 +11,11 @@ TIMER stack in fault-interrupts-on: 11696
 TIMER stack in fault-read-hole: 11680
 TIMER stack in screen-scroll: 11760
 TIMER stack deepest: 11760 in screen-scroll; 4624 under the bound of 16384
-PCI WALK stack: 17496
-PCI WALK stack in fault-read-hole: 17512
+PCI WALK stack: 17528
+PCI WALK stack in fault-read-hole: 17544
 PCI WALK stack in mcfg-refused: 6696
-PCI WALK stack in screen-scroll: 17592
-PCI WALK stack deepest: 17592 in screen-scroll; 15176 under the bound of 32768
+PCI WALK stack in screen-scroll: 17624
+PCI WALK stack deepest: 17624 in screen-scroll; 15144 under the bound of 32768
 scenario acpi-root-in-hole: PHYSICAL MAP
 scenario acpi-root-past-reach: PHYSICAL MAP
 scenario acpi-root-unlisted: PHYSICAL MAP

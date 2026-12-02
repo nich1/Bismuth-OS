@@ -129,7 +129,7 @@ impl pci::Space for Ecam<'_> {
         )?;
         self.buses.add(segment, bus, registers);
         Ok(Mapped {
-            virtual_start: planned.virtual_start,
+            virtual_start: planned.virtual_start(),
             frames,
         })
     }
@@ -199,8 +199,8 @@ pub fn check_pages(
     // table in CR3, whose tables are the kernel's and the boot stage's,
     // in memory the map covers; callers pass the kernel's copied regions.
     let mut reader = unsafe { physical::Tables::new(physical, regions) };
-    for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
-        let at = planned.virtual_start + offset;
+    for offset in (0..planned.length()).step_by(bismuth_handoff::PAGE_SIZE as usize) {
+        let at = planned.virtual_start() + offset;
         let found = bismuth_paging::translate_caching(&mut reader, root, at);
         if reader.outside.is_some() {
             return Err(DeviceError::NotAsMapped(at));

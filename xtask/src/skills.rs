@@ -14,7 +14,7 @@ const SKILLS: &str = ".claude/skills";
 /// - it starts with a front matter of `name: <folder>` and a
 ///   `description:`, between `---` lines;
 /// - it has at least one numbered step, written `<n>. **<what>.**` at the
-///   start of a line, numbered from 1 without a gap under each heading; a
+///   start of a line after indentation, numbered from 1 without a gap under each heading; a
 ///   line that starts `<n>. ` is a step, and one not written that way is
 ///   reported;
 /// - every step has a line that starts with `*Check:*`, after its
@@ -46,20 +46,34 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
             problems.push(format!("step {number} has no `*Check:*` line"));
         }
     };
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut outside_fences = Vec::new();
     for line in &lines {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        let marker = trimmed.as_bytes().first().copied();
+        let run = trimmed
+            .bytes()
+            .take_while(|byte| Some(*byte) == marker)
+            .count();
+        if let Some((delimiter, length)) = fence {
+            outside_fences.push("");
+            if marker == Some(delimiter) && run >= length && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence {
+        if matches!(marker, Some(b'`' | b'~')) && run >= 3 {
+            outside_fences.push("");
+            fence = Some((marker.unwrap(), run));
             continue;
         }
+        outside_fences.push(*line);
         if line.starts_with('#') {
             close(&mut open, &mut problems);
             expected = 1;
             continue;
         }
+        let line = trimmed;
         let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 && line[digits..].starts_with(". ") {
             close(&mut open, &mut problems);
@@ -80,10 +94,13 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
         }
     }
     close(&mut open, &mut problems);
+    if fence.is_some() {
+        problems.push("has an unterminated fenced code block".into());
+    }
     if steps == 0 {
         problems.push("has no numbered steps".into());
     }
-    let table: Vec<&str> = lines
+    let table: Vec<&str> = outside_fences
         .iter()
         .skip_while(|line| **line != "## When a step fails")
         .skip(1)
@@ -186,4 +203,140 @@ fn a_skill_out_of_shape_is_reported() {
     let none = "---\nname: x\ndescription: Do x.\n---\n\n## When a step fails\n\n\
                 | Situation | Do this |\n|---|---|\n| a | b |\n";
     assert_eq!(shape_problems("x", none), ["has no numbered steps"]);
+}
+
+fn procedure(body: &str) -> String {
+    format!(
+        "---\nname: x\ndescription: Do x.\n---\n{body}\n## When a step fails\n\n| Situation | Do this |\n|---|---|\n| It fails | Stop |\n"
+    )
+}
+
+#[test]
+fn indented_steps_are_checked() {
+    for indent in [" ", "   ", "\t"] {
+        assert_eq!(
+            shape_problems(
+                "x",
+                &procedure(&format!(
+                    "{indent}1. **One.**\n *Check:* done.\n{indent}2. **Two.**\n *Check:* done."
+                ))
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            shape_problems(
+                "x",
+                &procedure(&format!("1. **One.**\n *Check:* done.\n{indent}3. Three."))
+            ),
+            [
+                "step 3 is not written `3. **<what>.**`",
+                "step 3 comes where step 2 should",
+                "step 3 has no `*Check:*` line"
+            ]
+        );
+    }
+}
+
+#[test]
+fn fences_skip_steps_headings_and_checks() {
+    for (opener, closer) in [
+        ("```sh", "```"),
+        ("~~~sh", "~~~"),
+        ("  ````", "  ````` \t"),
+        ("\t~~~~text", "~~~~~"),
+    ] {
+        let body = format!(
+            "1. **One.**\n{opener}\n# comment\n9. not a step\n*Check:* not a check\n{closer}\n"
+        );
+        assert_eq!(
+            shape_problems("x", &procedure(&body)),
+            ["step 1 has no `*Check:*` line"],
+            "{opener}"
+        );
+        assert_eq!(
+            shape_problems(
+                "x",
+                &procedure(&format!(
+                    "{body}*Check:* done.\n2. **Two.**\n*Check:* done."
+                ))
+            ),
+            Vec::<String>::new(),
+            "{opener}"
+        );
+    }
+}
+
+#[test]
+fn fence_closers_must_match() {
+    for (opener, false_closer, closer) in [
+        ("````", "```", "````"),
+        ("~~~~", "~~~", "~~~~"),
+        ("```", "~~~", "```"),
+        ("~~~", "```", "~~~"),
+        ("```", "```text", "```"),
+        ("~~~", "~~~text", "~~~"),
+    ] {
+        let body = format!(
+            "1. **One.**\n*Check:* done.\n{opener}\n{false_closer}\n9. not a step\n{closer}\n2. **Two.**\n*Check:* done."
+        );
+        assert_eq!(
+            shape_problems("x", &procedure(&body)),
+            Vec::<String>::new(),
+            "{opener} / {false_closer}"
+        );
+    }
+}
+
+#[test]
+fn unterminated_fences_are_reported() {
+    for opener in ["```", "~~~"] {
+        let text = format!(
+            "{}{opener}\n2. hidden\n",
+            procedure("1. **One.**\n*Check:* done.")
+        );
+        assert_eq!(
+            shape_problems("x", &text),
+            ["has an unterminated fenced code block"],
+            "{opener}"
+        );
+    }
+}
+
+#[test]
+fn short_delimiters_and_other_characters_are_not_fences() {
+    for text in ["`", "``", "~", "~~", "---", "___", "aaa"] {
+        assert_eq!(
+            shape_problems(
+                "x",
+                &procedure(&format!("{text}\n1. **One.**\n*Check:* done."))
+            ),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn fenced_tables_do_not_satisfy_the_failure_section() {
+    let table_problem = "has no `## When a step fails` table headed `| Situation | Do this |` with rows of two cells";
+    for delimiter in ["```", "~~~"] {
+        let text = procedure("1. **One.**\n*Check:* done.");
+        let fenced = text.replace(
+            "## When a step fails",
+            &format!("{delimiter}\n## When a step fails"),
+        );
+        assert_eq!(
+            shape_problems("x", &format!("{fenced}{delimiter}\n")),
+            [table_problem]
+        );
+        let text = procedure(&format!(
+            "1. **One.**\n*Check:* done.\n{delimiter}\n## When a step fails\n| invalid |\n{delimiter}"
+        ));
+        assert_eq!(shape_problems("x", &text), Vec::<String>::new());
+        let text = procedure("1. **One.**\n*Check:* done.").replace(
+            "| It fails | Stop |",
+            &format!("{delimiter}\n| It fails | Stop |\n{delimiter}"),
+        );
+        assert_eq!(shape_problems("x", &text), [table_problem]);
+    }
 }
