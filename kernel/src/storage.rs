@@ -183,7 +183,7 @@ fn reach<'a>(
         ecam::map_device(memory, root, area, physical, block.base, block.length)
             .map_err(NvmeError::Map)?;
     let planned = *registers.planned();
-    let expected = pci::table_frames(planned.virtual_start, planned.length);
+    let expected = pci::table_frames(planned.virtual_start(), planned.length());
     if taken != expected {
         return Err(NvmeError::Frames {
             planned: expected,

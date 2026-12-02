@@ -762,12 +762,12 @@ fn map_checked(
     // in CR3, whose tables are the kernel's and the boot stage's, in
     // memory the map covers.
     let mut reader = unsafe { physical::Tables::new(physical) };
-    for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
+    for offset in (0..planned.length()).step_by(bismuth_handoff::PAGE_SIZE as usize) {
         let found =
-            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start + offset);
+            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start() + offset);
         if reader.outside.is_some() {
             return Err(space::DeviceError::NotAsMapped(
-                planned.virtual_start + offset,
+                planned.virtual_start() + offset,
             ));
         }
         space::check_mapped(&planned, offset, found)?;

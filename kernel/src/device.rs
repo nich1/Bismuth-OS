@@ -176,9 +176,9 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     let mapped = bismuth_paging::map_with_caching(
         tables,
         root,
-        planned.virtual_start,
-        planned.physical_start,
-        planned.length,
+        planned.virtual_start(),
+        planned.physical_start(),
+        planned.length(),
         space::DEVICE_PERMISSIONS,
         Caching::Uncached,
     );
@@ -191,10 +191,10 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     match mapped {
         Ok(()) => {}
         Err(bismuth_paging::Error::OutOfFrames) => return Err(DeviceError::NoFrame),
-        Err(_) => return Err(DeviceError::Refused(planned.virtual_start)),
+        Err(_) => return Err(DeviceError::Refused(planned.virtual_start())),
     }
     Ok(Registers {
-        address: planned.address,
+        address: planned.address(),
         length,
         planned,
     })
@@ -279,7 +279,7 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!(next.virtual_start, space::DEVICE_BASE + 0x4000);
+        assert_eq!(next.virtual_start(), space::DEVICE_BASE + 0x4000);
         // Each page is checked twice through actual map, with a fresh
         // lender so a stale refusal cannot conceal a mapping attempt.
         for _ in 0..2 {
