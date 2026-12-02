@@ -3510,39 +3510,56 @@ fn boot(
     machine: Option<&str>,
     devices: &[String],
 ) -> Result<Booted> {
-    let mut qemu = qemu_command(disk, memory)?;
-    qemu.args(devices);
-    if let Some(cpu) = cpu {
-        qemu.args(["-cpu", cpu]);
-    }
-    if let Some(processors) = processors {
-        qemu.args(["-smp", processors]);
-    }
-    if no_display {
-        qemu.args(["-vga", "none"]);
-    }
-    if ramfb {
-        qemu.args(["-vga", "none", "-device", "ramfb"]);
-    }
-    let listener = match capture {
-        Some(_) => {
-            let listener = screen::Listener::new()?;
-            qemu.args(listener.qemu_args()?);
-            Some(listener)
+    let prepare = || -> Result<_> {
+        let mut qemu = qemu_command(disk, memory)?;
+        qemu.args(devices);
+        if let Some(cpu) = cpu {
+            qemu.args(["-cpu", cpu]);
         }
-        None => None,
+        if let Some(processors) = processors {
+            qemu.args(["-smp", processors]);
+        }
+        if no_display {
+            qemu.args(["-vga", "none"]);
+        }
+        if ramfb {
+            qemu.args(["-vga", "none", "-device", "ramfb"]);
+        }
+        let listener = match capture {
+            Some(_) => {
+                let listener = screen::Listener::new()?;
+                qemu.args(listener.qemu_args()?);
+                Some(listener)
+            }
+            None => None,
+        };
+        if let Some(machine) = machine {
+            qemu.args(["-machine", machine]);
+        }
+        qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        Ok((qemu, listener))
     };
-    if let Some(machine) = machine {
-        qemu.args(["-machine", machine]);
-    }
-    qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
-        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+    #[cfg(not(test))]
+    let (mut qemu, listener) = prepare()?;
+    #[cfg(test)]
+    let (mut qemu, listener) = check_tests::BOOT_COMMAND_OVERRIDE.with(|replacement| {
+        match replacement.borrow_mut().take() {
+            Some(command) => Ok((command, None)),
+            None => prepare(),
+        }
+    })?;
+    qemu.stdin(Stdio::null()).stdout(Stdio::piped());
 
     let (id, stdout) = CHILDREN
         .spawn(&mut qemu)
         .map_err(|error| format!("could not start QEMU: {error}"))?;
+    #[cfg(test)]
+    check_tests::BOOT_REGISTERED_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow_mut().take() {
+            observer(id);
+        }
+    });
     let Some(mut stdout) = stdout else {
         CHILDREN.stop(id);
         return Err("QEMU was started without its output piped".into());

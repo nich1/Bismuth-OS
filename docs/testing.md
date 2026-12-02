@@ -681,6 +681,21 @@ cleanup, which cannot supply the waited killed-child proof. This covers the real
 host test build, not the production abort profile, actual `boot()` child
 registration, or a real QEMU hang.
 
+A bounded subprocess calls actual `boot()` with only command preparation
+replaced by a test-only, thread-local override. It starts one exact ignored
+native test helper, whose readiness file names its PID, and observes that
+same child still live in global `CHILDREN`. The post-registration observer
+calls existing `stop_all`, requires that PID's waited unsuccessful exit and
+an empty registry, then prints the proof required by the parent. No QEMU
+discovery, firmware copying, monitor or device work runs; capture is absent.
+This tests boot registration, not hook installation again. The helper's
+natural ten-second expiry and fallback release both succeed, so neither
+supplies the killed-child proof. Readiness has a five-second deadline and
+the outer helper a fifteen-second deadline; output goes to regular files
+so collection does not wait on inherited pipe handles. Failed or forcibly
+killed tests can leave a small temporary directory; a native child whose
+registration is lost ends by its own deadline even if fallback cannot run.
+
 A panic in `check` or `test` stops the QEMU process that is running before
 the program ends. If the child-process list is locked when the panic hook
 runs, cleanup skips it to avoid waiting forever for a lock held by the
