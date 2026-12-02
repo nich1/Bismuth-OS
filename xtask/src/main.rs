@@ -170,8 +170,8 @@ code host tasks (need gh, GitHub's command-line tool):
           base branch, main unless given
   pr-edit --body-file <path>
   pr-ready
-  pr-wait [<number>]
-          wait for every check on the pull request to finish";
+  pr-wait [--fresh] [<number>]
+          wait for checks, or capture a baseline and wait for two new workflow runs";
 
 /// The Rust target for programs the UEFI firmware can load.
 const UEFI_TARGET: &str = "x86_64-unknown-uefi";
@@ -262,6 +262,8 @@ fn main() -> ExitCode {
         ] => host::pr_open(title, body, base, true),
         ["pr-edit", "--body-file", body] => host::pr_edit(body),
         ["pr-ready"] => host::pr_ready(),
+        ["pr-wait", "--fresh"] => host::pr_wait_fresh(None),
+        ["pr-wait", "--fresh", n] if is_number(n) => host::pr_wait_fresh(Some(n)),
         ["pr-wait"] => host::pr_wait(None),
         ["pr-wait", n] if is_number(n) => host::pr_wait(Some(n)),
         _ => {
