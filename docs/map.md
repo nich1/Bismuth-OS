@@ -99,7 +99,9 @@ files load the same pages (`docs/boot.md`, "The kernel file").
 
 `cargo xtask test` also lays out one disk per boot scenario under
 target/boot-scenarios, each with the boot stage and its own kernel file, or
-none. One of those kernel files is built to panic on entry, one more
+none. The `linked-low` fixture moves the entry and every loadable segment
+by the same distance, preserving the segments' alignment. One of those
+kernel files is built to panic on entry, one more
 for each deliberate fault, one to cut its usable regions so
 the frame tracker's bitmap fits nowhere, one to leave its timer masked, one disk gets a boot stage built
 to damage the hand-off structure (kept in target/boot-damaged), one a
