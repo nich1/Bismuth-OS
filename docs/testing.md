@@ -55,7 +55,7 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty-three scenarios: the forty-one rows of the table in
+There are fifty-four scenarios: the forty-two rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -83,11 +83,11 @@ behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
 three whose screen the test captures and compares (a good boot, one
-that prints enough to scroll, and a fault, below), five where the
+that prints enough to scroll, and a fault, below), six where the
 kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
-a MADT with one bit flipped), a kernel that finds no usable range
+one at 4 KiB in mapped usable RAM; a MADT with one bit flipped), a kernel that finds no usable range
 large enough for its frame tracker's bitmap, a machine without an HPET
 (the timer is measured against the interval timer), one without an HPET
 or an interval timer, a kernel whose timer never fires, and the

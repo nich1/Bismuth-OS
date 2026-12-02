@@ -365,8 +365,9 @@ build with the `damage-handoff` feature also damages the structure's
 marker once it is written, the one with `damage-physical-map` moves
 the map's base 4 KiB off 2 MiB, and the one with `move-physical-map`
 moves it by 512 GiB, under top-level entry 257, for the boot test. The
-ones with `drop-acpi-root`, `move-acpi-root` and `unlisted-acpi-root`
-record no root pointer, one at 2 GiB or one at 640 KiB instead of the
+ones with `drop-acpi-root`, `move-acpi-root`, `unlisted-acpi-root` and
+`ram-acpi-root` record no root pointer, one at 2 GiB, one at 640 KiB,
+or one at 4 KiB in mapped usable RAM instead of the
 firmware's, and the one with `damage-madt` flips one bit of the
 firmware's MADT (the low bit of its OEM revision, byte 24) while boot
 services run, finding it with the ACPI reader through the identity
@@ -835,9 +836,10 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    structure's marker after writing it, a third with `damage-physical-map`,
    which moves the physical map's base in it off 2 MiB, a fourth with
    `move-physical-map`, which moves the base by 512 GiB to where nothing
-   is mapped, four more with `drop-acpi-root`, `move-acpi-root`,
-   `unlisted-acpi-root` and `damage-madt` (kept in target/boot-no-acpi,
-   target/boot-moved-acpi, target/boot-unlisted-acpi and
+   is mapped, five more with `drop-acpi-root`, `move-acpi-root`,
+   `unlisted-acpi-root`, `ram-acpi-root` and `damage-madt` (kept in
+   target/boot-no-acpi, target/boot-moved-acpi, target/boot-unlisted-acpi,
+   target/boot-ram-acpi and
    target/boot-damaged-madt), one with `move-listed-table` (kept in
    target/boot-moved-table), one with `damage-mcfg` (kept in
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
@@ -907,7 +909,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are fifty-three scenarios: the forty-one rows of the table below,
+There are fifty-four scenarios: the forty-two rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -1073,6 +1075,7 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to give a root pointer at 2 GiB | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 reaches past the map of physical memory`, and never `BISMUTH KERNEL OK` | 67 |
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to give a root pointer at 4 KiB in mapped usable RAM, `acpi-root-in-usable-ram` | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x1000 is not in ACPI memory`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000; the only MADT listed, so the line names it and no count), and never `BISMUTH KERNEL OK`. The kernel prints the MADT's skip line just before, which this scenario does not look for | 67 |
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line, no line for the display adapter (`0000:00:01.0`) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line, no line for the display adapter (`0000:00:01.0`, which `-vga none` leaves out; `ramfb` is not a PCI device) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
@@ -1110,7 +1113,7 @@ timed on the code host's machines.
 
 The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
-`unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
+`unlisted-acpi-root`, `ram-acpi-root`, `damage-madt`, `move-listed-table`,
 `damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,
 `panic-at-entry`, `fault-*`,
 `frames-no-room`, `nvme-stale-frames`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing

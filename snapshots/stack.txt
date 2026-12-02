@@ -17,6 +17,7 @@ PCI WALK stack in mcfg-refused: 6696
 PCI WALK stack in screen-scroll: 17576
 PCI WALK stack deepest: 17576 in screen-scroll; 15192 under the bound of 32768
 scenario acpi-root-in-hole: PHYSICAL MAP
+scenario acpi-root-in-usable-ram: PHYSICAL MAP
 scenario acpi-root-past-reach: PHYSICAL MAP
 scenario acpi-root-unlisted: PHYSICAL MAP
 scenario bad-signature: none
