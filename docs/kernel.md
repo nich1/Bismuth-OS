@@ -3230,11 +3230,17 @@ the flag taken for good: the screen stays as it was, and every later
 line, the fault's report among them, goes to the serial port only.
 
 The host test in `kernel/src/mirror.rs`, compiled through `xtask`, follows
-the actual static from Early (keeping text until the screen is ready) to Off (no screen) in one sequence. It checks split-line
-collection and replay, release after normal calls, refusal with the flag
+the actual static through Early, Shown and Off in one sequence. It checks
+split-line collection, release after normal calls, refusal with the flag
 already held and no borrow alive, successful later text, and no collection
-after Off. It does not deliver interrupts or faults or test multicore
-ordering, serial-before-screen integration or Shown rendering.
+after Off. Actual `show` clears owned host pixels, replays a truncated early
+buffer with exact retained/lost counts and its trailing newline, and keeps
+an incomplete line until later text completes it. A second `show` clears a
+fresh console, returns zero replay counts and receives subsequent lines.
+Pixel snapshots use the display library's host read-back API under the
+ordinary flag, with no unsafe fixture or static reset. The test does not
+deliver interrupts or faults or test multicore ordering, serial-before-screen
+integration, hardware screen setup, mapping or grid lending.
 
 **A fault report.** Interrupt handlers do print: every vector's stub
 calls `vectors::report`, so the non-maskable interrupt and the machine
