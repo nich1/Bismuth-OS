@@ -1316,11 +1316,19 @@ mod tests {
             kept.buses.add(0, bus, 100 + u32::from(bus));
             assert_eq!(kept.buses.last(), Some(&(100 + u32::from(bus))));
         }
-        for device in 0..70u8 {
+        for device in 0..63u8 {
             kept.functions
                 .add(&function(device % 40, device % 32, 0x8086, 0x0C_03_30));
         }
-        assert_eq!(kept.functions().count(), MAX_FUNCTIONS);
+        let retained: Vec<_> = kept.functions().copied().collect();
+        assert_eq!(retained.len(), MAX_FUNCTIONS);
+        assert_eq!(kept.functions.not_kept, 0);
+        for (not_kept, device) in (1..).zip(63..70u8) {
+            kept.functions
+                .add(&function(device % 40, device % 32, 0x8086, 0x0C_03_30));
+            assert_eq!(kept.functions().copied().collect::<Vec<_>>(), retained);
+            assert_eq!(kept.functions.not_kept, not_kept);
+        }
         assert_eq!((kept.functions.not_kept, kept.buses.not_kept), (7, 8));
         let in_order: Vec<_> = kept.functions().map(|f| f.at.device).take(3).collect();
         assert_eq!(in_order, [5, 0, 1]);
