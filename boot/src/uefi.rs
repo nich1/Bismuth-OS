@@ -17,8 +17,11 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
+#[cfg_attr(test, path = "uefi/boot_services.rs")]
 mod boot_services;
+#[cfg_attr(test, path = "uefi/file.rs")]
 mod file;
+#[cfg_attr(test, path = "uefi/graphics.rs")]
 mod graphics;
 
 pub use boot_services::BootServices;
