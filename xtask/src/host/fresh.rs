@@ -9,7 +9,7 @@ const WORKFLOWS: [(&str, &str); 2] = [
 ];
 const PR_FIELDS: &str = "[.url, .headRefOid] | @tsv";
 // Count before filtering: a full first page can hide other runs on this head.
-const RUN_FIELDS: &str = r#".total_count, (.workflow_runs[] | [.id,.path,.run_number,.status,.conclusion,.event,.head_sha,(.pull_requests | map(.number|tostring) | join(","))] | @tsv)"#;
+const RUN_FIELDS: &str = r#".total_count, (.workflow_runs[] | [.id,.path,.run_number,.status,.conclusion,.event,.head_sha,(.pull_requests | map(.number | if type == "number" then tostring else "invalid" end) | join(","))] | @tsv)"#;
 
 struct Pull {
     url: String,
@@ -107,8 +107,19 @@ fn inventory(pull: &Pull, gh: &mut impl FnMut(&[String]) -> Result<String>) -> R
         let Some(workflow) = WORKFLOWS.iter().position(|(_, p)| *p == path) else {
             continue;
         };
-        if event != "pull_request" || sha != pull.sha || !pulls.split(',').any(|n| n == pull.number)
+        // An empty list has no association. Every member of a nonempty list must
+        // be a positive decimal PR number, including members after the target.
+        let mut members = pulls.split(',');
+        if !pulls.is_empty()
+            && !members.clone().all(|member| {
+                member
+                    .parse::<std::num::NonZeroU64>()
+                    .is_ok_and(|n| n.to_string() == member)
+            })
         {
+            return Err(format!("invalid pull request association for run {id}"));
+        }
+        if event != "pull_request" || sha != pull.sha || !members.any(|n| n == pull.number) {
             continue;
         }
         let sequence = positive(sequence)?;
@@ -187,11 +198,13 @@ fn wait(
         let mut finished = true;
         for (index, (name, _)) in WORKFLOWS.iter().enumerate() {
             let mut matching = runs.iter().filter(|r| r.workflow == index);
-            let chosen = if let Some(id) = selected[index] {
+            let chosen = if let Some((id, sequence)) = selected[index] {
                 Some(
                     matching
-                        .find(|r| r.id == id)
-                        .ok_or_else(|| format!("{name} run {id} disappeared"))?,
+                        .find(|r| r.id == id && r.sequence == sequence)
+                        .ok_or_else(|| {
+                            format!("{name} run {id} disappeared or changed generation")
+                        })?,
                 )
             } else {
                 matching
@@ -204,7 +217,7 @@ fn wait(
                 if selected[index].is_none() {
                     report(&format!("discovered {name} run {}", run.id));
                 }
-                selected[index] = Some(run.id);
+                selected[index] = Some((run.id, run.sequence));
                 states.push(format!(
                     "{name} run {} {} {}",
                     run.id, run.status, run.conclusion
@@ -547,5 +560,58 @@ mod tests {
                 .unwrap_err()
                 .contains("12")
         );
+    }
+    #[test]
+    fn rejects_malformed_members_even_when_the_target_is_present() {
+        let fresh = |members: &str| {
+            page(&[
+                row("ci", 12, 2, "completed", "success"),
+                row("text", 13, 2, "completed", "success").replace("\t19", &format!("\t{members}")),
+            ])
+        };
+        for bad in [
+            "19,null",
+            "19,",
+            "0,19",
+            "+1,19",
+            "19,01",
+            "18446744073709551616,19",
+        ] {
+            let result = exercise(&[page(&old()), fresh(bad)], 0, Duration::ZERO).0;
+            assert!(
+                result.unwrap_err().contains("pull request association"),
+                "{bad}"
+            );
+        }
+        let no_association = fresh("");
+        assert!(
+            exercise(
+                &[page(&old()), no_association.clone(), no_association],
+                0,
+                FIRST_CHECK_LIMIT
+            )
+            .0
+            .unwrap_err()
+            .contains("Text checks missing")
+        );
+        exercise(&[page(&old()), fresh("5,19,28")], 0, Duration::ZERO)
+            .0
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_a_changed_generation_of_the_selected_run() {
+        for changed in [1, 3] {
+            let text = row("text", 13, 2, "completed", "success");
+            let pending = page(&[row("ci", 12, 2, "queued", ""), text.clone()]);
+            let completed = page(&[row("ci", 12, changed, "completed", "success"), text]);
+            let reason = exercise(&[page(&old()), pending, completed], 0, Duration::ZERO)
+                .0
+                .unwrap_err();
+            assert!(
+                reason.contains("CI run 12") && reason.contains("generation"),
+                "{reason}"
+            );
+        }
     }
 }
