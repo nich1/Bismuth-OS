@@ -131,9 +131,19 @@ pub fn reason(error: FramesError) -> (&'static str, Option<Value>) {
             "the block is not usable memory at",
             Some(Value::Address(at)),
         ),
-        FramesError::Refused(_, at) => {
-            ("the tracker refused the range at", Some(Value::Address(at)))
-        }
+        FramesError::Refused(error, at) => (
+            match error {
+                TrackerError::Unaligned => "the tracker requires a 4 KiB aligned address at",
+                TrackerError::Empty => "the tracker refused a range with zero pages at",
+                TrackerError::Overflow => "the tracker refused an overflowing range at",
+                TrackerError::BitmapTooSmall => "the tracker's bitmap is too small at",
+                TrackerError::OutOfRange => "the address or range is outside the tracker at",
+                TrackerError::Overlap => "the range overlaps usable frames in the tracker at",
+                TrackerError::InUse => "the range contains a frame in use in the tracker at",
+                TrackerError::NotInUse => "the frame is not in use in the tracker at",
+            },
+            Some(Value::Address(at)),
+        ),
         FramesError::NotInPlace(at) => (
             "the block's frame was not handed out at",
             Some(Value::Address(at)),
@@ -1678,6 +1688,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tracker_refusals_keep_the_reason_and_address() {
+        let cases = [
+            (
+                TrackerError::Unaligned,
+                "the tracker requires a 4 KiB aligned address at",
+            ),
+            (
+                TrackerError::Empty,
+                "the tracker refused a range with zero pages at",
+            ),
+            (
+                TrackerError::Overflow,
+                "the tracker refused an overflowing range at",
+            ),
+            (
+                TrackerError::BitmapTooSmall,
+                "the tracker's bitmap is too small at",
+            ),
+            (
+                TrackerError::OutOfRange,
+                "the address or range is outside the tracker at",
+            ),
+            (
+                TrackerError::Overlap,
+                "the range overlaps usable frames in the tracker at",
+            ),
+            (
+                TrackerError::InUse,
+                "the range contains a frame in use in the tracker at",
+            ),
+            (
+                TrackerError::NotInUse,
+                "the frame is not in use in the tracker at",
+            ),
+        ];
+        for (error, text) in cases {
+            for address in [0x1234_5000, 0x9876_5000] {
+                assert_eq!(
+                    reason(FramesError::Refused(error, address)),
+                    (text, Some(Value::Address(address))),
+                    "{error:?} at {address:#x}",
+                );
+            }
+        }
+        let mut texts: Vec<_> = cases
+            .map(|(error, _)| reason(FramesError::Refused(error, 1)).0)
+            .to_vec();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), cases.len());
+    }
     #[test]
     fn every_reason_reads_differently() {
         let errors = [
