@@ -563,6 +563,21 @@ mod tests {
     }
 
     #[test]
+    fn extended_descriptors_need_their_whole_stated_stride() {
+        let stride = 64;
+        let mut map = marked(stride, 7, 0x10_0000, 2, 0);
+        map.extend(marked(stride, 4, 0x20_0000, 3, 0));
+        // The third record has all its known fields, but lacks its last byte.
+        map.extend(marked(stride - 1, 7, 0x30_0000, 5, 0));
+
+        let records: Vec<_> = descriptors(&map, stride)
+            .map(|d| (d.firmware_type, d.start, d.pages))
+            .collect();
+        assert_eq!(records, [(7, 0x10_0000, 2), (4, 0x20_0000, 3)]);
+        assert_eq!(count(&map, stride, |kind| kind == 7), (2, 2));
+    }
+
+    #[test]
     fn specific_purpose_memory_is_reserved_and_not_usable() {
         // EFI_MEMORY_SP is bit 18 of the attributes (section 7.2).
         let special = 1 << 18;
