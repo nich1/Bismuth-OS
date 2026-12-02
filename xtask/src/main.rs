@@ -1855,24 +1855,15 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         ),
         &SMALL,
     );
-    // The last segment moved onto the last page of the address range, at
-    // the same place in the page.
+    // Give the last segment one byte of zero-filled memory at the start
+    // of the last page. With no file bytes, offset zero and page alignment,
+    // its ELF header is valid whatever the original segment contained.
     let mut top_page = kernel.to_vec();
-    set_u64(
-        &mut top_page,
-        last + 16,
-        get_u64(kernel, last + 16) | !(place::PAGE_SIZE - 1),
-    );
-    // And cut to the bytes it has in the file (`p_filesz`, at 32), and to
-    // no more than the rest of that page short of its last byte, so its
-    // end is still an address, which the ELF reader requires: the kernel's
-    // writable segment is mostly zeros that take no file space, but where
-    // it starts in its page moves with the code before it, and its file
-    // bytes can reach the page's end.
-    let in_page = get_u64(kernel, last + 16) & (place::PAGE_SIZE - 1);
-    let kept_bytes = get_u64(kernel, last + 32).min(place::PAGE_SIZE - 1 - in_page);
-    set_u64(&mut top_page, last + 32, kept_bytes);
-    set_u64(&mut top_page, last + 40, kept_bytes);
+    set_u64(&mut top_page, last + 8, 0); // p_offset
+    set_u64(&mut top_page, last + 16, !(place::PAGE_SIZE - 1)); // p_vaddr
+    set_u64(&mut top_page, last + 32, 0); // p_filesz
+    set_u64(&mut top_page, last + 40, 1); // p_memsz
+    set_u64(&mut top_page, last + 48, place::PAGE_SIZE); // p_align
     // The real kernel on a processor without no-execute pages: the
     // `qemu64` model, QEMU's default for this machine, with the feature
     // (CPUID 80000001h, EDX bit 20) taken away.
@@ -6857,7 +6848,43 @@ LEFT u=42
         // ends below 2^64, which the ELF reader requires.
         let mut kernel = two_segment_kernel();
         kernel[152..168].copy_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
-        let all = scenarios(&kernel).expect("scenarios");
+        assert_top_page_refusal(&kernel);
+    }
+
+    #[test]
+    fn top_page_refuses_a_trailing_bss_segment() {
+        assert_top_page_refusal(&kernel_with_trailing_byte(0x1000, 0));
+    }
+
+    #[test]
+    fn top_page_refuses_a_segment_at_the_last_byte_of_a_page() {
+        assert_top_page_refusal(&kernel_with_trailing_byte(0x1fff, 1));
+    }
+
+    #[test]
+    fn top_page_preserves_valid_alignment_for_a_segment_aligned_to_two_pages() {
+        let mut kernel = kernel_with_trailing_byte(0x2000, 0);
+        set_u64(&mut kernel, 168, 0x2000);
+        assert_top_page_refusal(&kernel);
+    }
+
+    fn kernel_with_trailing_byte(offset: u64, file_size: u64) -> Vec<u8> {
+        let mut kernel = two_segment_kernel();
+        // Enter the first segment; the last is a one-byte writable segment.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 120, 0x6_0000_0001);
+        set_u64(&mut kernel, 128, offset);
+        set_u64(&mut kernel, 136, KERNEL_BASE + offset);
+        set_u64(&mut kernel, 152, file_size);
+        set_u64(&mut kernel, 160, 1);
+        kernel
+    }
+
+    fn assert_top_page_refusal(kernel: &[u8]) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let all = scenarios(kernel).expect("scenarios");
         let top = all.iter().find(|s| s.name == "top-page").expect("top-page");
         let file = top.kernel.as_deref().expect("has a file");
         let elf = bismuth_elf::Elf::parse(file).expect("the ELF reader accepts it");
