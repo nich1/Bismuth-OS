@@ -8,6 +8,23 @@ use core::ptr::{self, NonNull};
 use super::{BootServices, Guid, Handle, SUCCESS, Status, SystemTable};
 use crate::report::{Failure, Step};
 
+/// Retains the file-reading step when a protocol lookup fails.
+fn protocol_error(step: Step, status: Option<Status>) -> Failure {
+    match status {
+        Some(status) => Failure::Firmware(step, status),
+        None => Failure::NoInterface(step),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn file_protocol_errors_keep_the_step_and_firmware_status() {
+    for step in [Step::LoadedImage, Step::FileSystem] {
+        assert_eq!(protocol_error(step, Some(7)), Failure::Firmware(step, 7));
+        assert_eq!(protocol_error(step, None), Failure::NoInterface(step));
+    }
+}
+
 /// `EFI_LOADED_IMAGE_PROTOCOL_GUID`, section 9.1.
 const LOADED_IMAGE: Guid = Guid(
     0x5B1B_31A1,
@@ -229,7 +246,8 @@ impl BootServices {
         // SAFETY: the GUID names the Loaded Image Protocol, whose interface
         // starts with `LoadedImage` (section 9.1).
         let image = unsafe {
-            self.protocol::<LoadedImage>(self.image(), &LOADED_IMAGE, Step::LoadedImage)?
+            self.protocol::<LoadedImage>(self.image(), &LOADED_IMAGE)
+                .map_err(|status| protocol_error(Step::LoadedImage, status))?
         };
         // SAFETY: the firmware keeps this program's loaded image interface
         // valid while the program runs.
@@ -240,7 +258,8 @@ impl BootServices {
         // SAFETY: the GUID names the Simple File System Protocol, whose
         // interface is `SimpleFileSystem` (section 13.4).
         let file_system = unsafe {
-            self.protocol::<SimpleFileSystem>(device, &SIMPLE_FILE_SYSTEM, Step::FileSystem)?
+            self.protocol::<SimpleFileSystem>(device, &SIMPLE_FILE_SYSTEM)
+                .map_err(|status| protocol_error(Step::FileSystem, status))?
         };
         let root = open_volume(file_system)?;
         let file = root.open(path)?;

@@ -3235,6 +3235,19 @@ nothing can wait on it for ever. A fault inside the console code leaves
 the flag taken for good: the screen stays as it was, and every later
 line, the fault's report among them, goes to the serial port only.
 
+The host test in `kernel/src/mirror.rs`, compiled through `xtask`, follows
+the actual static through Early, Shown and Off in one sequence. It checks
+split-line collection, release after normal calls, refusal with the flag
+already held and no borrow alive, successful later text, and no collection
+after Off. Actual `show` clears owned host pixels, replays a truncated early
+buffer with exact retained/lost counts and its trailing newline, and keeps
+an incomplete line until later text completes it. A second `show` clears a
+fresh console, returns zero replay counts and receives subsequent lines.
+Pixel snapshots use the display library's host read-back API under the
+ordinary flag, with no unsafe fixture or static reset. The test does not
+deliver interrupts or faults or test multicore ordering, serial-before-screen
+integration, hardware screen setup, mapping or grid lending.
+
 **A fault report.** Interrupt handlers do print: every vector's stub
 calls `vectors::report`, so the non-maskable interrupt and the machine
 check, which can arrive at any moment even with interrupts off, print a
@@ -3427,8 +3440,12 @@ and puts the screen in use, printing each line, then makes its fault, on
 its own address table, with interrupts off again but for
 `fault-interrupts-on`, and must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
 exit with 67. The line's vector, name and error code must be
-exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
-same kernel file. "Code", "read-only" and "writable" are the kernel's
+exact; RIP, RSP and CR2 must match the addresses or ranges given below.
+Segment ranges come from the kernel file. For `fault-run-map`, both RIP
+and CR2 must equal `0xFFFF_8000_0000_0000 + frame * 4096`, using the bounded
+frame number from the `PHYSICAL MAP` line printed before the fault. For
+`fault-read-hole`, CR2 must equal `0xffff800080000000`, the map address of
+physical 2 GiB in the test's 5 GiB machine. "Code", "read-only" and "writable" are the kernel's
 segments of those permissions; "stack" is the kernel's 64 KiB stack;
 "the map" is the 512 GiB from `0xFFFF_8000_0000_0000`; "lower" is the
 pages below 256 MiB as lower-half addresses; "the device page" is the
@@ -3445,8 +3462,8 @@ does QEMU have a 2 MiB block inside the reach that holds no memory.
 | `fault-guard-page` | reads the guard page below its stack | `vector=14 #PF error=0x0` | code | stack | guard page |
 | `fault-stack-overflow` | calls itself until the stack runs out | `vector=8 #DF error=0x0` | not checked | guard page or the stack's lowest page | - |
 | `fault-unowned-vector` | raises vector 254, the last nobody owns, with `int 254` | `vector=254 interrupt error=0x0` | code | stack | - |
-| `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the map | stack | the map |
-| `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | the map |
+| `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the proof frame's map address | stack | the proof frame's map address |
+| `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | `0xffff800080000000` |
 | `fault-read-lower` | reads the free page's physical address as a lower-half address, which the firmware mapped to itself | `vector=14 #PF error=0x0` | code | stack | lower |
 | `fault-run-device` | calls the local interrupt controller's mapping | `vector=14 #PF error=0x11` | the device page | stack | the device page |
 | `fault-interrupts-on` | leaves the timer running and interrupts on, waits for a tick, runs `ud2` | `vector=6 #UD error=0x0` | code | stack | - |
