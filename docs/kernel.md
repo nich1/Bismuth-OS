@@ -2050,12 +2050,17 @@ followed. Since every bus marked lies above the bus being walked, one
 pass upward over at most 256 buses walks each marked bus exactly once.
 The set of buses marked is 256 bits, with the last bus each may lead to,
 256 bytes; a bus named by two bridges is followed through the first
-only.
+only. For each bus scanned, another 256-bit set reserves the inclusive
+secondary-to-subordinate ranges of accepted bridges on that bus. A later
+sibling whose range overlaps is skipped; adjacent disjoint siblings and
+children contained by their parent remain eligible. Only accepted bridges
+reserve buses. This first-accepted traversal policy neither disables
+bridges nor makes overlapping hardware routing safe.
 
 **One odd function does not stop the walk.** A function the walk will
 not follow is printed with what could be read of it, its line as below
 and then ` skipped: ` and why; nothing behind it is walked, the walk
-carries on, and it is counted on the walk's line (`skipped=`). Five
+carries on, and it is counted on the walk's line (`skipped=`). Six
 things make a function skipped, each tested on the development machine
 with the fake configuration space:
 
@@ -2069,6 +2074,9 @@ with the fake configuration space:
   subordinate bus past the last bus of the bridge that leads to its own
   bus;
 - `an earlier bridge named its secondary bus`;
+- `the bridge's buses overlap an earlier sibling's`: its inclusive range
+  shares a bus with an accepted bridge on the same parent bus; a duplicate
+  secondary bus keeps the preceding diagnostic;
 - `a 64-bit address register in its last slot, <n>` (or `address
   registers the reader refuses`): the reader refused its address
   registers, which are then not listed.
@@ -2133,7 +2141,8 @@ kernel's lines hold 256 (`acpi::Line`).
 
 **The stack.** The walk keeps one function's 64-byte header and a few
 lines of 256 bytes, the 256-bit set of buses reached with the last bus
-each may lead to (256 bytes); each function is printed as it is read,
+each may lead to (256 bytes), and the 32-byte reservation set for siblings
+on the current bus; each function is printed as it is read,
 and what is kept of it, with each bus's mapping, goes into the record
 lent to `kernel_main` ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
 a bus: `Ecam::map_bus` held both the table builder's reader
@@ -2188,8 +2197,11 @@ appendix D, "Class Codes", for the host bridge's class 06 00, and
 chapter 3, "Configuration Mechanism #1", for the I/O ports a machine
 without an MCFG is reached through; the PCI-to-PCI Bridge
 Architecture Specification 1.2, "Configuration Space Header Format", for
-the bridge's bus numbers. That a bridge's secondary bus lies above its
-own is how firmware numbers buses, depth first, not a rule found in
+the bridge's bus numbers; Intel Core i7 LGA2011 Datasheet Volume 2,
+sections 3.2.4.13-14, for the inclusive secondary/subordinate forwarding
+boundaries. Skipping overlapping siblings is the kernel's policy. That a
+bridge's secondary bus lies above its own is how firmware numbers buses,
+depth first, not a rule found in
 those documents; the kernel makes it its rule. That a read of an absent
 function on PCI Express may also set error status bits for the
 unsupported request is from the PCI Express Base Specification's
