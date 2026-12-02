@@ -4244,7 +4244,12 @@ fn check_map() -> Result<usize> {
 /// for a file.
 fn map_problems(text: &str, exists: impl Fn(&str) -> bool, files: &[String]) -> Result<usize> {
     let paths = paths_in_markdown(text);
-    let missing: Vec<&str> = paths.iter().copied().filter(|path| !exists(path)).collect();
+    let mut missing = Vec::new();
+    for path in &paths {
+        if !exists(path) && !missing.contains(path) {
+            missing.push(*path);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "{MAP_FILE} names paths that do not exist: {}",
@@ -4282,19 +4287,60 @@ fn paths_in_table_rows(text: &str) -> Vec<&str> {
 /// accepts.
 fn code_span_paths(text: &str, keep: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut paths = Vec::new();
-    let mut in_fence = false;
+    let mut fence = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let end = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if end >= length && trimmed[end..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence || !keep(line) {
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                fence = Some((marker, length));
+                continue;
+            }
+        }
+        if !keep(line) {
             continue;
         }
-        // Splitting on backticks puts the code spans at the odd positions.
-        for span in line.split('`').skip(1).step_by(2) {
-            if span.contains('/') && !span.contains(char::is_whitespace) {
-                paths.push(span.trim_end_matches('/'));
+        // CommonMark 0.31.2 section 6.1: delimiters are maximal backtick
+        // runs of equal length. Only this same-line matching rule is used;
+        // content stays raw, with no Markdown normalization or escaping.
+        let mut runs = Vec::new();
+        let mut bytes = line.bytes().enumerate().peekable();
+        while let Some((start, byte)) = bytes.next() {
+            if byte == b'`' {
+                let mut length = 1;
+                while bytes.peek().is_some_and(|&(_, byte)| byte == b'`') {
+                    bytes.next();
+                    length += 1;
+                }
+                runs.push((start, length));
+            }
+        }
+        // Index the next equal run once, so unmatched openers do not
+        // repeatedly scan the rest of the line. All slice boundaries are
+        // at ASCII backticks, hence also at UTF-8 character boundaries.
+        let mut next = vec![None; runs.len()];
+        let mut last = std::collections::HashMap::new();
+        for (index, &(_, length)) in runs.iter().enumerate().rev() {
+            next[index] = last.insert(length, index);
+        }
+        let mut index = 0;
+        while index < runs.len() {
+            if let Some(close) = next[index] {
+                let (start, length) = runs[index];
+                let span = &line[start + length..runs[close].0];
+                if span.contains('/') && !span.contains(char::is_whitespace) {
+                    paths.push(span.trim_end_matches('/'));
+                }
+                index = close + 1;
+            } else {
+                index += 1;
             }
         }
     }
@@ -7046,6 +7092,100 @@ LEFT u=42
     }
 
     #[test]
+    fn map_inline_delimiters_match_maximal_runs() {
+        for ticks in ["`", "``", "```", "````````"] {
+            let text = format!("See {ticks}tools/a.sh///{ticks}.");
+            assert_eq!(paths_in_markdown(&text), ["tools/a.sh"], "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``tools/a`b.sh`` and `tools/a``b.sh`."),
+            ["tools/a`b.sh", "tools/a``b.sh"]
+        );
+        for text in [
+            "See ``example `tools/a.sh` here``.",
+            "See `example ``tools/a.sh`` here`.",
+        ] {
+            assert!(paths_in_markdown(text).is_empty());
+        }
+    }
+
+    #[test]
+    fn map_inline_unmatched_runs_recover_without_leaking_paths() {
+        for text in [
+            "",
+            "`",
+            "``",
+            "See `tools/a.sh",
+            "See ``tools/a.sh`",
+            "See `tools/a.sh``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``fake/path `tools/a.sh` then ```fake/other ````tools/b.sh````"),
+            ["tools/a.sh", "tools/b.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `fake/path\nnext `tools/a.sh`"),
+            ["tools/a.sh"]
+        );
+    }
+
+    #[test]
+    fn map_inline_adjacent_spans_and_unicode_keep_raw_path_rules() {
+        assert_eq!(
+            paths_in_markdown("\u{e9} `\u{8d44}/\u{4e00}`;``tools/b.sh``;`tools/c.sh`"),
+            ["\u{8d44}/\u{4e00}", "tools/b.sh", "tools/c.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `tools/a.sh``tools/b.sh`"),
+            ["tools/a.sh``tools/b.sh"]
+        );
+        for text in [
+            "See `` ``",
+            "See ``tools/a.sh ``",
+            "See `tools/\ta.sh`",
+            "See ``tools/\u{2003}a.sh``",
+            "See ``plain``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn map_inline_delimiters_control_actual_row_coverage() {
+        let files = ["tools/a.sh".to_string()];
+        for body in [
+            "``tools/a.sh``",
+            "```tools/a.sh```",
+            "````fake/path `tools/a.sh`",
+        ] {
+            let map = format!("| Tool | {body} |");
+            assert_eq!(
+                map_problems(&map, |p| p == "tools/a.sh", &files),
+                Ok(1),
+                "{map:?}"
+            );
+        }
+        for body in [
+            "`tools/a.sh",
+            "``tools/a.sh`",
+            "`tools/a.sh``",
+            "``example `tools/a.sh` here``",
+        ] {
+            let map = format!("| Tool | {body}");
+            assert!(paths_in_markdown(&map).is_empty(), "{map:?}");
+            let error = map_problems(&map, |_| false, &files).unwrap_err();
+            assert!(error.contains("does not name tools/a.sh"), "{error}");
+        }
+        assert!(map_problems("Prose ``tools/a.sh``", |_| true, &files).is_err());
+        assert_eq!(
+            map_problems("| Tool | ``tools/a.sh`` |", |_| false, &files),
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
+        );
+    }
+
+    #[test]
     fn ignores_commands_and_plain_names() {
         let text = "Run `cargo xtask test`. The entry point is `efi_main`.";
         assert!(paths_in_markdown(text).is_empty());
@@ -7055,6 +7195,104 @@ LEFT u=42
     fn ignores_fenced_code_blocks() {
         let text = "```sh\ncat `not/a/path`\n```\nBut `docs/boot.md` counts.";
         assert_eq!(paths_in_markdown(text), ["docs/boot.md"]);
+    }
+
+    #[test]
+    fn map_fences_hide_paths_and_required_rows() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, closing) in [
+            ("```", "```"),
+            ("~~~sh", "~~~"),
+            ("````text", "`````"),
+            ("~~~~~text", "~~~~~~ \t"),
+            (" \t  ~~~text", "\t ~~~\t"),
+        ] {
+            let map = format!("{opening}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Err(
+                    "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                     of the part it belongs to"
+                        .to_string()
+                ),
+                "{opening:?}"
+            );
+            assert!(paths_in_markdown(&map).is_empty());
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(map_problems(&map, |_| true, &files), Ok(1), "{opening:?}");
+        }
+    }
+
+    #[test]
+    fn map_fences_require_a_matching_long_enough_bare_closer() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, false_closer, closing) in [
+            ("````", "```", "````"),
+            ("~~~~", "~~~", "~~~~"),
+            ("```", "~~~", "```"),
+            ("~~~", "```", "~~~"),
+            ("```", "```text", "```"),
+            ("~~~", "~~~~ text", "~~~"),
+            ("```", "``` \ttext", "```"),
+            ("~~~~", "~~~`", "~~~~"),
+        ] {
+            let map = format!("{opening}\n{false_closer}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert!(paths_in_markdown(&map).is_empty(), "{false_closer:?}");
+            assert!(
+                map_problems(&map, |_| true, &files).is_err(),
+                "{false_closer:?}"
+            );
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Ok(1),
+                "{false_closer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_fences_repeat_with_independent_markers_and_lengths() {
+        let map = "| Before | `tools/before.sh` |\n\
+                   ~~~~text\n| Example | `fake/one` |\n~~~~\n\
+                   | Between | `tools/between.sh` |\n\
+                   ```text\n| Example | `fake/two` |\n```\n\
+                   | After | `tools/after.sh` |";
+        assert_eq!(
+            paths_in_markdown(map),
+            ["tools/before.sh", "tools/between.sh", "tools/after.sh"]
+        );
+        let files = ["tools/before.sh", "tools/between.sh", "tools/after.sh"].map(str::to_string);
+        assert_eq!(
+            map_problems(map, |path| !path.starts_with("fake/"), &files),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn map_fences_hide_unclosed_content_through_eof() {
+        assert!(paths_in_markdown("").is_empty());
+        for opening in ["```", "~~~", "```` info", "~~~~ info"] {
+            let map = format!("`docs/real.md`\n{opening}\n`fake/path`\n| A | `tools/a.sh` |");
+            assert_eq!(paths_in_markdown(&map), ["docs/real.md"], "{opening:?}");
+            assert!(map_problems(&map, |_| true, &["tools/a.sh".to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn map_fences_need_at_least_three_markers_at_the_start() {
+        for text in [
+            "~\n`docs/real.md`",
+            "~~\n`docs/real.md`",
+            "`\n`docs/real.md`",
+            "``\n`docs/real.md`",
+            "text ~~~\n`docs/real.md`",
+            "text ```\n`docs/real.md`",
+            "~~ `docs/real.md`",
+            "   | Real | `docs/real.md` |",
+        ] {
+            assert_eq!(paths_in_markdown(text), ["docs/real.md"], "{text:?}");
+        }
     }
 
     #[test]
@@ -7080,10 +7318,38 @@ LEFT u=42
         // A path in prose that does not exist still fails.
         assert_eq!(
             map_problems(&map, |path| path != "tools/a.sh", &files),
-            Err("docs/map.md names paths that do not exist: tools/a.sh, tools/a.sh".to_string())
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
         );
     }
 
+    #[test]
+    fn map_missing_paths_are_unique_in_first_mention_order() {
+        let map = "See `tools/z.sh`, `tools/existing.sh`, `tools/a.sh`, `tools/z.sh`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Paths | `tools/a.sh`, `tools/existing.sh`, `tools/b.sh`, `tools/z.sh` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing.sh", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/z.sh, tools/a.sh, tools/b.sh"
+                    .to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(8));
+    }
+
+    #[test]
+    fn map_missing_folder_aliases_are_unique_after_normalization() {
+        let map = "See `tools/missing/`, `tools/existing/`, `tools/other`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Folders | `tools/missing`, `tools/other/`, `tools/missing//`, `tools/existing` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/missing, tools/other".to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(7));
+    }
     #[test]
     fn ignores_text_outside_code_spans() {
         assert!(paths_in_markdown("A path like boot/src/main.rs in prose.").is_empty());
