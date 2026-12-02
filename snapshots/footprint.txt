@@ -1,6 +1,6 @@
 boot image bytes: 217600
-kernel file bytes: 621877
-kernel loaded pages: 177
+kernel file bytes: 625685
+kernel loaded pages: 178
 third-party packages: 0
 unsafe attributes in acpi/src/lib.rs: 0
 unsafe attributes in acpi/src/tests.rs: 0
