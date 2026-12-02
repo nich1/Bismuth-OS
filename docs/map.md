@@ -2,7 +2,8 @@
 
 What exists, where it lives, and how to exercise it. Read this before
 exploring the code. `cargo xtask check` fails if a path named here does not
-exist, or if one of these is not named in a table row here: a `.rs` file
+exist (each missing path is reported once, in first-mention order), or if one
+of these is not named in a table row here: a `.rs` file
 under the `src` folder of a top-level folder, any file under `tools`,
 `.github` or `.githooks`, or a folder directly under `.claude` that holds
 files. It looks only at the files the next commit would see: those git
