@@ -937,9 +937,10 @@ the HPET), and from 1 to 24576 bytes of stack used by the reading
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
 in-use=... bitmap=...`. The covered count ranges from the fewest usable
 pages to every page below the reach. The kernel holds back all usable
-pages below 1 MiB. The test expects 160 such pages on its 256 MiB and
-5 GiB machines, or 159 in the two-processor scenario, where the firmware
-keeps one more low page. The usable count must equal the `FIRMWARE LEFT`
+pages below 1 MiB. The test accepts 1 to 256 held pages. A MiB holds
+256 pages of 4 KiB each. The serial output gives no independent count
+of usable pages below 1 MiB, so a partial holdback can pass if the
+reported totals agree. The usable count must equal the `FIRMWARE LEFT`
 line's usable pages less those held back. The test records the free pages
 and expects 3 to 6 pages in use (74 to 114 with 5 GiB) for the region
 copy and bitmap. That block must start at or above 1 MiB.
