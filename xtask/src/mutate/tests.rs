@@ -2296,3 +2296,108 @@ fn a_running_program_is_matched_by_its_name() {
     assert!(process::same_program(&this_file_name(), &me), "{me}");
     assert_eq!(process::running(ended_process()), Ok(None));
 }
+
+#[test]
+fn explicit_tests_allow_test_only_helpers_but_keep_selection_checks() {
+    let root = crate::root();
+    let visible = crate::map_rows::repository_files(&root).expect("lists");
+    let mut options = Options {
+        file: Some(root.join("xtask/src/skills.rs").display().to_string()),
+        test: Some(process::words("--package xtask skills::")),
+        ..Options::default()
+    };
+    for package in [None, Some("xtask".to_string())] {
+        options.package = package;
+        let selected = target(&root, &options, &visible).expect("explicit helper selected");
+        assert_eq!(selected.files, ["xtask/src/skills.rs"]);
+        assert_eq!(selected.tests, process::words("--package xtask skills::"));
+        assert_eq!(selected.why, "given with --test");
+    }
+    options.package = Some("bismuth-timers".into());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("is not in the package")
+    );
+    options.package = Some("missing".into());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("no package")
+    );
+    options.package = None;
+    assert!(
+        target(&root, &options, &[])
+            .unwrap_err()
+            .contains("not a file git sees")
+    );
+    options.file = Some(root.join("docs/map.md").display().to_string());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("not a Rust file")
+    );
+    options.file = Some(root.join("xtask/src/skills.rs").display().to_string());
+    options.test = None;
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("not reached from")
+    );
+    options.file = None;
+    options.package = Some("xtask".into());
+    options.test = Some(process::words("--package xtask skills::"));
+    let selected = target(&root, &options, &visible).expect("package selected");
+    assert!(!selected.files.contains(&"xtask/src/skills.rs".into()));
+    assert!(!selected.files.contains(&"xtask/src/mutate/tests.rs".into()));
+}
+
+#[test]
+fn explicit_test_only_helpers_run_in_the_copy_without_mutating_tests() {
+    for helper in ["helper.rs", "tests.rs"] {
+        let scratch = Scratch(scratch_folder(&format!("explicit-helper-{helper}")));
+        let root = &scratch.0;
+        std::fs::create_dir_all(root.join("fixture/src")).expect("made");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"fixture\"]\nresolver = \"2\"\n",
+        )
+        .expect("written");
+        std::fs::write(
+            root.join("fixture/Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("written");
+        std::fs::write(
+            root.join("fixture/src/lib.rs"),
+            format!("#[cfg(test)]\n#[path = \"{helper}\"]\nmod helper;\n"),
+        )
+        .expect("written");
+        let file = format!("fixture/src/{helper}");
+        std::fs::write(root.join(&file), "fn below(a: u8, b: u8) -> bool { a < b }\n#[test]\nfn strict() { assert!(!below(2, 2)); assert!(below(1, 2)); }\n").expect("written");
+        let visible = mirror::all_files(root).expect("lists");
+        let before = snapshot(root);
+        let options = Options {
+            file: Some(root.join(&file).display().to_string()),
+            test: Some(process::words("--package fixture helper::")),
+            ..Options::default()
+        };
+        let selected = target(root, &options, &visible).expect("explicit helper selected");
+        let (mutations, _) = super::chosen(root, &options, &selected).expect("scans");
+        assert_eq!(
+            mutations.len(),
+            1,
+            "only the helper's comparison, never its test"
+        );
+        assert_eq!(mutations[0].line, 1);
+        let (_copy, place) = copy_place(&format!("explicit-helper-copy-{helper}"));
+        let results =
+            plan_and_run(root, &options, &selected, visible, &place, &mut |_| {}).expect("runs");
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].1,
+            Verdict::Noticed(Some("helper::strict".into()))
+        );
+        assert_eq!(snapshot(root), before, "caller's source tree is unchanged");
+    }
+}

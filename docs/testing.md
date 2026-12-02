@@ -340,7 +340,15 @@ boot test exercises it. Naming that package with `--package` for a file
 The first line of the output names the tests and why
 they were chosen. `--test "<arguments>"` gives other arguments for `cargo
 test`, and is taken whatever the default would have been, refused file
-included. `--only` and `--lines` narrow the changes. `--lines` takes one
+included. With an explicit `--file`, it also allows a test-only helper file
+(for example, `--file xtask/src/skills.rs --test "--package xtask skills::"`),
+including a `tests.rs` file or one in a `tests` folder. The file must still
+be a Rust file git sees in the repository and belong to the selected package.
+The scanner still excludes `#[test]` bodies and items under a test-only `cfg`
+inside that file; helpers must be outside those items. Package selection
+continues to exclude test-only files even with `--test`. The caller must choose
+tests that compile and exercise the helper; code those tests do not build
+comes back as not noticed. `--only` and `--lines` narrow the changes. `--lines` takes one
 range of lines or several separated by commas, and may be given more than
 once; the ranges are merged where they overlap or meet, and a range that
 is reversed, starts at 0 or ends past the file's last line is refused.
