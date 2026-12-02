@@ -55,14 +55,14 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty-three scenarios: the forty-one rows of the table in
+There are fifty-four scenarios: the forty-two rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
 figures are not `snapshots/stack.txt`'s ("Stack figures", below). They
 are a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
-no-execute pages, a kernel that panics, a damaged hand-off structure, a
+no-execute pages, a kernel that panics, a version 1.0 hand-off refused for lacking a physical map, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two

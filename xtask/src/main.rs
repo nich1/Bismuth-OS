@@ -1703,6 +1703,8 @@ struct Scenario {
     lines: Vec<String>,
     /// Lines the serial output must not contain anywhere.
     absent: Vec<String>,
+    /// Serial line prefixes that must not appear, including lines with values.
+    absent_prefixes: &'static [&'static str],
     /// The exit code QEMU must end with.
     exit_code: i32,
     /// The processor model QEMU imitates (its `-cpu` argument), or `None`
@@ -1745,6 +1747,7 @@ impl Scenario {
             kernel: kernel.map(<[u8]>::to_vec),
             lines: vec![BOOT_MARKER.to_string(), line],
             absent: Vec::new(),
+            absent_prefixes: &[],
             exit_code,
             cpu: None,
             fault: None,
@@ -2344,6 +2347,24 @@ fn damaged_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
     if let Some(last) = scenario.lines.last_mut() {
         *last = "BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad".to_string();
     }
+    Ok(scenario)
+}
+
+/// A readable version 1.0 hand-off has regions but no physical map.
+fn legacy_handoff_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = damaged_handoff_scenario(kernel, boot)?;
+    scenario.name = "legacy-handoff";
+    if let Some(last) = scenario.lines.last_mut() {
+        *last = "BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map".to_string();
+    }
+    scenario.absent_prefixes = &[
+        "BISMUTH KERNEL MEMORY ",
+        "BISMUTH KERNEL CHECKING PHYSICAL MAP ",
+        "BISMUTH KERNEL PHYSICAL MAP ",
+        "BISMUTH KERNEL ACPI ",
+        "BISMUTH KERNEL FRAMES ",
+        FAULT_MARKER,
+    ];
     Ok(scenario)
 }
 
@@ -3047,6 +3068,7 @@ const DAMAGED_MAP_BOOT: &str = "target/boot-damaged-map/BOOTX64.EFI";
 /// Where the boot image built with `damage-handoff` is kept for its
 /// scenario.
 const DAMAGED_BOOT: &str = "target/boot-damaged/BOOTX64.EFI";
+const LEGACY_BOOT: &str = "target/boot-legacy/BOOTX64.EFI";
 
 /// The processor model for the scenario without no-execute pages.
 const NO_EXECUTE_CPU: &str = "qemu64,-nx";
@@ -3073,6 +3095,8 @@ fn test(update: bool) -> Result<()> {
 fn boot_scenarios(update: bool) -> Result<()> {
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
+    let legacy = root().join(LEGACY_BOOT);
+    copy_file(&build_boot(&["qemu-exit", "legacy-handoff"])?, &legacy)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
     copy_file(
         &build_boot(&["qemu-exit", "damage-physical-map"])?,
@@ -3122,6 +3146,7 @@ fn boot_scenarios(update: bool) -> Result<()> {
     let mut all = scenarios(&kernel)?;
     all.push(panic_scenario(&panicking)?);
     all.push(damaged_handoff_scenario(&kernel, damaged)?);
+    all.push(legacy_handoff_scenario(&kernel, legacy)?);
     all.push(damaged_map_scenario(&kernel, damaged_map)?);
     all.push(moved_map_scenario(&kernel, moved_map)?);
     all.push(with_frames(
@@ -3421,7 +3446,13 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
         return Some(reason);
     }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
-    if let Some(line) = all.find(|line| scenario.absent.iter().any(|absent| absent == line)) {
+    if let Some(line) = all.find(|line| {
+        scenario.absent.iter().any(|absent| absent == line)
+            || scenario
+                .absent_prefixes
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+    }) {
         return Some(format!("serial output contained {line:?}"));
     }
     let fault = scenario.fault.as_ref()?;
@@ -4899,6 +4930,38 @@ mod tests {
         assert_eq!(long.lines[3], placed_line(file, &elf));
         assert!(long.lines[3].contains(" pages=4 "), "{}", long.lines[3]);
         assert_eq!(&long.lines[1], &normal.lines[1]);
+    }
+
+    #[test]
+    fn the_legacy_handoff_refusal_stops_at_takeover() {
+        let kernel = two_segment_kernel();
+        let boot = PathBuf::from("legacy.efi");
+        let mut scenario = super::legacy_handoff_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(scenario.name, "legacy-handoff");
+        assert_eq!(scenario.boot, Some(boot));
+        assert_eq!(scenario.exit_code, 67);
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        assert_eq!(scenario.lines[..10], normal.lines[..10]);
+        let reason = "BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map";
+        assert_eq!(scenario.lines[9..], [super::TABLES_MARKER, reason]);
+        // Exercise the real absence checks with just the final two lines.
+        scenario.lines.drain(..9);
+        let stopped = format!("{}\n{reason}\n", super::TABLES_MARKER);
+        assert!(boot_failure(&scenario, Some(67), &stopped).is_none());
+        for extra in [
+            "BISMUTH KERNEL MEMORY regions=12",
+            "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000",
+            "BISMUTH KERNEL PHYSICAL MAP blocks=128",
+            "BISMUTH KERNEL ACPI processors=1",
+            "BISMUTH KERNEL FRAMES covered=64838",
+            "BISMUTH KERNEL FAULT vector=14",
+            "BISMUTH KERNEL OK",
+        ] {
+            assert!(
+                boot_failure(&scenario, Some(67), &format!("{stopped}{extra}\n")).is_some(),
+                "{extra}"
+            );
+        }
     }
 
     #[test]
