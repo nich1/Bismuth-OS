@@ -719,6 +719,8 @@ struct Machine {
     memory: &'static str,
     /// The range the usable pages must fall in.
     usable: (u64, u64),
+    /// Usable pages below 1 MiB in this firmware configuration.
+    held: u64,
     /// The map of physical memory's reach in MiB, its 2 MiB pages and its
     /// tables, exactly.
     reach: u64,
@@ -742,6 +744,7 @@ struct Machine {
 const SMALL: Machine = Machine {
     memory: "256M",
     usable: (40000, 60000),
+    held: 160,
     reach: 256,
     blocks: 128,
     tables: 2,
@@ -758,6 +761,7 @@ const SMALL: Machine = Machine {
 const LARGE: Machine = Machine {
     memory: "5G",
     usable: (1_200_000, 1_310_720),
+    held: 160,
     reach: 7168,
     blocks: 2560,
     tables: 6,
@@ -805,11 +809,6 @@ fn kernel_physical_line(machine: &Machine) -> String {
     )
 }
 
-/// The most usable pages the kernel can hold back below 1 MiB: all of it.
-/// QEMU's firmware lists 160 (0 to 0xA0000) with one processor and 159
-/// with two, keeping a page for starting the second.
-const HELD_PAGES: u64 = 256;
-
 /// The frames the kernel's leak test allocates and frees
 /// (`kernel/src/frames.rs`).
 const LEAK_FRAMES: u64 = 2048;
@@ -818,18 +817,19 @@ const LEAK_FRAMES: u64 = 2048;
 /// covers from the first usable frame above 1 MiB to the end of the last,
 /// between the fewest usable pages and every page below the reach; it is
 /// given exactly the boot stage's usable pages less the ones it held back
-/// below 1 MiB, named on the same line; the block it put in usable memory
+/// below 1 MiB on this fixture. The block must start at or above 1 MiB, its size
 /// is in use, and the rest free. The free and in-use pages are named for
 /// the leak test's line.
 fn frames_line(machine: &Machine) -> String {
     let (least, _) = machine.usable;
     let most = machine.reach * 256;
     let (fewest, block) = machine.block;
+    let held = machine.held;
     format!(
-        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held=[held:0..={HELD_PAGES}] \
-         usable=[=usable-held] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
-         bitmap=[hex]",
-        least - HELD_PAGES - block
+        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held={held} \
+         usable=[=usable-{held}] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
+         bitmap=[hex>=100000]",
+        least - held - block
     )
 }
 
@@ -1268,7 +1268,9 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// number less `n`, where `n` is a decimal number or the name of a number
 /// recorded on an earlier line or earlier on this one; `[hex]` matches `0x` and
 /// every lowercase hexadecimal digit that follows, so it cannot be
-/// followed directly by text that starts with such a digit; `[str:<n>]`
+/// followed directly by text that starts with such a digit. `[hex>=<min>]`
+/// also requires the address to fit in a u64 and meet the hexadecimal
+/// lower bound. `[str:<n>]`
 /// matches a double-quoted string of at most `n` printable ASCII bytes
 /// (20h to 7Eh) without a double quote inside; and `[<a>|<b>|...]` matches
 /// one of the texts given, the longest that fits tried first and no other
@@ -1326,7 +1328,8 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         }
         // `[hex]`: `0x` and one or more lowercase hexadecimal digits, for
         // an address the test cannot know.
-        if bounds == "hex" {
+        let hex_min = bounds.strip_prefix("hex>=");
+        if bounds == "hex" || hex_min.is_some() {
             let Some(hex) = after.strip_prefix("0x") else {
                 return false;
             };
@@ -1336,6 +1339,17 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
                     .len();
             if digits == 0 {
                 return false;
+            }
+            if let Some(min) = hex_min {
+                let (Ok(value), Ok(min)) = (
+                    u64::from_str_radix(&hex[..digits], 16),
+                    u64::from_str_radix(min, 16),
+                ) else {
+                    return false;
+                };
+                if value < min {
+                    return false;
+                }
             }
             (expected, printed) = (rest, &hex[digits..]);
             continue;
@@ -2580,7 +2594,8 @@ fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
             started("processors", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
             2,
         ),
-        &SMALL,
+        // The firmware keeps one low page for starting the second processor.
+        &Machine { held: 159, ..SMALL },
     );
     scenario.processors = Some("2,maxcpus=4");
     Ok(scenario)
@@ -4953,9 +4968,9 @@ mod tests {
             // 1 MiB, and the free and in-use pages held to the leak test's.
             assert_eq!(
                 scenario.lines[14],
-                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:0..=256] \
-                 usable=[=usable-held] free=[free:39738..=65536] in-use=[inuse:3..=6] \
-                 bitmap=[hex]"
+                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=160 \
+                 usable=[=usable-160] free=[free:39834..=65536] in-use=[inuse:3..=6] \
+                 bitmap=[hex>=100000]"
             );
             // Then the switch, one frame, and the device mapping, three,
             // which the leak test, run after them, counts in use.
@@ -5053,9 +5068,9 @@ mod tests {
         );
         assert_eq!(
             large.lines[14],
-            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:0..=256] \
-             usable=[=usable-held] free=[free:1199630..=1835008] in-use=[inuse:74..=114] \
-             bitmap=[hex]"
+            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=160 \
+             usable=[=usable-160] free=[free:1199726..=1835008] in-use=[inuse:74..=114] \
+             bitmap=[hex>=100000]"
         );
         for at in [
             1, 2, 3, 5, 6, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
@@ -5063,7 +5078,7 @@ mod tests {
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
-        // Two processors: the same lines but the count, and QEMU told so.
+        // Two processors: the count and the low-memory holdback differ.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
         assert_eq!(processors.lines.len(), 33);
@@ -5072,7 +5087,31 @@ mod tests {
             all[0].lines[13].replacen("processors=1", "processors=2", 1)
         );
         assert_eq!(processors.lines[..13], all[0].lines[..13]);
-        assert_eq!(processors.lines[14..], all[0].lines[14..]);
+        assert_eq!(processors.lines[15..], all[0].lines[15..]);
+        // Captured FIRMWARE LEFT and FRAMES lines from each configuration.
+        for (scenario, left, frames) in [
+            (
+                &all[0],
+                "descriptors=103 usable=52378",
+                "covered=64838 held=160 usable=52218 free=52213 in-use=5",
+            ),
+            (
+                &processors,
+                "descriptors=105 usable=52321",
+                "covered=64790 held=159 usable=52162 free=52157 in-use=5",
+            ),
+            (
+                &large,
+                "descriptors=104 usable=1297558",
+                "covered=1834752 held=160 usable=1297398 free=1297285 in-use=113",
+            ),
+        ] {
+            let lines = [scenario.lines[7].clone(), scenario.lines[14].clone()];
+            let printed = format!(
+                "BISMUTH FIRMWARE LEFT {left} bs=0\nBISMUTH KERNEL FRAMES {frames} bitmap=0x0000000000100000\n"
+            );
+            assert!(super::seen_lines(&lines, &printed).is_ok(), "{printed}");
+        }
         assert!(all.iter().all(|s| s.processors.is_none()));
         // The kernel exits now, so nothing expects the boot stage's success.
         assert!(all.iter().all(|s| s.exit_code != QEMU_SUCCESS_EXIT));
@@ -6064,6 +6103,37 @@ mod tests {
         };
         let passes = |frames: &str, leak: &str| seen(frames, space, device, leak);
         assert!(passes(frames, leak));
+        // If the tracker took all low memory, the counts could still agree
+        // across every line, including the larger bitmap and its users.
+        let no_holdback = "BISMUTH KERNEL FRAMES covered=65094 held=0 usable=52607 free=52601 \
+                           in-use=6 bitmap=0x0000000000000000";
+        let no_holdback_leak = "BISMUTH KERNEL LEAK TEST frames=2048 before=52597 during=50549 \
+                                after=52597 in-use=10 recount=52597";
+        let matches_without_holdback = |frames: &str| {
+            seen(
+                frames,
+                &space.replace("0x105000", "0x6000"),
+                &device.replace("in-use=9", "in-use=10"),
+                no_holdback_leak,
+            )
+        };
+        assert!(
+            !matches_without_holdback(no_holdback),
+            "accepted no holdback"
+        );
+        // Isolate the held count by giving that same transcript a high bitmap.
+        assert!(!matches_without_holdback(
+            &no_holdback.replace("0x0000000000000000", "0x0000000000100000")
+        ));
+        // Conversely, keep the correct counts and move only the bitmap.
+        assert!(!passes(
+            &frames.replace("0x0000000000100000", "0x00000000000fffff"),
+            leak
+        ));
+        assert!(passes(
+            &frames.replace("0x0000000000100000", "0x0000000000101000"),
+            leak
+        ));
         // The switch's and the device mapping's frames not counted, or one
         // too many, and the lines in the wrong order.
         for (space, device) in [
@@ -6159,6 +6229,26 @@ mod tests {
     #[test]
     fn hex_in_an_expected_line_matches_only_a_hexadecimal_number() {
         let expected = "AT [hex] END";
+        let bounded = "AT [hex>=ff] END";
+        for (printed, passes) in [
+            ("AT 0xfe END", false),
+            ("AT 0xff END", true),
+            ("AT 0x100 END", true),
+            ("AT 0xffffffffffffffff END", true),
+            ("AT 0x10000000000000000 END", false),
+            ("AT 0x END", false),
+        ] {
+            assert_eq!(
+                super::line_matches_named(bounded, printed, &mut Vec::new()),
+                passes,
+                "{printed}"
+            );
+        }
+        assert!(!super::line_matches_named(
+            "AT [hex>=bogus] END",
+            "AT 0xff END",
+            &mut Vec::new()
+        ));
         for (printed, passes) in [
             ("AT 0x0 END", true),
             ("AT 0xf778000 END", true),

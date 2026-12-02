@@ -156,6 +156,12 @@ fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boo
 on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
 
+The `FRAMES` line must hold back the usable pages below 1 MiB in these
+firmware fixtures. That is 160 pages with one processor (256 MiB or
+5 GiB) and 159 with two. The bitmap address must be at least 1 MiB.
+The checker subtracts the held count from the firmware's usable-page
+total for that boot.
+
 **What the expected lines depend on.** Most expected lines hold what
 the boot test controls: the kernel file, the memory, the processors and
 the devices it adds. Two things it does not control shape the PCI lines.
