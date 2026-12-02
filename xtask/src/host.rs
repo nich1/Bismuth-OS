@@ -12,6 +12,10 @@
 //! [`Command`] holding it must never be formatted with `{:?}`, which shows
 //! its environment.
 
+mod fresh;
+
+pub(crate) use fresh::run as pr_wait_fresh;
+
 use std::env;
 use std::fmt;
 use std::fs;
