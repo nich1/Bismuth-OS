@@ -95,7 +95,9 @@ Next to the build, in target/x86_64-unknown-none/debug, bismuth-kernel is
 the file the linker made, bismuth-kernel.full the same with its sections
 laid out after the loaded contents, for a debugger, and
 bismuth-kernel.lean the copy that goes on the disks. The full and lean
-files load the same pages (`docs/boot.md`, "The kernel file").
+files load the same pages (`docs/boot.md`, "The kernel file"). A unit test also
+places the section names in a loaded segment and checks that the lean file
+keeps them there and ends after the section headers.
 
 `cargo xtask test` also lays out one disk per boot scenario under
 target/boot-scenarios, each with the boot stage and its own kernel file, or
