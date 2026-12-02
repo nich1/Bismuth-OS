@@ -203,27 +203,61 @@ or arithmetic overflow fails. `fault-read-hole` must report CR2 at
 independently of the kernel's hole search. Another byte or page inside
 the same map is not accepted. Other fault address ranges are unchanged.
 
+## Installed interrupt-gate policy
+
+Before `TABLES OK`, every takeover reads the installed IDT base and
+checks the actual owned static's 256 encoded gates: interrupt type `0xE`,
+DPL 3 exactly for vectors 3 and 4 and 0 elsewhere, IST 1 for vector 8,
+2 for vector 2, 3 for vector 18 and 0 elsewhere. The check uses independent
+expectations, not the builder's privilege match or emergency-stack table.
+The existing normal boot assertion therefore fails if this check reports
+`TABLES ERROR` and exits with failure code 67 instead of 65.
+
+These are not separate permanent boot scenarios. Construction faults
+such as DPL 0 on vector 3, DPL 3 on vector 255, trap gates, IST 4 on
+vector 8, or an installed base 16 bytes past the owned table are rejected
+before `TABLES OK`; the normal scenario then fails.
+
+`cargo xtask mutate --file kernel/src/takeover.rs` refuses this file:
+no host test compiles it. Host mutation testing provides no coverage of
+these hardware-only checks. The boot check detects policy mismatches;
+it does not exercise ring 3, hardware DPL enforcement, the IDTR limit,
+or NMI or machine-check delivery.
+
 ## The screen
 
 The host regression `cargo test -p xtask kernel_mirror` compiles the
-actual mirror module with screen setup and the transition to Shown excluded. One test
-uses its existing static from Early (keeping text until the screen is ready) through Off (no screen): split pieces become
-complete early lines, replay preserves them, normal calls release the
-flag, text arriving with the flag held is neither collected nor
-dispatched, a later line succeeds, and Off stops collection. The held
-flag is set with no reference into the static alive, so removing the
-refusal guard during mutation testing cannot alias a live mutable borrow.
-This does not exercise serial-before-screen integration, actual fault or
-interrupt delivery, multicore ordering, Shown drawing, frame-buffer
-mapping or grid lending; the helper tests and QEMU scenarios remain.
+actual mirror module, including `show`, with hardware screen setup excluded.
+One test uses its existing static through Early, Shown and Off: split
+pieces become complete early lines, normal calls release the flag, text
+arriving with the flag held is neither collected nor dispatched, a later
+line succeeds, and Off stops collection. The held flag is set with no
+reference into the static alive, so removing the refusal guard during
+mutation testing cannot alias a live mutable borrow.
+
+The same sequence fills the early buffer, checks exact retained/lost byte
+counts and truncated replay with its added newline, and checks that an
+unfinished line survives `show` without drawing until completed. A second
+`show` clears a fresh dirty console and returns zero replay counts; later
+complete lines draw there. Both consoles have bounded pixel and grid
+allocations safely lent for the static lifetime. Pixel snapshots are copied
+under the ordinary flag through the display library's existing host
+read-back API; no backing alias or reset is kept. Explicit expected text
+rendered by an independent local console supplies the pixel oracle, with
+separate cursor, count and background checks. This tests mirror integration,
+not the renderer independently. It does not exercise serial-before-screen
+integration, actual fault or interrupt delivery, multicore ordering,
+frame-buffer mapping or grid lending; the helper tests and QEMU scenarios
+remain.
 
 Three scenarios look at QEMU's screen, not only the serial port. Their
 kernel files are built with the `wait-at-end` feature, which makes the
 kernel halt at its last line instead of making QEMU exit, so that the
 screen stays as it was drawn: `screen`, a normal boot; `screen-scroll`,
 a normal boot whose kernel is built with `screen-scroll` too and prints
-forty lines more just before its last (`screen::scroll_line`, every
-fifth 200 characters long, so that it wraps), so that with the boot's
+forty lines more just before its last (`screen::scroll_line`, seven
+lines wrap at 200 characters and the fortieth is 545, crossing the
+512-byte line buffer), so that with the boot's
 own lines the 50 rows scroll many times; and `screen-fault`, the
 `fault-invalid-opcode` fault, whose `FAULT` line must be on the screen
 as well. QEMU runs with no window, as always; the test
@@ -322,6 +356,19 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## DMA frame clearing on the host
+
+`cargo test --package xtask device_frame_lend_clears_every_byte_of_a_dirty_frame`
+runs the real `kernel/src/dma.rs` lender. The private fixture in
+`kernel/src/physical.rs` owns an aligned frame filled with nonzero bytes,
+allocates its token through the real tracker, and checks all 4096 settled
+bytes independently before any device writes. It detects removing both
+clear and read-back loops and narrowing both to leave stale tail bytes,
+which the `nvme-stale-frames` boot scenario alone does not detect. The
+fixture substitutes host backing for the proved physical map; it does not
+verify DMA ordering, hardware coherency, read-back failure on faulty
+memory, or every storage queue's use of the lender.
 
 ## Mutation testing
 
@@ -613,17 +660,83 @@ the check's own steps names the rule it runs (map, footprint, kernel file,
 reproducible kernel file, boot test). One test holds each rule to the part
 of the rule table it calls, and another holds each entry of the real table
 to the function it must be, compared by address so the slow ones do not
-run. Two lines in `check()` no unit test reaches: the one that passes what
-it reads of `BISMUTH_REQUIRE_QEMU` on to the step runner, and the one that
-makes each step runnable with the real rule table. A different table there
-would pass every unit test.
+run. A bounded subprocess test calls actual `check()` with a thread-local,
+test-only replacement for its runnable steps: a successful step followed by
+a controlled missing-QEMU boot step. It checks the real environment read,
+forwarding, output and exit status for absent, empty and `0` values (exit
+3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
+and panic hook change; installed QEMU is untouched. This does not test real
+QEMU discovery or boot child registration.
+
+A separate subprocess calls actual `check()` with its real plan. At the
+entry to `runnable`, a replacement used only by this test thread records
+each step's name and action and checks the addresses of all six supplied
+rule functions. It returns work that only records when it runs and reports
+success, before `runnable` reaches its normal action-to-work conversion.
+The recorded calls and executions must match a separately specified ordered
+plan, which is also checked against the workspace and allowed command
+arguments. The parent checks every report and the success verdict.
+
+Before entering `check`, the helper calls `runnable` once and discards the
+returned work. The recorded call must show that the replacement is active;
+removing it therefore fails before recursive cargo, build or QEMU work can
+start. The parent runs only this helper, which is excluded from ordinary
+test runs, with one test thread and a ten-second limit. It requires separate
+entry and completion lines. This checks the plan and rule functions passed
+to `runnable`, and the order and completeness of executing its returned
+replacements. It does not exercise `runnable`'s normal conversion body,
+the actual rule bodies, command-line command selection, or the external
+programs those steps would start. The initial probe cannot prevent a fault
+that bypasses the replacement selectively after the probe.
+
+A separate bounded subprocess calls actual `check()` with a passing step
+then a named panicking step. The latter registers a waiting `git hash-object
+--stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
+A test-only, thread-local observer reads the statuses returned by the
+hook's `stop_all`, emitting a unique proof line only for that PID's waited
+unsuccessful status. It performs no cleanup and does not panic. The parent
+requires the proof before the exact active-step failure verdict and exit 1;
+it runs only the exact ignored helper, with one test thread and separate
+marker lines. Killing a timed-out helper closes git's input as fallback
+cleanup, which cannot supply the waited killed-child proof. This covers the real hook's wiring in the
+host test build, not the production abort profile, actual `boot()` child
+registration, or a real QEMU hang.
+
+A bounded subprocess calls actual `boot()` with only command preparation
+replaced by a test-only, thread-local override. It starts one exact ignored
+native test helper, whose readiness file names its PID, and observes that
+same child still live in global `CHILDREN`. The post-registration observer
+calls existing `stop_all`, requires that PID's waited unsuccessful exit and
+an empty registry, then prints the proof required by the parent. No QEMU
+discovery, firmware copying, monitor or device work runs; capture is absent.
+This tests boot registration, not hook installation again. The helper's
+natural ten-second expiry and fallback release both succeed, so neither
+supplies the killed-child proof. Readiness has a five-second deadline and
+the outer helper a fifteen-second deadline; output goes to regular files
+so collection does not wait on inherited pipe handles. Failed or forcibly
+killed tests can leave a small temporary directory; a native child whose
+registration is lost ends by its own deadline even if fallback cannot run.
 
 A panic in `check` or `test` stops the QEMU process that is running before
-the program ends. With `panic = "abort"` nothing is dropped on a panic, so
+the program ends. If the child-process list is locked when the panic hook
+runs, cleanup skips it to avoid waiting forever for a lock held by the
+panicking thread. With `panic = "abort"` nothing is dropped on a panic, so
 without this, QEMU outlives xtask when its guest has stopped printing:
 shown with a firmware that has nothing to start, and to be expected of a
 hung boot. A guest still printing ended QEMU by itself in every try, once
 its output had no reader.
+
+The boot-test entry has a separate subprocess regression in
+`xtask/src/check_tests.rs`. An ignored helper calls the real
+`test(false)` with a thread-local, test-only boot workload that registers
+a live waiting git child and then panics. It checks that the installed hook
+cleared the child before its fallback cleanup, and prints a completion
+marker only after that check. The parent bounds its wait and requires both
+success and the marker. Removing the installation call fails this test;
+fallback cleanup still stops the child. The parent installs no hooks and
+changes no environment variables. This covers the unwinding test executable
+and the test-entry installation, not production abort behavior, the check
+entry's installation, or boot's child-registration wiring.
 
 ## Rules
 

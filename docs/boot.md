@@ -217,13 +217,30 @@ are, how a pixel holds a colour (the pixel format: red-green-blue or
 blue-green-red bytes, bit masks, or no frame buffer at all), how many
 pixels a line takes in memory, and where the *frame buffer* is: the
 memory whose bytes are the pixels on the screen. Just before it leaves
-the firmware, while boot services still run, the boot stage asks for the
-protocol with `LocateProtocol` (section 7.3), which gives the first
-instance the firmware has on any handle, reads the protocol's mode
-structure and copies out the mode's 36 bytes of information and the frame
-buffer's address and size (`boot/src/uefi/graphics.rs`). It does not
-change the mode, and it checks nothing about its layout: what is recorded
-is decided in `boot/src/display.rs`, which has no firmware code, and the
+the firmware, while boot services still run, the boot stage first asks
+for the protocol on the firmware's console-output handle: its reference
+to the active text-output device (`ConsoleOutHandle`, section 4.3).
+It uses `OpenProtocol` (section 7.3.9). If the handle is absent, that
+service is missing, the lookup fails or the returned interface is null,
+it falls back to `LocateProtocol` (section 7.3.16), which gives the first
+instance the firmware has on any handle. If both lookups fail, the
+reported status is the fallback's, when it supplies one.
+
+UEFI requires the console handle to support text output, but does not
+require a Graphics Output Protocol on that same handle. This preference
+uses one directly exposed there; it does not follow device paths to find
+another graphics device associated with the console. The fallback can
+therefore select a display other than the firmware's text console.
+
+The boot stage reads the selected protocol's mode structure and copies
+out the mode's 36 bytes of information and the frame buffer's address
+and size (`boot/src/uefi/graphics.rs`). The firmware keeps those
+structures while boot services run; copying them lets the kernel use
+the information after those services end. A selected protocol with no
+usable mode does not cause a second lookup on another display. The boot
+stage does not change the mode, and it checks nothing about its layout:
+what is recorded is decided in `boot/src/display.rs`, which has no
+firmware code, and the
 kernel checks the mode (`docs/kernel.md`, "The screen"). It records
 nothing, which is not a failure, when there is no protocol, no mode
 structure, mode information missing or shorter than 36 bytes, or a mode
@@ -253,8 +270,9 @@ in the machine's memory, it reports mode 1 of 3: 800 by 600, format 1,
 bytes, enough for the largest of the three modes, 1024 by 768; the kernel
 refuses that frame buffer (`docs/kernel.md`, "The screen").
 
-The firmware's text console, which until now wrote on the same screen,
-leaves it as it is; the kernel clears it when it takes it over.
+The firmware leaves its text console's screen as it is. The kernel clears
+the selected display when it takes it over; on QEMU's standard VGA device
+this is the same screen.
 
 ### Leaving the firmware
 
@@ -1063,7 +1081,7 @@ frames, in use one more for the walk's.
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line, no line for the display adapter (`0000:00:01.0`) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line, no line for the display adapter (`0000:00:01.0`, which `-vga none` leaves out; `ramfb` is not a PCI device) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library's reading console renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
-| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth 200 characters long, so that it wraps) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
+| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth wraps, seven at 200 characters and the fortieth at 545 so it crosses the 512-byte line buffer) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, and the screen a page sooner (`at=0xffff808000102000`, no HPET page before it, the same two table frames), then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's HPET table, `hpet-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum` (QEMU's XSDT lists it third), the ACPI line with one table fewer read and `skipped=1`; then, after the `IOAPIC` line, `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails its checksum`, and from there the lines of the machine without an HPET above: the interval timer's `CLOCK` and `TIMER` lines and the screen a page sooner, though QEMU's HPET is there, since the kernel maps no HPET it refused; then `BISMUTH KERNEL OK` | 65 |
@@ -1125,14 +1143,16 @@ structure.
 The structures in `boot/src/uefi.rs` and the files beside it follow the UEFI
 specification (version 2.10), declared by hand, and their comments name the
 sections: 2.3.4 for the identity mapping on x64, 4.3 for the system table
-(and its boot services pointer, read again after the exit in the test
-build, and its configuration table fields), 4.4 for the boot services
+(and its console-output handle, its boot services pointer, read again
+after the exit in the test build, and its configuration table fields),
+4.4 for the boot services
 table, 4.6 for the configuration table's entries and 4.6.1.1 for the two
 ACPI GUIDs, whose byte order in memory is appendix A's, 7.2 for memory and page allocation and
 for `GetMemoryMap`, the memory descriptor and its attribute bits
 (`EFI_MEMORY_SP`), 7.3 for looking up a
-protocol (`OpenProtocol`, and `LocateProtocol`, entry 37 of the boot
-services table), 7.4 for `ExitBootServices`, 9.1 for the Loaded Image
+protocol (`OpenProtocol`, section 7.3.9, and `LocateProtocol`, section 7.3.16,
+entry 37 of the boot services table), 7.4 for `ExitBootServices`, 9.1 for
+the Loaded Image
 Protocol, 12.4 for text output, 12.9 for the Graphics Output Protocol
 (its GUID, the protocol structure, its mode structure
 `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE` and the mode information

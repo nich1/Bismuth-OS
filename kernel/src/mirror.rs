@@ -50,7 +50,6 @@ enum State {
     /// Kept until the screen is ready.
     Early(Early),
     /// Drawn on the screen.
-    #[cfg_attr(test, allow(dead_code))]
     Shown(Console<'static>),
     /// Nowhere: there is no screen, or it could not be used.
     Off,
@@ -133,7 +132,6 @@ fn off() {
 /// Puts `console` in use: clears the screen, draws what was kept (ended
 /// with a newline if it was cut short), and from then on draws every line.
 /// Returns the bytes kept and the bytes that did not fit the buffer.
-#[cfg(not(test))]
 fn show(mut console: Console<'static>) -> (u64, u64) {
     let mut counts = (0, 0);
     with(|mirror| {
@@ -248,24 +246,28 @@ fn map(
     .map_err(Refused::Device)?;
     let taken = tables.taken;
     let planned = *registers.planned();
-    let expected = screen::table_frames(space::DEVICE_BASE, planned.virtual_start, planned.length);
+    let expected = screen::table_frames(
+        space::DEVICE_BASE,
+        planned.virtual_start(),
+        planned.length(),
+    );
     if taken != expected {
         return Err(Refused::Screen(ScreenError::Frames { taken, expected }));
     }
     // SAFETY: only for `translate_caching` from `root`, the top-level table
     // in CR3, whose tables are the kernel's and the boot stage's, in
-    // memory the map covers.
-    let mut reader = unsafe { crate::physical::Tables::new(physical) };
-    let last = planned.length - bismuth_handoff::PAGE_SIZE;
-    let tables_spanned = (0..planned.length).step_by(bismuth_paging::LARGE_PAGE_SIZE as usize);
+    // memory the map covers; the regions are the kernel's copy.
+    let mut reader = unsafe { crate::physical::Tables::new(physical, memory.regions.regions()) };
+    let last = planned.length() - bismuth_handoff::PAGE_SIZE;
+    let tables_spanned = (0..planned.length()).step_by(bismuth_paging::LARGE_PAGE_SIZE as usize);
     for offset in tables_spanned.chain([last]) {
         // The first page of each 2 MiB of the area the mapping reaches.
         let offset = offset.min(last);
         let found =
-            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start + offset);
+            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start() + offset);
         if reader.outside.is_some() {
             return Err(Refused::Device(DeviceError::NotAsMapped(
-                planned.virtual_start + offset,
+                planned.virtual_start() + offset,
             )));
         }
         space::check_mapped(&planned, offset, found).map_err(Refused::Device)?;
@@ -312,10 +314,10 @@ fn map(
 mod tests {
     use super::*;
 
-    // The only test of this static: it follows its lifetime from Early to
-    // Off, without resetting it or borrowing its UnsafeCell directly.
+    // The only test of this static: it follows its lifetime from Early through
+    // Shown to Off, without resetting it or borrowing its UnsafeCell directly.
     #[test]
-    fn routes_whole_lines_refuses_held_flag_and_stops_when_off() {
+    fn routes_replays_draws_refuses_held_flag_and_stops_when_off() {
         fn early_text() -> String {
             let mut result = None;
             with(|mirror| {
@@ -347,6 +349,112 @@ mod tests {
         assert_eq!(early_text(), "ab\n");
         text("d\n");
         assert_eq!(early_text(), "ab\ncd\n");
+
+        use crate::kernel_screen::{BACKGROUND, FOREGROUND};
+        use bismuth_display::{Layout, ModeInformation, Surface};
+
+        fn layout() -> Layout {
+            ModeInformation {
+                version: 0,
+                horizontal_resolution: 801,
+                vertical_resolution: 769,
+                pixel_format: 0,
+                red_mask: 0,
+                green_mask: 0,
+                blue_mask: 0,
+                reserved_mask: 0,
+                pixels_per_scan_line: 801,
+            }
+            .layout(801 * 769 * 4)
+            .unwrap()
+        }
+
+        fn dirty_console() -> Console<'static> {
+            // Two bounded allocations per console, lent for the static's
+            // lifetime. No backing reference is retained or reclaimed.
+            let pixels = Box::leak(vec![0xA5; layout().size()].into_boxed_slice());
+            let cells = Box::leak(vec![0; 100 * 48].into_boxed_slice());
+            Console::new(
+                Surface::new(pixels, layout()).unwrap(),
+                cells,
+                1,
+                FOREGROUND,
+                BACKGROUND,
+            )
+            .unwrap()
+        }
+
+        fn pixels(console: &Console<'_>) -> Vec<u32> {
+            (0..769)
+                .flat_map(|y| (0..801).map(move |x| console.surface().pixel(x, y).unwrap()))
+                .collect()
+        }
+
+        fn shown_pixels(cursor: (u32, u32)) -> Vec<u32> {
+            let mut result = None;
+            with(|mirror| {
+                let State::Shown(console) = &mirror.state else {
+                    panic!("expected Shown after show");
+                };
+                assert_eq!(console.cursor(), cursor);
+                // This margin is outside every cell, and must be cleared.
+                assert_eq!(
+                    console.surface().pixel(800, 768),
+                    Some(layout().encode(BACKGROUND))
+                );
+                result = Some(pixels(console));
+            });
+            assert!(!SHARED.taken.load(Ordering::Acquire));
+            result.expect("with must run when the flag is free")
+        }
+
+        // Six bytes already kept. Forty 100-byte lines leave 90 bytes;
+        // the final 100-byte line loses ten, including its newline.
+        let filler = format!("{}\n", "x".repeat(99));
+        for _ in 0..40 {
+            text(&filler);
+        }
+        text(&format!("END{}\n", "y".repeat(96)));
+        text("join");
+        assert_eq!(show(dirty_console()), (4096, 10));
+
+        // Independent expected text, never obtained from Early::replay.
+        // This local console is only a pixel oracle for mirror integration.
+        let mut expected_pixels = vec![0; layout().size()];
+        let mut expected_cells = vec![0; 100 * 48];
+        let mut expected = Console::new(
+            Surface::new(&mut expected_pixels, layout()).unwrap(),
+            &mut expected_cells,
+            1,
+            FOREGROUND,
+            BACKGROUND,
+        )
+        .unwrap();
+        expected.clear();
+        let replay = format!("ab\ncd\n{}END{}\n", filler.repeat(40), "y".repeat(87));
+        expected.write_str(&replay).unwrap();
+        let replayed = shown_pixels((0, 43));
+        assert_eq!(replayed, pixels(&expected));
+        assert!(replayed.contains(&layout().encode(FOREGROUND)));
+
+        text("ed");
+        assert_eq!(shown_pixels((0, 43)), replayed);
+        text("\nnext\n");
+        expected.write_str("joined\nnext\n").unwrap();
+        assert_eq!(shown_pixels((0, 45)), pixels(&expected));
+
+        // Showing again has no Early buffer to replay, but still clears
+        // the fresh dirty console and installs it for subsequent lines.
+        assert_eq!(show(dirty_console()), (0, 0));
+        assert!(
+            shown_pixels((0, 0))
+                .iter()
+                .all(|&pixel| pixel == layout().encode(BACKGROUND))
+        );
+        text("fresh\n");
+        expected.clear();
+        expected.write_str("fresh\n").unwrap();
+        assert_eq!(shown_pixels((0, 1)), pixels(&expected));
 
         text("pending");
         off();

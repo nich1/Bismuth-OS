@@ -11,9 +11,17 @@
 //! (`space::DeviceArea`, of which the kernel has one, lent once by
 //! `space::device_area`).
 
+// Host tests exercise mapping refusal; register and byte access run only
+// in the kernel.
+#![cfg_attr(test, allow(dead_code))]
+
 use bismuth_handoff::Region;
 use bismuth_paging::Caching;
 
+// xtask's physical module belongs to the boot stage.
+#[cfg(test)]
+use crate::kernel_physical::OwnTables;
+#[cfg(not(test))]
 use crate::physical::OwnTables;
 use crate::space::{self, DeviceArea, DeviceError, Planned};
 
@@ -168,9 +176,9 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     let mapped = bismuth_paging::map_with_caching(
         tables,
         root,
-        planned.virtual_start,
-        planned.physical_start,
-        planned.length,
+        planned.virtual_start(),
+        planned.physical_start(),
+        planned.length(),
         space::DEVICE_PERMISSIONS,
         Caching::Uncached,
     );
@@ -183,11 +191,139 @@ pub fn map<R: Iterator<Item = Region> + Clone>(
     match mapped {
         Ok(()) => {}
         Err(bismuth_paging::Error::OutOfFrames) => return Err(DeviceError::NoFrame),
-        Err(_) => return Err(DeviceError::Refused(planned.virtual_start)),
+        Err(_) => return Err(DeviceError::Refused(planned.virtual_start())),
     }
     Ok(Registers {
-        address: planned.address,
+        address: planned.address(),
         length,
         planned,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frames::{Frames, TableFrames};
+    use crate::kernel_physical::Physical;
+    use bismuth_frames::{Counts, Tracker};
+    use bismuth_handoff::{Kind, PhysicalMap};
+
+    #[test]
+    fn failed_mapping_keeps_frames_and_the_whole_rounded_reservation() {
+        // As in physical.rs's refusal-only fixture, no host table memory
+        // exists: root and every allocatable frame are at/past the reach.
+        // Lending returns scratch before making a pointer, even for kept
+        // frames. Two allocations then exhaust the tracker while descending
+        // to the first page; this does not prove a mapped page prefix.
+        let physical = Physical::new(PhysicalMap {
+            base: space::MAP_BASE,
+            reach: 0x20_0000,
+        })
+        .unwrap();
+        let regions = [Region {
+            start: 0x20_0000,
+            pages: 2,
+            kind: Kind::Usable,
+        }];
+        let root = 0x20_2000;
+        let mut bitmap = [0u64; 2];
+        let mut tracker = Tracker::new(&mut bitmap, 0x20_0000, 2).unwrap();
+        tracker.add_usable(0x20_0000, 2).unwrap();
+        let mut frames = Frames::wrap(tracker);
+        let mut kept = TableFrames::new();
+        let mut area = DeviceArea::new();
+        assert_eq!(frames.counts().in_use, 0);
+        assert_eq!(frames.counts().free, 2);
+        assert_eq!(frames.recount(), frames.counts());
+        {
+            // SAFETY: only refusals can occur: root and both tracker
+            // frames lie at/past the validated reach. No slice through the
+            // physical map is made and no device memory is accessed.
+            let mut tables = unsafe {
+                OwnTables::new(&physical, &mut frames, &mut kept, regions.iter().copied())
+            };
+            // Starts inside page 0, ends inside page 3: all four pages,
+            // including the unattempted tail, must remain reserved.
+            let result = map(
+                &mut tables,
+                root,
+                &mut area,
+                regions.iter().copied(),
+                physical.reach(),
+                0x40_0123,
+                0x3000,
+            );
+            assert_eq!(result.err(), Some(DeviceError::NotLent(root)));
+            assert_eq!(tables.refused, Some(root));
+            assert_eq!(tables.taken, 2);
+            assert!(!tables.full);
+        }
+        let retained = Counts {
+            covered: 2,
+            usable: 2,
+            free: 0,
+            in_use: 2,
+        };
+        assert_eq!(frames.counts(), retained);
+        assert_eq!(frames.recount(), retained);
+        assert!(kept.holds(0x20_0000));
+        assert!(kept.holds(0x20_1000));
+        assert!(!kept.holds(root));
+        assert_eq!(kept.runs(), 1);
+        assert_eq!(area.ranges(), 1);
+        let next = space::plan(
+            &area,
+            regions.iter().copied(),
+            physical.reach(),
+            0x40_4000,
+            1,
+        )
+        .unwrap();
+        assert_eq!(next.virtual_start(), space::DEVICE_BASE + 0x4000);
+        // Each page is checked twice through actual map, with a fresh
+        // lender so a stale refusal cannot conceal a mapping attempt.
+        for _ in 0..2 {
+            for page in [0x40_0000, 0x40_1000, 0x40_2000, 0x40_3000] {
+                {
+                    // SAFETY: the same refusal-only addresses as above;
+                    // even a broken overlap check cannot lend host memory.
+                    let mut tables = unsafe {
+                        OwnTables::new(&physical, &mut frames, &mut kept, regions.iter().copied())
+                    };
+                    assert_eq!(
+                        map(
+                            &mut tables,
+                            root,
+                            &mut area,
+                            regions.iter().copied(),
+                            physical.reach(),
+                            page,
+                            0x1000,
+                        )
+                        .err(),
+                        Some(DeviceError::Mapped(page))
+                    );
+                    assert_eq!(tables.taken, 0);
+                    assert_eq!(tables.refused, None);
+                    assert!(!tables.full);
+                }
+                assert_eq!(frames.counts(), retained);
+                assert_eq!(frames.recount(), retained);
+                assert!(kept.holds(0x20_0000));
+                assert!(kept.holds(0x20_1000));
+                assert_eq!(kept.runs(), 1);
+                assert_eq!(area.ranges(), 1);
+                assert_eq!(
+                    space::plan(
+                        &area,
+                        regions.iter().copied(),
+                        physical.reach(),
+                        0x40_4000,
+                        1,
+                    ),
+                    Ok(next)
+                );
+            }
+        }
+    }
 }

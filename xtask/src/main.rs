@@ -47,6 +47,19 @@ mod handoff;
 #[cfg(test)]
 #[path = "../../boot/src/display.rs"]
 mod display;
+// The console GOP tests supply their own firmware table. Other boot functions,
+// public re-exports and the boot-only qemu-exit feature are unused on the host.
+#[cfg(test)]
+use boot_report as report;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../boot/src/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[allow(dead_code, unused_imports, unexpected_cfgs)]
+#[path = "../../boot/src/uefi.rs"]
+mod uefi;
+
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
@@ -63,6 +76,10 @@ mod kernel_fault;
 #[cfg(test)]
 #[path = "../../kernel/src/physical.rs"]
 mod kernel_physical;
+// The real DMA lender runs against owned host backing in physical tests.
+#[cfg(test)]
+#[path = "../../kernel/src/dma.rs"]
+mod kernel_dma;
 #[cfg(test)]
 #[path = "../../kernel/src/proof.rs"]
 mod kernel_proof;
@@ -80,6 +97,10 @@ mod kernel_frames;
 #[cfg(test)]
 #[path = "../../kernel/src/space.rs"]
 mod kernel_space;
+// And for device mapping failure retention, without lending host memory.
+#[cfg(test)]
+#[path = "../../kernel/src/device.rs"]
+mod kernel_device;
 // And for what it programs the interrupt controllers with, its calibration
 // of the timer and its lines.
 #[cfg(test)]
@@ -3084,9 +3105,23 @@ fn test(update: bool) -> Result<()> {
     boot_scenarios(update)
 }
 
+// Only the isolated test helper replaces the expensive boot workload.
+#[cfg(test)]
+type BootWorkload = fn(bool) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static BOOT_WORKLOAD: std::cell::Cell<Option<BootWorkload>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds and boots the boot scenarios, as [`test`] says, without a panic
 /// hook of its own: `check` runs it with its own.
 fn boot_scenarios(update: bool) -> Result<()> {
+    #[cfg(test)]
+    if let Some(workload) = BOOT_WORKLOAD.get() {
+        return workload(update);
+    }
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
@@ -3509,39 +3544,56 @@ fn boot(
     machine: Option<&str>,
     devices: &[String],
 ) -> Result<Booted> {
-    let mut qemu = qemu_command(disk, memory)?;
-    qemu.args(devices);
-    if let Some(cpu) = cpu {
-        qemu.args(["-cpu", cpu]);
-    }
-    if let Some(processors) = processors {
-        qemu.args(["-smp", processors]);
-    }
-    if no_display {
-        qemu.args(["-vga", "none"]);
-    }
-    if ramfb {
-        qemu.args(["-vga", "none", "-device", "ramfb"]);
-    }
-    let listener = match capture {
-        Some(_) => {
-            let listener = screen::Listener::new()?;
-            qemu.args(listener.qemu_args()?);
-            Some(listener)
+    let prepare = || -> Result<_> {
+        let mut qemu = qemu_command(disk, memory)?;
+        qemu.args(devices);
+        if let Some(cpu) = cpu {
+            qemu.args(["-cpu", cpu]);
         }
-        None => None,
+        if let Some(processors) = processors {
+            qemu.args(["-smp", processors]);
+        }
+        if no_display {
+            qemu.args(["-vga", "none"]);
+        }
+        if ramfb {
+            qemu.args(["-vga", "none", "-device", "ramfb"]);
+        }
+        let listener = match capture {
+            Some(_) => {
+                let listener = screen::Listener::new()?;
+                qemu.args(listener.qemu_args()?);
+                Some(listener)
+            }
+            None => None,
+        };
+        if let Some(machine) = machine {
+            qemu.args(["-machine", machine]);
+        }
+        qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        Ok((qemu, listener))
     };
-    if let Some(machine) = machine {
-        qemu.args(["-machine", machine]);
-    }
-    qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
-        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+    #[cfg(not(test))]
+    let (mut qemu, listener) = prepare()?;
+    #[cfg(test)]
+    let (mut qemu, listener) = check_tests::BOOT_COMMAND_OVERRIDE.with(|replacement| {
+        match replacement.borrow_mut().take() {
+            Some(command) => Ok((command, None)),
+            None => prepare(),
+        }
+    })?;
+    qemu.stdin(Stdio::null()).stdout(Stdio::piped());
 
     let (id, stdout) = CHILDREN
         .spawn(&mut qemu)
         .map_err(|error| format!("could not start QEMU: {error}"))?;
+    #[cfg(test)]
+    check_tests::BOOT_REGISTERED_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow_mut().take() {
+            observer(id);
+        }
+    });
     let Some(mut stdout) = stdout else {
         CHILDREN.stop(id);
         return Err("QEMU was started without its output piped".into());
@@ -3715,6 +3767,10 @@ type Runnable<'a> = (&'static str, Box<dyn FnOnce() -> Outcome + 'a>);
 
 /// The step `name`, which runs `action`, ready to run with `rules`.
 fn runnable(name: &'static str, action: Action, rules: Rules) -> Runnable<'static> {
+    #[cfg(test)]
+    if let Some(run) = check_tests::intercept_runnable(name, &action, rules) {
+        return run;
+    }
     let run: Box<dyn FnOnce() -> Outcome> = match action {
         Action::Cargo(args) => Box::new(move || {
             let what = format!("cargo {}", args.join(" "));
@@ -3821,7 +3877,14 @@ fn check_panic(
     children: &Children,
     payload: &(dyn std::any::Any + Send),
 ) -> Vec<String> {
-    children.stop_all();
+    let stopped = children.stop_all();
+    #[cfg(test)]
+    check_tests::PANIC_CLEANUP_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(&stopped);
+        }
+    });
+    drop(stopped);
     let name = current.lock().map(|name| *name).unwrap_or("");
     failure_lines(name, &format!("panicked: {}", panic_text(payload)))
 }
@@ -3934,6 +3997,14 @@ fn qemu_required(variable: impl FnOnce(&str) -> Option<String>) -> bool {
     variable("BISMUTH_REQUIRE_QEMU").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+#[cfg(test)]
+thread_local! {
+    // A subprocess can replace the work without bypassing check's environment,
+    // panic hook, reporting or exit path. Other test threads keep the real steps.
+    static CHECK_STEPS_OVERRIDE: std::cell::RefCell<Option<Vec<Runnable<'static>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Runs every check the pull request pipeline runs, printing a line per step
 /// and a last line saying how it ended. Exits with [`CHECK_NOT_RUN_EXIT`] if
 /// only the boot test could not run, for lack of QEMU; with
@@ -3954,6 +4025,9 @@ fn check() -> Result<()> {
         .into_iter()
         .map(|(name, action)| runnable(name, action, RULES))
         .collect();
+    #[cfg(test)]
+    let steps =
+        CHECK_STEPS_OVERRIDE.with(|replacement| replacement.borrow_mut().take().unwrap_or(steps));
     match run_steps(steps, require_qemu, &CURRENT_STEP, &mut |line| {
         println!("{line}")
     }) {
@@ -5945,8 +6019,13 @@ mod tests {
         assert_eq!(scrolling.lines[..count - 1], normal.lines[..count - 1]);
         assert_eq!(scrolling.lines.last(), normal.lines.last());
         assert!(scrolling.lines[count - 1].starts_with("BISMUTH KERNEL SCROLL line=1 bcd"));
-        assert!(scrolling.lines[count + 38].starts_with("BISMUTH KERNEL SCROLL line=40 "));
-        assert_eq!(scrolling.lines[count + 38].len(), 200);
+        let final_scroll = &scrolling.lines[count + 38];
+        assert!(final_scroll.starts_with("BISMUTH KERNEL SCROLL line=40 "));
+        assert_eq!(final_scroll.len(), 545);
+        assert_eq!(
+            final_scroll.get(512..),
+            Some("cdefghijklmnopqrstuvwxyzabcdefghi")
+        );
     }
 
     #[test]
