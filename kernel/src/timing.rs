@@ -980,12 +980,12 @@ pub const LEAST_PERCENT: u64 = 70;
 /// exactly, and the least [`LEAST_PERCENT`] allows; refused if it does not
 /// fit in 64 bits.
 pub fn elapsed_bounds(ticks: u64, asked: u64) -> Result<(u64, u64), TimerError> {
-    let exact = ticks
-        .checked_mul(1_000_000_000)
-        .ok_or(TimerError::TickCount(ticks))?
-        / asked.max(1);
-    // At most `exact`, so neither step can overflow.
-    let least = exact / 100 * LEAST_PERCENT;
+    let exact = Rate::hz(asked.max(1))
+        .and_then(|rate| rate.to_nanoseconds(ticks, Rounding::Down))
+        .map_err(|_| TimerError::TickCount(ticks))?;
+    // Scale the whole hundreds and their remainder separately so the
+    // product fits even when `exact` is u64::MAX.
+    let least = exact / 100 * LEAST_PERCENT + exact % 100 * LEAST_PERCENT / 100;
     Ok((exact, least))
 }
 
@@ -2476,6 +2476,40 @@ mod tests {
         assert_eq!(periodic_count(1_000_000_150, 100), Ok(10_000_002));
         assert_eq!(periodic_count(49, 100), Err(TimerError::Rate(49)));
         assert_eq!(periodic_count(1 << 40, 100), Err(TimerError::Rate(1 << 40)));
+    }
+
+    #[test]
+    fn elapsed_bounds_keep_the_percentage_of_partial_hundreds() {
+        assert_eq!(elapsed_bounds(1, 20_000_000), Ok((50, 35)));
+        assert_eq!(elapsed_bounds(99, 1_000_000_000), Ok((99, 69)));
+        assert!(check_elapsed(1, 20_000_000, 34).is_err());
+        assert_eq!(check_elapsed(1, 20_000_000, 35), Ok(()));
+        // Floor fractional nanoseconds, then floor the percentage of that time.
+        assert_eq!(elapsed_bounds(1, 30_000_000), Ok((33, 23)));
+        assert_eq!(elapsed_bounds(1, 3), Ok((333_333_333, 233_333_333)));
+        assert_eq!(elapsed_bounds(0, 0), Ok((0, 0)));
+        assert_eq!(elapsed_bounds(1, 0), Ok((1_000_000_000, 700_000_000)));
+    }
+
+    #[test]
+    fn elapsed_bounds_refuse_only_an_overflowing_result() {
+        assert_eq!(
+            elapsed_bounds(u64::MAX, u64::MAX),
+            Ok((1_000_000_000, 700_000_000))
+        );
+        assert_eq!(
+            elapsed_bounds(u64::MAX, 1_000_000_000),
+            Ok((u64::MAX, 12_912_720_851_596_686_130))
+        );
+        let last = u64::MAX / 2;
+        assert_eq!(
+            elapsed_bounds(last, 500_000_000),
+            Ok((u64::MAX - 1, 12_912_720_851_596_686_129))
+        );
+        assert_eq!(
+            elapsed_bounds(last + 1, 500_000_000),
+            Err(TimerError::TickCount(last + 1))
+        );
     }
 
     #[test]
