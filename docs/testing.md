@@ -199,16 +199,28 @@ the same map is not accepted. Other fault address ranges are unchanged.
 ## The screen
 
 The host regression `cargo test -p xtask kernel_mirror` compiles the
-actual mirror module with screen setup and the transition to Shown excluded. One test
-uses its existing static from Early (keeping text until the screen is ready) through Off (no screen): split pieces become
-complete early lines, replay preserves them, normal calls release the
-flag, text arriving with the flag held is neither collected nor
-dispatched, a later line succeeds, and Off stops collection. The held
-flag is set with no reference into the static alive, so removing the
-refusal guard during mutation testing cannot alias a live mutable borrow.
-This does not exercise serial-before-screen integration, actual fault or
-interrupt delivery, multicore ordering, Shown drawing, frame-buffer
-mapping or grid lending; the helper tests and QEMU scenarios remain.
+actual mirror module, including `show`, with hardware screen setup excluded.
+One test uses its existing static through Early, Shown and Off: split
+pieces become complete early lines, normal calls release the flag, text
+arriving with the flag held is neither collected nor dispatched, a later
+line succeeds, and Off stops collection. The held flag is set with no
+reference into the static alive, so removing the refusal guard during
+mutation testing cannot alias a live mutable borrow.
+
+The same sequence fills the early buffer, checks exact retained/lost byte
+counts and truncated replay with its added newline, and checks that an
+unfinished line survives `show` without drawing until completed. A second
+`show` clears a fresh dirty console and returns zero replay counts; later
+complete lines draw there. Both consoles have bounded pixel and grid
+allocations safely lent for the static lifetime. Pixel snapshots are copied
+under the ordinary flag through the display library's existing host
+read-back API; no backing alias or reset is kept. Explicit expected text
+rendered by an independent local console supplies the pixel oracle, with
+separate cursor, count and background checks. This tests mirror integration,
+not the renderer independently. It does not exercise serial-before-screen
+integration, actual fault or interrupt delivery, multicore ordering,
+frame-buffer mapping or grid lending; the helper tests and QEMU scenarios
+remain.
 
 Three scenarios look at QEMU's screen, not only the serial port. Their
 kernel files are built with the `wait-at-end` feature, which makes the
