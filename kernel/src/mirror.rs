@@ -25,12 +25,21 @@ use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use bismuth_display::{Console, Surface};
+use bismuth_display::Console;
+#[cfg(not(test))]
+use bismuth_display::Surface;
 
+#[cfg(test)]
+use crate::kernel_screen::{Early, Line};
+#[cfg(not(test))]
 use crate::lend::LendOnce;
+#[cfg(not(test))]
 use crate::physical::{OwnTables, Physical};
+#[cfg(not(test))]
 use crate::screen::{self, Early, Line, Report, ScreenError};
+#[cfg(not(test))]
 use crate::space::{self, DeviceArea, DeviceError};
+#[cfg(not(test))]
 use crate::{Memory, cpu, device, serial};
 
 /// Where whole lines go besides the serial port. There is one, in a
@@ -41,6 +50,7 @@ enum State {
     /// Kept until the screen is ready.
     Early(Early),
     /// Drawn on the screen.
+    #[cfg_attr(test, allow(dead_code))]
     Shown(Console<'static>),
     /// Nowhere: there is no screen, or it could not be used.
     Off,
@@ -82,6 +92,7 @@ static SHARED: Shared = Shared {
 /// grid's own flag is taken once, when the screen is set up, and never
 /// again, so nothing, a fault report included, ever waits on it. All zero
 /// until then, so it takes no room in the kernel file.
+#[cfg(not(test))]
 static GRID: LendOnce<[u8; screen::GRID_CELLS]> = LendOnce::new([0; screen::GRID_CELLS]);
 
 /// Runs `work` on the line and the state if the flag can be taken at once;
@@ -122,6 +133,7 @@ fn off() {
 /// Puts `console` in use: clears the screen, draws what was kept (ended
 /// with a newline if it was cut short), and from then on draws every line.
 /// Returns the bytes kept and the bytes that did not fit the buffer.
+#[cfg(not(test))]
 fn show(mut console: Console<'static>) -> (u64, u64) {
     let mut counts = (0, 0);
     with(|mirror| {
@@ -138,6 +150,7 @@ fn show(mut console: Console<'static>) -> (u64, u64) {
 }
 
 /// Why the screen is not used: a refusal of the mode, or of the mapping.
+#[cfg(not(test))]
 enum Refused {
     Screen(ScreenError),
     Device(DeviceError),
@@ -151,6 +164,7 @@ enum Refused {
 /// first line drawn as it is printed. Without a display it prints the
 /// `none` line; on any refusal its error line; either way the kernel goes
 /// on with the serial port only.
+#[cfg(not(test))]
 pub fn start(
     memory: &mut Memory,
     root: u64,
@@ -202,6 +216,7 @@ pub fn start(
 /// its last-level tables' first page and its last page looked up, the
 /// table frames taken held to what the mapping's place in the device area
 /// calls for, the bytes lent and the console made.
+#[cfg(not(test))]
 fn map(
     memory: &mut Memory,
     root: u64,
@@ -291,4 +306,63 @@ fn map(
         lost: 0,
     };
     Ok((console, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The only test of this static: it follows its lifetime from Early to
+    // Off, without resetting it or borrowing its UnsafeCell directly.
+    #[test]
+    fn routes_whole_lines_refuses_held_flag_and_stops_when_off() {
+        fn early_text() -> String {
+            let mut result = None;
+            with(|mirror| {
+                let State::Early(early) = &mirror.state else {
+                    panic!("expected early text");
+                };
+                let mut replay = String::new();
+                early.replay(&mut |piece| replay.push_str(piece));
+                result = Some(replay);
+            });
+            assert!(!SHARED.taken.load(Ordering::Acquire));
+            result.expect("with must run when the flag is free")
+        }
+
+        assert_eq!(early_text(), "");
+        text("a");
+        assert_eq!(early_text(), "");
+        text("b\n");
+        assert_eq!(early_text(), "ab\n");
+        text("c");
+        assert_eq!(early_text(), "ab\n");
+
+        // No reference into the UnsafeCell exists while the flag is set.
+        // Even a broken refusal guard therefore cannot alias a live borrow.
+        SHARED.taken.store(true, Ordering::Release);
+        text("dropped\nunfinished");
+        assert!(SHARED.taken.load(Ordering::Acquire));
+        SHARED.taken.store(false, Ordering::Release);
+        assert_eq!(early_text(), "ab\n");
+        text("d\n");
+        assert_eq!(early_text(), "ab\ncd\n");
+
+        text("pending");
+        off();
+        assert!(!SHARED.taken.load(Ordering::Acquire));
+        text("ignored\nignored tail");
+        let mut inspected = false;
+        with(|mirror| {
+            assert!(matches!(mirror.state, State::Off));
+            // Flush the existing partial line to observe whether Off let
+            // later text into it; this is still under the ordinary gate.
+            let mut pending = String::new();
+            mirror.line.push("\n", &mut |piece| pending.push_str(piece));
+            assert_eq!(pending, "pending\n");
+            inspected = true;
+        });
+        assert!(inspected);
+        assert!(!SHARED.taken.load(Ordering::Acquire));
+    }
 }

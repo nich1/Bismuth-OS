@@ -92,6 +92,10 @@ use kernel_acpi as acpi;
 // tests, since the boot test is not one.
 #[path = "../../kernel/src/screen.rs"]
 mod kernel_screen;
+// And the actual text routing and refusal gate, without screen setup.
+#[cfg(test)]
+#[path = "../../kernel/src/mirror.rs"]
+mod kernel_mirror;
 // And for its walk of the PCI buses, which finds the device area's rules
 // as `crate::space`.
 #[cfg(test)]

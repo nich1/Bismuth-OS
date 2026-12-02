@@ -204,6 +204,18 @@ the same map is not accepted. Other fault address ranges are unchanged.
 
 ## The screen
 
+The host regression `cargo test -p xtask kernel_mirror` compiles the
+actual mirror module with screen setup and the transition to Shown excluded. One test
+uses its existing static from Early (keeping text until the screen is ready) through Off (no screen): split pieces become
+complete early lines, replay preserves them, normal calls release the
+flag, text arriving with the flag held is neither collected nor
+dispatched, a later line succeeds, and Off stops collection. The held
+flag is set with no reference into the static alive, so removing the
+refusal guard during mutation testing cannot alias a live mutable borrow.
+This does not exercise serial-before-screen integration, actual fault or
+interrupt delivery, multicore ordering, Shown drawing, frame-buffer
+mapping or grid lending; the helper tests and QEMU scenarios remain.
+
 Three scenarios look at QEMU's screen, not only the serial port. Their
 kernel files are built with the `wait-at-end` feature, which makes the
 kernel halt at its last line instead of making QEMU exit, so that the
