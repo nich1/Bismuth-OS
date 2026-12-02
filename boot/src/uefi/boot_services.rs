@@ -133,6 +133,8 @@ const _: () = {
 pub struct BootServices {
     table: NonNull<Table>,
     image: Handle,
+    /// ConsoleOutHandle from the system table (UEFI 2.10, section 4.3).
+    pub(super) console_out: Option<NonNull<c_void>>,
     /// The system table, read once more after the exit in the test build.
     #[cfg(feature = "qemu-exit")]
     system: NonNull<SystemTable>,
@@ -182,6 +184,7 @@ impl BootServices {
         Some(BootServices {
             table: NonNull::from(boot),
             image,
+            console_out: NonNull::new(system.console_out_handle),
             #[cfg(feature = "qemu-exit")]
             system: NonNull::from(system),
         })
@@ -371,12 +374,8 @@ impl BootServices {
         &self,
         handle: Handle,
         guid: &Guid,
-        step: Step,
-    ) -> Result<NonNull<T>, Failure> {
-        let open_protocol = self
-            .table()
-            .open_protocol
-            .ok_or(Failure::NoInterface(step))?;
+    ) -> Result<NonNull<T>, Option<Status>> {
+        let open_protocol = self.table().open_protocol.ok_or(None)?;
         let mut interface = ptr::null_mut();
         // SAFETY: the function comes from the checked table; `guid` and
         // `interface` are valid for the call, and the image handle is the
@@ -393,9 +392,9 @@ impl BootServices {
             )
         };
         if status != SUCCESS {
-            return Err(Failure::Firmware(step, status));
+            return Err(Some(status));
         }
-        NonNull::new(interface.cast()).ok_or(Failure::NoInterface(step))
+        NonNull::new(interface.cast()).ok_or(None)
     }
 
     /// Finds the first interface of protocol `guid` the firmware has, on
@@ -501,3 +500,7 @@ impl leave::Firmware for Leaving<'_> {
         unsafe { (self.exit_boot_services)(self.services.image, key) }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../xtask/src/console_gop.rs"]
+mod console_gop;

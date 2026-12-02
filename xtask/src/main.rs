@@ -47,6 +47,19 @@ mod handoff;
 #[cfg(test)]
 #[path = "../../boot/src/display.rs"]
 mod display;
+// The console GOP tests supply their own firmware table. Other boot functions,
+// public re-exports and the boot-only qemu-exit feature are unused on the host.
+#[cfg(test)]
+use boot_report as report;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../boot/src/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[allow(dead_code, unused_imports, unexpected_cfgs)]
+#[path = "../../boot/src/uefi.rs"]
+mod uefi;
+
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
@@ -92,6 +105,10 @@ use kernel_acpi as acpi;
 // tests, since the boot test is not one.
 #[path = "../../kernel/src/screen.rs"]
 mod kernel_screen;
+// And the actual text routing and refusal gate, without screen setup.
+#[cfg(test)]
+#[path = "../../kernel/src/mirror.rs"]
+mod kernel_mirror;
 // And for its walk of the PCI buses, which finds the device area's rules
 // as `crate::space`.
 #[cfg(test)]
@@ -801,7 +818,7 @@ fn kernel_physical_line(machine: &Machine) -> String {
     let (least, most) = machine.frame;
     format!(
         "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-         frame=[{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
+         frame=[proof-frame:{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
     )
 }
 
@@ -1962,6 +1979,8 @@ struct FaultLine {
     /// Where the address in CR2 must be, for a page fault; `None` means the
     /// line must have no `cr2`.
     cr2: Option<Range<u64>>,
+    /// RIP and CR2 must both equal the earlier proof frame in the map.
+    proof_frame: bool,
 }
 
 /// How every fault report starts.
@@ -1970,7 +1989,22 @@ const FAULT_MARKER: &str = "BISMUTH KERNEL FAULT ";
 impl FaultLine {
     /// Says why the kernel's fault report `line` is not this one, or `None`
     /// if it is.
-    fn mismatch(&self, line: &str) -> Option<String> {
+    fn mismatch(&self, line: &str, named: &Named) -> Option<String> {
+        let target = if self.proof_frame {
+            let Some((_, frame)) = named.iter().rev().find(|(name, _)| name == "proof-frame")
+            else {
+                return Some("fault report needs the earlier proof frame".to_string());
+            };
+            let Some(address) = frame
+                .checked_mul(place::PAGE_SIZE)
+                .and_then(|physical| PHYSICAL_MAP.start.checked_add(physical))
+            else {
+                return Some("proof frame address overflows".to_string());
+            };
+            Some(address)
+        } else {
+            None
+        };
         let Some(rest) = line.strip_prefix(&self.start) else {
             return Some(format!("{line:?} does not start {:?}", self.start));
         };
@@ -1991,6 +2025,14 @@ impl FaultLine {
                 (None, _) => return Some(format!("{field:?} is not {name}=0x<hexadecimal>")),
                 (Some(value), Some(range)) if !range.contains(&value) => {
                     return Some(format!("{name}={value:#x} is outside {range:#x?}"));
+                }
+                (Some(value), _)
+                    if (name == "rip" || name == "cr2")
+                        && target.is_some_and(|target| value != target) =>
+                {
+                    return Some(format!(
+                        "{name}={value:#x} is not the proof frame address {target:#x?}"
+                    ));
                 }
                 _ => {}
             }
@@ -2030,6 +2072,8 @@ enum Place {
     Guard,
     /// The map of physical memory: its top-level entry's 512 GiB.
     Map,
+    /// The first missing block of the host's 5 GiB fixture, at physical 2 GiB.
+    Hole,
     /// The pages the page the kernel's proof writes to may be on the
     /// fault's machine, read as lower-half addresses.
     Lower,
@@ -2153,7 +2197,7 @@ const DELIBERATE_FAULTS: [DeliberateFault; 12] = [
         error: 0,
         rip: Place::Code,
         rsp: KERNEL_STACK,
-        cr2: Some(Place::Map),
+        cr2: Some(Place::Hole),
         machine: &LARGE,
     },
     // A read of the free page's physical address as a lower-half address,
@@ -2219,11 +2263,20 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             Place::Code => flags.execute,
             Place::ReadOnly => !flags.write && !flags.execute,
             Place::Writable => flags.write,
-            Place::Guard | Place::Map | Place::Lower | Place::Device | Place::Undefined => false,
+            Place::Guard
+            | Place::Map
+            | Place::Hole
+            | Place::Lower
+            | Place::Device
+            | Place::Undefined => false,
         };
         match place {
             Place::Guard => return Ok(place::STACK_GUARD..place::STACK_BOTTOM),
             Place::Map => return Ok(PHYSICAL_MAP),
+            // Host fixture expectation, independent of the kernel's hole search.
+            Place::Hole => {
+                return Ok(PHYSICAL_MAP.start + (2 << 30)..PHYSICAL_MAP.start + (2 << 30) + 1);
+            }
             Place::Lower => {
                 let (least, most) = fault.machine.frame;
                 return Ok(least * place::PAGE_SIZE..(most + 1) * place::PAGE_SIZE);
@@ -2270,6 +2323,7 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             .transpose()?,
         rsp: fault.rsp.clone(),
         cr2: fault.cr2.map(range).transpose()?,
+        proof_frame: fault.rip == Place::Map,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
@@ -2332,6 +2386,7 @@ fn moved_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
         rip: Some(kernel_code(kernel)?),
         rsp: KERNEL_STACK,
         cr2: Some(PHYSICAL_MAP.end..PHYSICAL_MAP.end + (PHYSICAL_MAP.end - PHYSICAL_MAP.start)),
+        proof_frame: false,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     scenario.boot = Some(boot);
@@ -3030,9 +3085,23 @@ fn test(update: bool) -> Result<()> {
     boot_scenarios(update)
 }
 
+// Only the isolated test helper replaces the expensive boot workload.
+#[cfg(test)]
+type BootWorkload = fn(bool) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static BOOT_WORKLOAD: std::cell::Cell<Option<BootWorkload>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds and boots the boot scenarios, as [`test`] says, without a panic
 /// hook of its own: `check` runs it with its own.
 fn boot_scenarios(update: bool) -> Result<()> {
+    #[cfg(test)]
+    if let Some(workload) = BOOT_WORKLOAD.get() {
+        return workload(update);
+    }
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
@@ -3363,7 +3432,23 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             scenario.exit_code
         ));
     }
-    if let Err(reason) = seen_lines(&scenario.lines, serial) {
+    // A run-map target must come from proof completed before the fault.
+    let evidence = if scenario
+        .fault
+        .as_ref()
+        .is_some_and(|fault| fault.proof_frame)
+    {
+        let end = serial
+            .split_inclusive('\n')
+            .take_while(|line| !line.starts_with(FAULT_MARKER))
+            .map(str::len)
+            .sum();
+        &serial[..end]
+    } else {
+        serial
+    };
+    let mut named = Named::new();
+    if let Err(reason) = seen_lines_named(&scenario.lines, evidence, &mut named) {
         return Some(reason);
     }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
@@ -3373,7 +3458,7 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
     let fault = scenario.fault.as_ref()?;
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
     match all.find(|line| line.starts_with(FAULT_MARKER)) {
-        Some(line) => fault.mismatch(line),
+        Some(line) => fault.mismatch(line, &named),
         None => Some(format!(
             "serial output did not contain a {FAULT_MARKER:?}line"
         )),
@@ -3387,11 +3472,19 @@ fn seen_lines<'s>(
     expected: &[String],
     serial: &'s str,
 ) -> std::result::Result<Vec<&'s str>, String> {
+    seen_lines_named(expected, serial, &mut Named::new())
+}
+
+/// Matches the expected lines while keeping their evidence for fault checks.
+fn seen_lines_named<'s>(
+    expected: &[String],
+    serial: &'s str,
+    named: &mut Named,
+) -> std::result::Result<Vec<&'s str>, String> {
     let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
-    let mut named = Named::new();
     let mut seen = Vec::new();
     for line in expected {
-        match printed.find(|printed| line_matches_named(line, printed, &mut named)) {
+        match printed.find(|printed| line_matches_named(line, printed, named)) {
             Some(found) => seen.push(found),
             None => return Err(format!("serial output did not contain {line:?} in order")),
         }
@@ -3431,39 +3524,56 @@ fn boot(
     machine: Option<&str>,
     devices: &[String],
 ) -> Result<Booted> {
-    let mut qemu = qemu_command(disk, memory)?;
-    qemu.args(devices);
-    if let Some(cpu) = cpu {
-        qemu.args(["-cpu", cpu]);
-    }
-    if let Some(processors) = processors {
-        qemu.args(["-smp", processors]);
-    }
-    if no_display {
-        qemu.args(["-vga", "none"]);
-    }
-    if ramfb {
-        qemu.args(["-vga", "none", "-device", "ramfb"]);
-    }
-    let listener = match capture {
-        Some(_) => {
-            let listener = screen::Listener::new()?;
-            qemu.args(listener.qemu_args()?);
-            Some(listener)
+    let prepare = || -> Result<_> {
+        let mut qemu = qemu_command(disk, memory)?;
+        qemu.args(devices);
+        if let Some(cpu) = cpu {
+            qemu.args(["-cpu", cpu]);
         }
-        None => None,
+        if let Some(processors) = processors {
+            qemu.args(["-smp", processors]);
+        }
+        if no_display {
+            qemu.args(["-vga", "none"]);
+        }
+        if ramfb {
+            qemu.args(["-vga", "none", "-device", "ramfb"]);
+        }
+        let listener = match capture {
+            Some(_) => {
+                let listener = screen::Listener::new()?;
+                qemu.args(listener.qemu_args()?);
+                Some(listener)
+            }
+            None => None,
+        };
+        if let Some(machine) = machine {
+            qemu.args(["-machine", machine]);
+        }
+        qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        Ok((qemu, listener))
     };
-    if let Some(machine) = machine {
-        qemu.args(["-machine", machine]);
-    }
-    qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
-        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+    #[cfg(not(test))]
+    let (mut qemu, listener) = prepare()?;
+    #[cfg(test)]
+    let (mut qemu, listener) = check_tests::BOOT_COMMAND_OVERRIDE.with(|replacement| {
+        match replacement.borrow_mut().take() {
+            Some(command) => Ok((command, None)),
+            None => prepare(),
+        }
+    })?;
+    qemu.stdin(Stdio::null()).stdout(Stdio::piped());
 
     let (id, stdout) = CHILDREN
         .spawn(&mut qemu)
         .map_err(|error| format!("could not start QEMU: {error}"))?;
+    #[cfg(test)]
+    check_tests::BOOT_REGISTERED_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow_mut().take() {
+            observer(id);
+        }
+    });
     let Some(mut stdout) = stdout else {
         CHILDREN.stop(id);
         return Err("QEMU was started without its output piped".into());
@@ -3637,6 +3747,10 @@ type Runnable<'a> = (&'static str, Box<dyn FnOnce() -> Outcome + 'a>);
 
 /// The step `name`, which runs `action`, ready to run with `rules`.
 fn runnable(name: &'static str, action: Action, rules: Rules) -> Runnable<'static> {
+    #[cfg(test)]
+    if let Some(run) = check_tests::intercept_runnable(name, &action, rules) {
+        return run;
+    }
     let run: Box<dyn FnOnce() -> Outcome> = match action {
         Action::Cargo(args) => Box::new(move || {
             let what = format!("cargo {}", args.join(" "));
@@ -3743,7 +3857,14 @@ fn check_panic(
     children: &Children,
     payload: &(dyn std::any::Any + Send),
 ) -> Vec<String> {
-    children.stop_all();
+    let stopped = children.stop_all();
+    #[cfg(test)]
+    check_tests::PANIC_CLEANUP_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(&stopped);
+        }
+    });
+    drop(stopped);
     let name = current.lock().map(|name| *name).unwrap_or("");
     failure_lines(name, &format!("panicked: {}", panic_text(payload)))
 }
@@ -3856,6 +3977,14 @@ fn qemu_required(variable: impl FnOnce(&str) -> Option<String>) -> bool {
     variable("BISMUTH_REQUIRE_QEMU").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+#[cfg(test)]
+thread_local! {
+    // A subprocess can replace the work without bypassing check's environment,
+    // panic hook, reporting or exit path. Other test threads keep the real steps.
+    static CHECK_STEPS_OVERRIDE: std::cell::RefCell<Option<Vec<Runnable<'static>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Runs every check the pull request pipeline runs, printing a line per step
 /// and a last line saying how it ended. Exits with [`CHECK_NOT_RUN_EXIT`] if
 /// only the boot test could not run, for lack of QEMU; with
@@ -3876,6 +4005,9 @@ fn check() -> Result<()> {
         .into_iter()
         .map(|(name, action)| runnable(name, action, RULES))
         .collect();
+    #[cfg(test)]
+    let steps =
+        CHECK_STEPS_OVERRIDE.with(|replacement| replacement.borrow_mut().take().unwrap_or(steps));
     match run_steps(steps, require_qemu, &CURRENT_STEP, &mut |line| {
         println!("{line}")
     }) {
@@ -4182,7 +4314,12 @@ fn check_map() -> Result<usize> {
 /// for a file.
 fn map_problems(text: &str, exists: impl Fn(&str) -> bool, files: &[String]) -> Result<usize> {
     let paths = paths_in_markdown(text);
-    let missing: Vec<&str> = paths.iter().copied().filter(|path| !exists(path)).collect();
+    let mut missing = Vec::new();
+    for path in &paths {
+        if !exists(path) && !missing.contains(path) {
+            missing.push(*path);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "{MAP_FILE} names paths that do not exist: {}",
@@ -4220,19 +4357,60 @@ fn paths_in_table_rows(text: &str) -> Vec<&str> {
 /// accepts.
 fn code_span_paths(text: &str, keep: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut paths = Vec::new();
-    let mut in_fence = false;
+    let mut fence = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let end = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if end >= length && trimmed[end..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence || !keep(line) {
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                fence = Some((marker, length));
+                continue;
+            }
+        }
+        if !keep(line) {
             continue;
         }
-        // Splitting on backticks puts the code spans at the odd positions.
-        for span in line.split('`').skip(1).step_by(2) {
-            if span.contains('/') && !span.contains(char::is_whitespace) {
-                paths.push(span.trim_end_matches('/'));
+        // CommonMark 0.31.2 section 6.1: delimiters are maximal backtick
+        // runs of equal length. Only this same-line matching rule is used;
+        // content stays raw, with no Markdown normalization or escaping.
+        let mut runs = Vec::new();
+        let mut bytes = line.bytes().enumerate().peekable();
+        while let Some((start, byte)) = bytes.next() {
+            if byte == b'`' {
+                let mut length = 1;
+                while bytes.peek().is_some_and(|&(_, byte)| byte == b'`') {
+                    bytes.next();
+                    length += 1;
+                }
+                runs.push((start, length));
+            }
+        }
+        // Index the next equal run once, so unmatched openers do not
+        // repeatedly scan the rest of the line. All slice boundaries are
+        // at ASCII backticks, hence also at UTF-8 character boundaries.
+        let mut next = vec![None; runs.len()];
+        let mut last = std::collections::HashMap::new();
+        for (index, &(_, length)) in runs.iter().enumerate().rev() {
+            next[index] = last.insert(length, index);
+        }
+        let mut index = 0;
+        while index < runs.len() {
+            if let Some(close) = next[index] {
+                let (start, length) = runs[index];
+                let span = &line[start + length..runs[close].0];
+                if span.contains('/') && !span.contains(char::is_whitespace) {
+                    paths.push(span.trim_end_matches('/'));
+                }
+                index = close + 1;
+            } else {
+                index += 1;
             }
         }
     }
@@ -4833,7 +5011,7 @@ mod tests {
             assert_eq!(
                 scenario.lines[12],
                 "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-                 frame=[1..=65535] stack=[1..=24576]"
+                 frame=[proof-frame:1..=65535] stack=[1..=24576]"
             );
             assert_eq!(
                 scenario.lines[13],
@@ -4939,7 +5117,7 @@ mod tests {
         ));
         assert!(large.lines[7].contains("usable=[usable:1200000..=1310720]"));
         assert!(
-            large.lines[12].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
+            large.lines[12].ends_with("frame=[proof-frame:1048576..=1835007] stack=[1..=24576]"),
             "{}",
             large.lines[12]
         );
@@ -6377,6 +6555,7 @@ LEFT u=42
         let writable = KERNEL_BASE + 0x2000..KERNEL_BASE + 0x5000;
         let guard = STACK_GUARD..STACK_BOTTOM;
         let map = 0xFFFF_8000_0000_0000..0xFFFF_8080_0000_0000;
+        let hole = 0xffff800080000000..0xffff800080000001;
         // The pages the proof's free page may be on with 256 MiB, as
         // lower-half addresses, and the device area's first page.
         let lower = 0x1000..0x1000_0000;
@@ -6424,7 +6603,7 @@ LEFT u=42
                 "fault-read-hole",
                 "vector=14 #PF error=0x0",
                 Some(&code),
-                Some(&map),
+                Some(&hole),
             ),
             (
                 "fault-read-lower",
@@ -6489,6 +6668,153 @@ LEFT u=42
         assert!(fault_scenario(fault, &two_segment_kernel()).is_err());
     }
 
+    fn physical_map_fault_fixture(feature: &str, frame: u64) -> (Scenario, String) {
+        let fault = DELIBERATE_FAULTS
+            .iter()
+            .find(|fault| fault.feature == feature)
+            .unwrap();
+        let mut scenario = fault_scenario(fault, &three_segment_kernel()).unwrap();
+        let proof = scenario
+            .lines
+            .iter()
+            .find(|line| line.starts_with("BISMUTH KERNEL PHYSICAL MAP "))
+            .unwrap();
+        // Keep the production frame bounds and capture, with the other proof
+        // fields fixed so this fixture needs only the earlier proof line.
+        scenario.lines = vec![
+            proof
+                .replace("[=blocks]", "128")
+                .replace("[=tables]", "2")
+                .replace("[=reach]", "256"),
+        ];
+        let serial = format!(
+            "BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB frame={frame} stack=1\n"
+        );
+        (scenario, serial)
+    }
+
+    fn physical_map_fault_report(scenario: &Scenario, rip: u64, cr2: u64) -> String {
+        format!(
+            "{} rip={rip:#x} rsp={:#x} cr2={cr2:#x}\n",
+            scenario.fault.as_ref().unwrap().start,
+            STACK_TOP - 0x100
+        )
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_the_exact_earlier_frame() {
+        for (frame, address) in [
+            (1, 0xffff800000001000),
+            (65093, 0xffff80000fe45000),
+            (65535, 0xffff80000ffff000),
+        ] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let check = |rip, cr2| {
+                boot_failure(
+                    &scenario,
+                    Some(67),
+                    &format!("{proof}{}", physical_map_fault_report(&scenario, rip, cr2)),
+                )
+            };
+            assert_eq!(check(address, address), None);
+            for wrong in [
+                address - 4096,
+                address - 1,
+                address + 1,
+                address + 4096,
+                0xffff800080000000,
+            ] {
+                assert!(
+                    check(wrong, wrong).is_some(),
+                    "accepted different page/byte {wrong:#x}"
+                );
+                assert!(
+                    check(wrong, address).is_some(),
+                    "accepted wrong RIP {wrong:#x}"
+                );
+                assert!(
+                    check(address, wrong).is_some(),
+                    "accepted wrong CR2 {wrong:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_evidence_stops_only_at_a_fault_line() {
+        let (scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        for ending in ["\n", "\r\n"] {
+            let chatter = format!("diagnostic quotes: {report}");
+            let serial = format!("{chatter}{proof}{report}").replace('\n', ending);
+            assert_eq!(boot_failure(&scenario, Some(67), &serial), None);
+            assert_eq!(
+                boot_failure(&scenario, Some(67), serial.trim_end_matches(['\r', '\n'])),
+                None
+            );
+            let late = format!("{chatter}{report}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &late).is_some());
+            let missing = format!("{chatter}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &missing).is_some());
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_frame_evidence_and_checked_arithmetic() {
+        let (mut scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        assert!(
+            boot_failure(&scenario, Some(67), &format!("{report}{proof}")).is_some(),
+            "late evidence accepted"
+        );
+        for frame in [0, 65536] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let address = 0xffff800000000000 + frame * 4096;
+            let report = physical_map_fault_report(&scenario, address, address);
+            assert!(
+                boot_failure(&scenario, Some(67), &format!("{proof}{report}")).is_some(),
+                "out-of-bounds frame accepted"
+            );
+        }
+        scenario.lines.clear();
+        assert!(
+            boot_failure(&scenario, Some(67), &report).is_some(),
+            "missing proof frame accepted"
+        );
+        // Even a widened input bound must not permit arithmetic overflow.
+        scenario.lines = vec!["frame=[proof-frame:0..=18446744073709551615]".to_string()];
+        for frame in [u64::MAX, 1 << 52, 1 << 35] {
+            assert_eq!(
+                boot_failure(&scenario, Some(67), &format!("frame={frame}\n{report}")),
+                Some("proof frame address overflows".to_string()),
+                "overflow accepted for {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_hole_requires_the_host_fixture_target() {
+        let (mut scenario, _) = physical_map_fault_fixture("fault-read-hole", 1048576);
+        scenario.lines.clear();
+        let check = |cr2| {
+            boot_failure(
+                &scenario,
+                Some(67),
+                &physical_map_fault_report(&scenario, KERNEL_BASE + 0x1800, cr2),
+            )
+        };
+        assert_eq!(check(0xffff800080000000), None);
+        for wrong in [
+            0xffff80007ffff000,
+            0xffff80007fffffff,
+            0xffff800080000001,
+            0xffff800080001000,
+            0xffff80000fe45000,
+        ] {
+            assert!(check(wrong).is_some(), "accepted wrong hole {wrong:#x}");
+        }
+    }
+
     #[test]
     fn a_fault_report_must_match_in_every_field() {
         let fault = FaultLine {
@@ -6496,9 +6822,10 @@ LEFT u=42
             rip: Some(0x1000..0x2000),
             rsp: 0x8000..0x9000,
             cr2: Some(0x3000..0x4000),
+            proof_frame: false,
         };
         let good = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x1abc rsp=0x8ff0 cr2=0x3001";
-        assert_eq!(fault.mismatch(good), None);
+        assert_eq!(fault.mismatch(good, &vec![]), None);
         for (line, reason) in [
             (
                 "BISMUTH KERNEL FAULT vector=14 #PF error=0x2 rip=0x1abc rsp=0x8ff0 cr2=0x3001",
@@ -6537,7 +6864,7 @@ LEFT u=42
                 "is not rip=",
             ),
         ] {
-            let found = fault.mismatch(line).expect("mismatch");
+            let found = fault.mismatch(line, &vec![]).expect("mismatch");
             assert!(found.contains(reason), "{line}: {found}");
         }
         // A double fault's instruction is not checked, and it has no `cr2`.
@@ -6547,7 +6874,7 @@ LEFT u=42
             ..fault
         };
         let line = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x0 rsp=0x8ff0";
-        assert_eq!(double.mismatch(line), None);
+        assert_eq!(double.mismatch(line, &vec![]), None);
     }
 
     #[test]
@@ -6835,6 +7162,100 @@ LEFT u=42
     }
 
     #[test]
+    fn map_inline_delimiters_match_maximal_runs() {
+        for ticks in ["`", "``", "```", "````````"] {
+            let text = format!("See {ticks}tools/a.sh///{ticks}.");
+            assert_eq!(paths_in_markdown(&text), ["tools/a.sh"], "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``tools/a`b.sh`` and `tools/a``b.sh`."),
+            ["tools/a`b.sh", "tools/a``b.sh"]
+        );
+        for text in [
+            "See ``example `tools/a.sh` here``.",
+            "See `example ``tools/a.sh`` here`.",
+        ] {
+            assert!(paths_in_markdown(text).is_empty());
+        }
+    }
+
+    #[test]
+    fn map_inline_unmatched_runs_recover_without_leaking_paths() {
+        for text in [
+            "",
+            "`",
+            "``",
+            "See `tools/a.sh",
+            "See ``tools/a.sh`",
+            "See `tools/a.sh``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``fake/path `tools/a.sh` then ```fake/other ````tools/b.sh````"),
+            ["tools/a.sh", "tools/b.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `fake/path\nnext `tools/a.sh`"),
+            ["tools/a.sh"]
+        );
+    }
+
+    #[test]
+    fn map_inline_adjacent_spans_and_unicode_keep_raw_path_rules() {
+        assert_eq!(
+            paths_in_markdown("\u{e9} `\u{8d44}/\u{4e00}`;``tools/b.sh``;`tools/c.sh`"),
+            ["\u{8d44}/\u{4e00}", "tools/b.sh", "tools/c.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `tools/a.sh``tools/b.sh`"),
+            ["tools/a.sh``tools/b.sh"]
+        );
+        for text in [
+            "See `` ``",
+            "See ``tools/a.sh ``",
+            "See `tools/\ta.sh`",
+            "See ``tools/\u{2003}a.sh``",
+            "See ``plain``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn map_inline_delimiters_control_actual_row_coverage() {
+        let files = ["tools/a.sh".to_string()];
+        for body in [
+            "``tools/a.sh``",
+            "```tools/a.sh```",
+            "````fake/path `tools/a.sh`",
+        ] {
+            let map = format!("| Tool | {body} |");
+            assert_eq!(
+                map_problems(&map, |p| p == "tools/a.sh", &files),
+                Ok(1),
+                "{map:?}"
+            );
+        }
+        for body in [
+            "`tools/a.sh",
+            "``tools/a.sh`",
+            "`tools/a.sh``",
+            "``example `tools/a.sh` here``",
+        ] {
+            let map = format!("| Tool | {body}");
+            assert!(paths_in_markdown(&map).is_empty(), "{map:?}");
+            let error = map_problems(&map, |_| false, &files).unwrap_err();
+            assert!(error.contains("does not name tools/a.sh"), "{error}");
+        }
+        assert!(map_problems("Prose ``tools/a.sh``", |_| true, &files).is_err());
+        assert_eq!(
+            map_problems("| Tool | ``tools/a.sh`` |", |_| false, &files),
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
+        );
+    }
+
+    #[test]
     fn ignores_commands_and_plain_names() {
         let text = "Run `cargo xtask test`. The entry point is `efi_main`.";
         assert!(paths_in_markdown(text).is_empty());
@@ -6844,6 +7265,104 @@ LEFT u=42
     fn ignores_fenced_code_blocks() {
         let text = "```sh\ncat `not/a/path`\n```\nBut `docs/boot.md` counts.";
         assert_eq!(paths_in_markdown(text), ["docs/boot.md"]);
+    }
+
+    #[test]
+    fn map_fences_hide_paths_and_required_rows() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, closing) in [
+            ("```", "```"),
+            ("~~~sh", "~~~"),
+            ("````text", "`````"),
+            ("~~~~~text", "~~~~~~ \t"),
+            (" \t  ~~~text", "\t ~~~\t"),
+        ] {
+            let map = format!("{opening}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Err(
+                    "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                     of the part it belongs to"
+                        .to_string()
+                ),
+                "{opening:?}"
+            );
+            assert!(paths_in_markdown(&map).is_empty());
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(map_problems(&map, |_| true, &files), Ok(1), "{opening:?}");
+        }
+    }
+
+    #[test]
+    fn map_fences_require_a_matching_long_enough_bare_closer() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, false_closer, closing) in [
+            ("````", "```", "````"),
+            ("~~~~", "~~~", "~~~~"),
+            ("```", "~~~", "```"),
+            ("~~~", "```", "~~~"),
+            ("```", "```text", "```"),
+            ("~~~", "~~~~ text", "~~~"),
+            ("```", "``` \ttext", "```"),
+            ("~~~~", "~~~`", "~~~~"),
+        ] {
+            let map = format!("{opening}\n{false_closer}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert!(paths_in_markdown(&map).is_empty(), "{false_closer:?}");
+            assert!(
+                map_problems(&map, |_| true, &files).is_err(),
+                "{false_closer:?}"
+            );
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Ok(1),
+                "{false_closer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_fences_repeat_with_independent_markers_and_lengths() {
+        let map = "| Before | `tools/before.sh` |\n\
+                   ~~~~text\n| Example | `fake/one` |\n~~~~\n\
+                   | Between | `tools/between.sh` |\n\
+                   ```text\n| Example | `fake/two` |\n```\n\
+                   | After | `tools/after.sh` |";
+        assert_eq!(
+            paths_in_markdown(map),
+            ["tools/before.sh", "tools/between.sh", "tools/after.sh"]
+        );
+        let files = ["tools/before.sh", "tools/between.sh", "tools/after.sh"].map(str::to_string);
+        assert_eq!(
+            map_problems(map, |path| !path.starts_with("fake/"), &files),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn map_fences_hide_unclosed_content_through_eof() {
+        assert!(paths_in_markdown("").is_empty());
+        for opening in ["```", "~~~", "```` info", "~~~~ info"] {
+            let map = format!("`docs/real.md`\n{opening}\n`fake/path`\n| A | `tools/a.sh` |");
+            assert_eq!(paths_in_markdown(&map), ["docs/real.md"], "{opening:?}");
+            assert!(map_problems(&map, |_| true, &["tools/a.sh".to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn map_fences_need_at_least_three_markers_at_the_start() {
+        for text in [
+            "~\n`docs/real.md`",
+            "~~\n`docs/real.md`",
+            "`\n`docs/real.md`",
+            "``\n`docs/real.md`",
+            "text ~~~\n`docs/real.md`",
+            "text ```\n`docs/real.md`",
+            "~~ `docs/real.md`",
+            "   | Real | `docs/real.md` |",
+        ] {
+            assert_eq!(paths_in_markdown(text), ["docs/real.md"], "{text:?}");
+        }
     }
 
     #[test]
@@ -6869,10 +7388,38 @@ LEFT u=42
         // A path in prose that does not exist still fails.
         assert_eq!(
             map_problems(&map, |path| path != "tools/a.sh", &files),
-            Err("docs/map.md names paths that do not exist: tools/a.sh, tools/a.sh".to_string())
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
         );
     }
 
+    #[test]
+    fn map_missing_paths_are_unique_in_first_mention_order() {
+        let map = "See `tools/z.sh`, `tools/existing.sh`, `tools/a.sh`, `tools/z.sh`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Paths | `tools/a.sh`, `tools/existing.sh`, `tools/b.sh`, `tools/z.sh` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing.sh", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/z.sh, tools/a.sh, tools/b.sh"
+                    .to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(8));
+    }
+
+    #[test]
+    fn map_missing_folder_aliases_are_unique_after_normalization() {
+        let map = "See `tools/missing/`, `tools/existing/`, `tools/other`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Folders | `tools/missing`, `tools/other/`, `tools/missing//`, `tools/existing` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/missing, tools/other".to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(7));
+    }
     #[test]
     fn ignores_text_outside_code_spans() {
         assert!(paths_in_markdown("A path like boot/src/main.rs in prose.").is_empty());
