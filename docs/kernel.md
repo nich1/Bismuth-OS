@@ -1506,19 +1506,22 @@ channel 2 counting (as below) and, if it moves, counts it over 10 ms of
 the HPET (`timing::CHECK_NS`), reading the HPET just before and just
 after each of its readings. The two agree if the interval timer's time
 lies within the HPET's bracket widened by `timing::CLOCK_TOLERANCE_PERCENT`,
-1%, either way (`timing::check_clocks`), so a delay between readings
-widens the bracket rather than making a disagreement. A host that stalls
-the guest for longer than one turn of the interval timer's 16-bit count
-(54.9 ms) between two of its readings makes it lose that turn, which one
-attempt cannot tell from a wrong clock, so the comparison is made up to
-`timing::CHECK_ATTEMPTS`, 3, times. That does not make a wrong clock
-fail every time. A clock up to about 1% wrong is accepted by design, and
-nothing limits how wide the bracket may be, so a host stall inside it
-widens the tolerance by the stall's length and a clock more wrong can
-pass: one 2% wrong with a 100 µs stall at the wrong moment, one twice
-wrong with a 4.9 ms stall. That was not reproduced in QEMU in 60
-attempts. Limiting the bracket's width, as the calibration does with
-`timing::WIDEST_BRACKET_NS`, is left for later.
+1%, either way (`timing::check_clocks`). Before comparing, it refuses
+reversed tick bounds, any tick-to-nanosecond conversion that does not fit,
+and a combined bracket wider than `timing::WIDEST_BRACKET_NS`, 100 us.
+The width is the checked difference of the tick bounds, converted to
+nanoseconds with rounding up; exactly 100 us is accepted. A wider bracket
+is inconclusive, rather than evidence that the clocks disagree.
+A host that stalls the guest for longer than one turn of the interval
+timer's 16-bit count (54.9 ms) between readings makes it lose that turn,
+which one attempt cannot tell from a wrong clock. An error from `timing::check_clocks` starts another attempt, up to
+`timing::CHECK_ATTEMPTS`, 3 attempts in total; if none succeeds, the last
+error is returned. Errors while reading the counters or waiting end the
+comparison immediately. Three wide attempts on a busy host can therefore stop the boot.
+The bound limits measurement uncertainty; it does not guarantee that
+accepted clocks differ by strictly no more than 1%. The bracket still
+widens the tolerance, but a multi-millisecond stall can no longer conceal
+a grossly wrong clock in a successful comparison.
 They are emulated from the same clock in QEMU: on an idle host the
 interval timer's time was within 0.1% of the middle of the HPET's
 bracket, and on a loaded one, where stalls widen the bracket, they
