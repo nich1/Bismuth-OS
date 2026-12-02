@@ -397,13 +397,13 @@ mod tests {
 
     #[test]
     fn a_stale_key_reads_the_map_again_into_the_same_buffer() {
-        let maps = [read(SUCCESS, NEEDED, 7), read(SUCCESS, NEEDED + STRIDE, 8)];
+        let maps = [read(SUCCESS, NEEDED, 7), read(SUCCESS, NEEDED + STRIDE, 91)];
         let (result, made) = run(script(&maps, &[INVALID_PARAMETER, SUCCESS]));
         // The map as read the second time.
         assert_eq!(result, Ok(map(NEEDED + STRIDE)));
         assert_eq!(
             made,
-            calls(&[Call::Exit(7), Call::Map { buffer: true }, Call::Exit(8)])
+            calls(&[Call::Exit(7), Call::Map { buffer: true }, Call::Exit(91)])
         );
     }
 
