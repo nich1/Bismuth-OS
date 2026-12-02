@@ -531,7 +531,7 @@ fn target(
             if !file.ends_with(".rs") {
                 return Err(format!("{file} is not a Rust file"));
             }
-            if is_test_file(&file) {
+            if is_test_file(&file) && options.test.is_none() {
                 return Err(format!(
                     "{file} is test-only: there is no code to mutate in it"
                 ));
@@ -629,11 +629,11 @@ fn target(
                 .max_by_key(|package| package.folder.len())
                 .cloned();
             // A file of a package must be reached from its crate root
-            // outside `#[cfg(test)]`, or it is test code. One of a package
+            // outside `#[cfg(test)]`, unless explicit tests select it. One of a package
             // that builds only for its own target, and that no host package
             // compiles in, no host test builds, unless `--test` says which.
             let own = |package: &Package| -> std::result::Result<(Vec<String>, String), String> {
-                if !package_files(root, package)?.0.contains(&file) {
+                if options.test.is_none() && !package_files(root, package)?.0.contains(&file) {
                     return Err(format!(
                         "{file} is not reached from the crate root of {} outside #[cfg(test)]: \
                          it is test code, or not built",

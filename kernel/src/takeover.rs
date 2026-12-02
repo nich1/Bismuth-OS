@@ -8,7 +8,8 @@
 //! The tables and the three emergency stacks are statics, so they have
 //! fixed addresses in the kernel's writable segment and need no allocation.
 //! Each is a [`HandedOver`]: written once, here, through a raw pointer, then
-//! used only by the processor.
+//! used by the processor. The IDT alone is also read back through raw
+//! pointers; neither software nor the processor writes it after loading.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -33,9 +34,10 @@ struct HandedOver<T>(UnsafeCell<T>);
 
 // SAFETY: only `take_over` writes the contents, and it does so at most once
 // (`TAKEN`), on the only processor running, with interrupts off, before
-// loading them. After that only the processor uses them. No Rust reference
-// to the contents exists, so sharing the statics between threads, which
-// the kernel does not have, could not race through Rust code either.
+// loading them. After that software only reads the IDT, which the
+// processor also only reads; only the processor uses the other contents.
+// No Rust reference to the contents exists, so sharing the statics between
+// threads, which the kernel does not have, could not race through Rust code.
 unsafe impl<T> Sync for HandedOver<T> {}
 
 impl<T> HandedOver<T> {
@@ -99,6 +101,11 @@ enum Failure {
     /// The segment registers and task register, read back, are not what
     /// was loaded: CS, DS, ES, SS, FS, GS, TR.
     Selectors([u16; 7]),
+    /// The installed IDT base is not the owned static's address.
+    IdtBase(u64),
+    /// An encoded gate disagrees with the kernel's policy: vector, then
+    /// the observed type, DPL and IST fields.
+    IdtGate { vector: usize, fields: [u64; 3] },
     /// `CR0.WP` reads clear after being set.
     WriteProtect,
 }
@@ -139,6 +146,21 @@ pub fn run() {
                 Failure::Refused => serial.write_str("the descriptor library refused a value"),
                 Failure::NoStub => serial.write_str("a vector has no entry stub"),
                 Failure::WriteProtect => serial.write_str("CR0.WP did not stay set"),
+                Failure::IdtBase(found) => {
+                    serial.write_str("IDT base is ");
+                    serial.write_hex(found);
+                    serial.write_str(" expected ");
+                    serial.write_hex(IDT.address());
+                }
+                Failure::IdtGate { vector, fields } => {
+                    serial.write_str("IDT vector ");
+                    serial.write_hex(vector as u64);
+                    serial.write_str(" type DPL IST are");
+                    for field in fields {
+                        serial.write_str(" ");
+                        serial.write_hex(field);
+                    }
+                }
                 Failure::Selectors(found) => {
                     serial.write_str("selectors CS DS ES SS FS GS TR are");
                     for selector in found {
@@ -236,6 +258,7 @@ fn take_over() -> Result<(), Failure> {
         load::load_task_register(TSS_SELECTOR.value());
         load::load_idt(&idt);
     }
+    check_idt()?;
     let (code, data) = (code.value(), data.value());
     let expected = [code, data, data, data, 0, 0, TSS_SELECTOR.value()];
     let found = cpu::selectors();
@@ -249,6 +272,38 @@ fn take_over() -> Result<(), Failure> {
     unsafe { cpu::write_cr0(cpu::cr0() | cpu::CR0_WP) };
     if cpu::cr0() & cpu::CR0_WP == 0 {
         return Err(Failure::WriteProtect);
+    }
+    Ok(())
+}
+
+/// Checks the installed base before inspecting only our own storage.
+/// The expected fields are independent of the gate builder and OWN_STACKS.
+fn check_idt() -> Result<(), Failure> {
+    let (_, base) = cpu::descriptor_bases();
+    if base != IDT.address() {
+        return Err(Failure::IdtBase(base));
+    }
+    for vector in 0..VECTORS {
+        // SAFETY: IDT is our valid, aligned static, fully initialized by
+        // take_over before this call; vector is in bounds. No software
+        // writes it after loading, and the processor only reads the IDT.
+        // Copy one entry through a raw pointer, without a Rust reference
+        // to its contents or a dereference of the base read from IDTR.
+        let [low, _] = unsafe { IDT.pointer().cast::<[u64; 2]>().add(vector).read() };
+        // SDM vol. 3A, "64-Bit Mode IDT", the 64-bit IDT gate figure
+        // (also Gate::encode in descriptors): type 43:40, DPL 46:45,
+        // IST 34:32 in the low half. Check policy, not a rebuilt gate.
+        let fields = [low >> 40 & 0xF, low >> 45 & 3, low >> 32 & 7];
+        let dpl = if vector == 3 || vector == 4 { 3 } else { 0 };
+        let ist = match vector {
+            8 => 1,
+            2 => 2,
+            18 => 3,
+            _ => 0,
+        };
+        if fields != [0xE, dpl, ist] {
+            return Err(Failure::IdtGate { vector, fields });
+        }
     }
     Ok(())
 }
