@@ -22,6 +22,23 @@ agent and the pull request checks all run exactly the same thing.
 Nightly jobs run on the code host's own machines. Agents only look at what
 fails.
 
+## Feature-map inline spans
+
+The map tests in `xtask/src/main.rs` check equal-length maximal backtick
+runs (including double, triple and longer delimiters), unequal runs inside
+spans, unmatched runs and recovery to later spans, adjacent spans, Unicode
+and empty input. They exercise required-row coverage and missing-path errors
+through `map_problems`, as well as extraction. Existing fence tests apply
+to both extraction and coverage.
+
+The scanner follows only the delimiter-matching rule of
+[CommonMark 0.31.2 section 6.1](https://spec.commonmark.org/0.31.2/#code-spans)
+on each eligible line. It is not a conforming Markdown parser: multiline
+spans and normalization, HTML/autolink precedence and backslash-escape
+interpretation are outside its scope. Raw span content still needs a slash
+and no whitespace, and trailing slashes are removed. Only lines starting
+with a pipe after leading whitespace can cover required files.
+
 ## Boot scenarios
 
 `cargo xtask test` builds the boot stage and the kernel with their
@@ -170,6 +187,14 @@ waiting for the time limit. All scenarios run even when one fails. Each
 prints its name and time, and a passing one the lines it matched as the
 boot printed them, so where an expected line has a range or a `?`, the
 value seen is shown.
+
+The physical-map fault addresses are exact. `fault-run-map` must report
+both RIP and CR2 at the physical-map base plus the frame page number from
+its earlier, bounded `PHYSICAL MAP` proof line times 4096. Missing evidence
+or arithmetic overflow fails. `fault-read-hole` must report CR2 at
+`0xffff800080000000`: physical 2 GiB in the host's 5 GiB fixture,
+independently of the kernel's hole search. Another byte or page inside
+the same map is not accepted. Other fault address ranges are unchanged.
 
 ## The screen
 
@@ -348,7 +373,15 @@ boot test exercises it. Naming that package with `--package` for a file
 The first line of the output names the tests and why
 they were chosen. `--test "<arguments>"` gives other arguments for `cargo
 test`, and is taken whatever the default would have been, refused file
-included. `--only` and `--lines` narrow the changes. `--lines` takes one
+included. With an explicit `--file`, it also allows a test-only helper file
+(for example, `--file xtask/src/skills.rs --test "--package xtask skills::"`),
+including a `tests.rs` file or one in a `tests` folder. The file must still
+be a Rust file git sees in the repository and belong to the selected package.
+The scanner still excludes `#[test]` bodies and items under a test-only `cfg`
+inside that file; helpers must be outside those items. Package selection
+continues to exclude test-only files even with `--test`. The caller must choose
+tests that compile and exercise the helper; code those tests do not build
+comes back as not noticed. `--only` and `--lines` narrow the changes. `--lines` takes one
 range of lines or several separated by commas, and may be given more than
 once; the ranges are merged where they overlap or meet, and a range that
 is reversed, starts at 0 or ends past the file's last line is refused.

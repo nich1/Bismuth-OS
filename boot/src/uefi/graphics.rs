@@ -1,7 +1,7 @@
 //! The firmware's display: the Graphics Output Protocol's current mode, as
 //! the protocol reports it. UEFI specification 2.10, section 12.9
 //! ("Graphics Output Protocol"): the protocol's GUID, the protocol
-//! structure and its mode structure; section 7.3 for `LocateProtocol()`.
+//! structure and its mode structure; sections 7.3.9 and 7.3.16 for protocol lookup.
 //!
 //! Only read: the boot stage neither sets a mode nor draws, and what it
 //! records is decided in `crate::display`.
@@ -59,12 +59,21 @@ const _: () = {
 
 /// What the firmware's Graphics Output Protocol reports of its current
 /// mode, read while boot services run, and what the boot stage records of
-/// it (`display::record`). The first instance `LocateProtocol()` finds is
-/// the one read; QEMU has one display device.
+/// it (`display::record`). Prefer a GOP on ConsoleOutHandle (section 4.3).
+/// When none is available there, read the first GOP LocateProtocol finds.
 pub fn find(services: &BootServices) -> Found {
     // SAFETY: the GUID names the Graphics Output Protocol, whose interface
     // starts as `GraphicsOutput` (section 12.9).
-    let protocol = match unsafe { services.locate::<GraphicsOutput>(&GRAPHICS_OUTPUT) } {
+    let protocol = match unsafe {
+        services
+            .console_out
+            .and_then(|handle| {
+                services
+                    .protocol::<GraphicsOutput>(handle.as_ptr(), &GRAPHICS_OUTPUT)
+                    .ok()
+            })
+            .map_or_else(|| services.locate(&GRAPHICS_OUTPUT), Ok)
+    } {
         Ok(protocol) => protocol,
         Err(status) => return Found::NoProtocol(status),
     };

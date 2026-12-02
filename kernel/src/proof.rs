@@ -671,18 +671,22 @@ mod tests {
                 "{physical:#x}"
             );
         }
-        // At the reach, the last entry of the reach's directory, and a
-        // directory past it.
+        // At the reach and the last entry of the reach's directory.
         for (index, physical) in [(2, REACH), (511, 2 * GIB - 2 * MIB)] {
             assert_eq!(
                 walk_changed(set(0x4000, index, page(physical))),
                 Err(ProofError::PastReach(BASE + physical))
             );
         }
-        assert_eq!(
-            walk_changed(set(0x2000, 5, 0x3000 | 0b11)),
-            Err(ProofError::PastReach(BASE + 5 * GIB))
-        );
+        // A directory past the reach, including the final pointer slot.
+        // Each walk starts fresh so the earlier slot cannot hide the last.
+        for index in [5, 511] {
+            assert_eq!(
+                walk_changed(set(0x2000, index, 0x3000 | 0b11)),
+                Err(ProofError::PastReach(BASE + index as u64 * GIB)),
+                "directory-pointer slot {index}"
+            );
+        }
     }
 
     #[test]
