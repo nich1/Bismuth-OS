@@ -349,6 +349,19 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
 
+## DMA frame clearing on the host
+
+`cargo test --package xtask device_frame_lend_clears_every_byte_of_a_dirty_frame`
+runs the real `kernel/src/dma.rs` lender. The private fixture in
+`kernel/src/physical.rs` owns an aligned frame filled with nonzero bytes,
+allocates its token through the real tracker, and checks all 4096 settled
+bytes independently before any device writes. It detects removing both
+clear and read-back loops and narrowing both to leave stale tail bytes,
+which the `nvme-stale-frames` boot scenario alone does not detect. The
+fixture substitutes host backing for the proved physical map; it does not
+verify DMA ordering, hardware coherency, read-back failure on faulty
+memory, or every storage queue's use of the lender.
+
 ## Mutation testing
 
 A test that passes proves little until it has been seen to fail. `cargo

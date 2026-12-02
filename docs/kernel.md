@@ -2881,8 +2881,19 @@ command's completion slot would already read as complete. That is a
 limit of the boot test: reading slot 1 through QEMU's monitor after the
 kernel's last line would show it, but the boot test reads the monitor
 only for the screen's picture, and reading memory through it would be
-a new kind of capture, not built; from then on the frame is
-reached only by aligned volatile 32-bit loads and stores through a raw
+a new kind of capture, not built. A host regression in
+`kernel/src/physical.rs` now calls the real `DeviceFrame::lend` with a
+real tracker token and an owned, aligned 4096-byte allocation filled
+with nonzero bytes. Its private test map substitutes that allocation
+for one usable physical frame; it inspects every settled byte before
+any device writes, independently of the lender's read-back. Removing
+both loops, or narrowing both to the first completion entry, fails
+this test on the untouched bytes. This does not prove DMA ordering,
+hardware coherency, read-back failure on faulty memory, or that the
+storage driver routes every queue through the lender.
+
+From then on the frame is reached only by aligned volatile 32-bit
+loads and stores through a raw
 pointer, which the compiler makes exactly once each, in program order
 with the register accesses, so no Rust reference to memory the
 controller may be writing is ever alive. A submission entry is written
