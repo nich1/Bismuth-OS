@@ -1669,6 +1669,76 @@ fn a_console_needs_a_scale_and_room_for_one_cell() {
     assert_eq!(console(8, 16, u32::MAX), Err(Error::SurfaceTooSmall));
 }
 
+#[test]
+fn a_reading_console_needs_a_scale_and_room_for_one_cell() {
+    let console = |width, height, scale| {
+        let layout = layout(width, height, width, RGB, NO_MASKS);
+        let mut bytes = vec![0; layout.size()];
+        let surface = Surface::new(&mut bytes, layout).unwrap();
+        ReadingConsole::new(surface, scale, INK, PAPER).map(|c| c.size())
+    };
+    // These expectations do not come from Console: the reference must
+    // refuse invalid inputs independently of the implementation it checks.
+    assert_eq!(console(8, 16, 0), Err(Error::ZeroScale));
+    for scale in [1, 2, 3] {
+        assert_eq!(console(8 * scale, 16 * scale, scale), Ok((1, 1)));
+        assert_eq!(
+            console(8 * scale - 1, 16 * scale, scale),
+            Err(Error::SurfaceTooSmall)
+        );
+        assert_eq!(
+            console(8 * scale, 16 * scale - 1, scale),
+            Err(Error::SurfaceTooSmall)
+        );
+    }
+    // Immediately below and above overflow of the height and width,
+    // and the largest scale, without allocating a giant surface.
+    for scale in [
+        u32::MAX / 16,
+        u32::MAX / 16 + 1,
+        u32::MAX / 8,
+        u32::MAX / 8 + 1,
+        u32::MAX,
+    ] {
+        assert_eq!(console(8, 16, scale), Err(Error::SurfaceTooSmall));
+    }
+}
+
+#[test]
+fn wrapping_and_scrolling_preserve_pixels_outside_a_reduced_grid() {
+    for scale in [1, 2] {
+        // Thirteen bytes cover two full rows with one unused byte;
+        // four cover only part of the first row. Both leave full cells
+        // below the grid; the latter also leaves full cells beside it.
+        for (held, columns, rows) in [(13, 6, 2), (4, 4, 1)] {
+            let mut screen = Screen::new(6, 4, scale, (2, 3));
+            let mut cells = vec![0; held];
+            let surface = Surface::new(&mut screen.bytes, screen.layout).unwrap();
+            let mut console = Console::new(surface, &mut cells, scale, INK, PAPER).unwrap();
+            assert_eq!((console.columns(), console.rows()), (columns, rows));
+            // Do not clear: blank overdraw would be invisible on PAPER.
+            let edge = screen.layout.encode(EDGE);
+            assert_ne!(edge, screen.layout.encode(PAPER));
+            for _ in 0..4 {
+                // More than two rows, by wrapping and by explicit newline.
+                console.write_str("abcdefghijklmnop\nqrstuvwxyz\n").unwrap();
+                let surface = console.surface();
+                for y in 0..surface.height() {
+                    for x in 0..surface.width() {
+                        if x >= columns * 8 * scale || y >= rows * 16 * scale {
+                            assert_eq!(
+                                surface.pixel(x, y),
+                                Some(edge),
+                                "scale {scale}, grid {columns}x{rows}, pixel ({x}, {y})"
+                            );
+                        }
+                    }
+                }
+            }
+            screen.check_padding();
+        }
+    }
+}
 /// The console as a grid of characters, for the random test.
 struct TextModel {
     columns: usize,

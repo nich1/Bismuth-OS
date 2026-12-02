@@ -379,34 +379,38 @@ fn the_map_rule_is_the_feature_map_check() {
 
 #[test]
 fn each_rule_is_bound_to_the_function_it_must_run() {
+    assert_rule_bindings(RULES);
+}
+
+fn assert_rule_bindings(rules: Rules) {
     use crate::{boot_scenarios, check_kernel, check_reproducible, check_snapshot, look_for_qemu};
     use std::ptr::fn_addr_eq;
     // Compared by address, so the slow ones need not run. A function
     // with another body, a closure among them, has another address.
     let problems: Vec<&str> = [
-        ("map", fn_addr_eq(RULES.map, check_map as fn() -> _)),
+        ("map", fn_addr_eq(rules.map, check_map as fn() -> _)),
         (
             "footprint",
-            fn_addr_eq(RULES.footprint, check_snapshot as fn() -> _),
+            fn_addr_eq(rules.footprint, check_snapshot as fn() -> _),
         ),
         (
             "kernel file",
-            fn_addr_eq(RULES.kernel_file, check_kernel as fn() -> _),
+            fn_addr_eq(rules.kernel_file, check_kernel as fn() -> _),
         ),
         (
             "reproducible kernel file",
             fn_addr_eq(
-                RULES.reproducible_kernel_file,
+                rules.reproducible_kernel_file,
                 check_reproducible as fn() -> _,
             ),
         ),
         (
             "look for QEMU",
-            fn_addr_eq(RULES.look_for_qemu, look_for_qemu as fn() -> _),
+            fn_addr_eq(rules.look_for_qemu, look_for_qemu as fn() -> _),
         ),
         (
             "boot test",
-            fn_addr_eq(RULES.boot_test, boot_scenarios as fn(bool) -> _),
+            fn_addr_eq(rules.boot_test, boot_scenarios as fn(bool) -> _),
         ),
     ]
     .into_iter()
@@ -415,7 +419,7 @@ fn each_rule_is_bound_to_the_function_it_must_run() {
     .collect();
     assert!(
         problems.is_empty(),
-        "RULES runs other code for {problems:?}"
+        "rules runs other code for {problems:?}"
     );
 }
 
@@ -573,6 +577,684 @@ fn a_passing_scenario_shows_the_lines_the_boot_printed() {
         seen_lines(&scenario.lines, "BISMUTH BOOT OK\nPLACED wp=2\n"),
         Err("serial output did not contain \"PLACED wp=?\" in order".to_string())
     );
+}
+
+/// Re-executed alone: check changes the panic hook and exits the process.
+#[test]
+#[ignore = "subprocess helper for check's environment forwarding"]
+fn check_environment_helper() {
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_ENV_HELPER").as_deref(),
+        Ok("run")
+    );
+    crate::CHECK_STEPS_OVERRIDE.with(|steps| {
+        *steps.borrow_mut() = Some(vec![
+            ("environment probe", Box::new(|| Ok(String::new()))),
+            (
+                "boot test",
+                Box::new(|| Err(Stop::QemuMissing("controlled missing QEMU".into()))),
+            ),
+        ]);
+    });
+    // With one test thread, libtest leaves its test-name prefix on this line.
+    println!("\nBISMUTH_CHECK_ENV_HELPER_REACHED_126");
+    crate::check().expect("check returns only on success");
+    panic!("check unexpectedly returned");
+}
+
+/// Own the helper until it has exited, including on an assertion or timeout.
+struct CheckHelper(std::process::Child);
+
+impl Drop for CheckHelper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn check_forwards_the_real_qemu_environment() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    for (value, exit, verdict) in [
+        (None, 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some(""), 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some("0"), 3, "boot test NOT RUN: QEMU is not installed"),
+        (Some("1"), 1, "check FAILED at boot test"),
+        (Some("false"), 1, "check FAILED at boot test"),
+        (Some("00"), 1, "check FAILED at boot test"),
+        (Some(" 0"), 1, "check FAILED at boot test"),
+    ] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "check_tests::check_environment_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_CHECK_ENV_HELPER", "run")
+            .env_remove("BISMUTH_REQUIRE_QEMU")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(value) = value {
+            command.env("BISMUTH_REQUIRE_QEMU", value);
+        }
+        let mut child = CheckHelper(command.spawn().expect("check helper starts"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "check helper timed out: {value:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut stdout = String::new();
+        child
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(exit), "{value:?}: {stdout}\n{stderr}");
+        assert!(stderr.is_empty(), "{value:?}: {stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        assert!(
+            lines.contains(&"BISMUTH_CHECK_ENV_HELPER_REACHED_126"),
+            "{stdout}"
+        );
+        let check_lines: Vec<_> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("check") || line.starts_with("boot test"))
+            .collect();
+        let missing = if exit == 3 {
+            "check: boot test: NOT RUN: controlled missing QEMU"
+        } else {
+            "check: boot test: FAILED: QEMU is not installed and BISMUTH_REQUIRE_QEMU is set: controlled missing QEMU"
+        };
+        assert_eq!(
+            check_lines,
+            ["check: environment probe: ok", missing, verdict],
+            "{value:?}: {stdout}"
+        );
+        assert_eq!(lines.last().copied(), Some(verdict), "{value:?}: {stdout}");
+        assert!(!lines.contains(&"check passed"), "{value:?}: {stdout}");
+    }
+}
+
+// The observer only reads waited statuses; it never performs cleanup or panics.
+type PanicCleanupObserver = Box<dyn Fn(&[(u32, std::io::Result<std::process::ExitStatus>)])>;
+thread_local! {
+    pub(super) static PANIC_CLEANUP_OBSERVER: RefCell<Option<PanicCleanupObserver>> =
+        const { RefCell::new(None) };
+}
+
+#[test]
+#[ignore = "subprocess helper for check's installed panic hook"]
+fn check_panic_helper() {
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_PANIC_HELPER").as_deref(),
+        Ok("run")
+    );
+    crate::CHECK_STEPS_OVERRIDE.with(|steps| {
+        *steps.borrow_mut() = Some(vec![
+            ("before panic", Box::new(|| Ok(String::new()))),
+            (
+                "waiting child panic",
+                Box::new(|| {
+                    let (id, _) = crate::CHILDREN
+                        .spawn(&mut waiting_child())
+                        .expect("git starts");
+                    assert!(
+                        matches!(crate::CHILDREN.try_wait(id), Ok(None)),
+                        "the exact child is live"
+                    );
+                    PANIC_CLEANUP_OBSERVER.with(|observer| {
+                        *observer.borrow_mut() = Some(Box::new(move |stopped| {
+                            if stopped.iter().any(|(stopped_id, status)| {
+                                *stopped_id == id
+                                    && status.as_ref().is_ok_and(|status| !status.success())
+                            }) {
+                                // Ignore output errors: a hook observer must not panic.
+                                use std::io::Write;
+                                let _ = writeln!(
+                                    std::io::stdout().lock(),
+                                    "BISMUTH_CHECK_PANIC_KILLED_132"
+                                );
+                            }
+                        }));
+                    });
+                    panic!("controlled waiting child panic");
+                }),
+            ),
+        ]);
+    });
+    println!("\nBISMUTH_CHECK_PANIC_HELPER_REACHED_132");
+    crate::check().expect("check returns only on success");
+    panic!("check unexpectedly returned");
+}
+
+#[test]
+fn check_installs_the_panic_hook_and_waits_for_its_live_child() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::check_panic_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_CHECK_PANIC_HELPER", "run")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Killing the helper also closes git's input if a broken hook leaves it
+    // waiting. That fallback is not the waited unsuccessful status proved above.
+    let mut child = CheckHelper(command.spawn().expect("panic helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("panic helper can be waited for") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "panic helper timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(1), "{stdout}\n{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_PANIC_HELPER_REACHED_132"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_PANIC_KILLED_132"),
+        "no waited killed-child proof: {stdout}\n{stderr}"
+    );
+    let proof_and_report: Vec<_> = lines
+        .iter()
+        .copied()
+        .filter(|line| line.starts_with("check") || *line == "BISMUTH_CHECK_PANIC_KILLED_132")
+        .collect();
+    assert_eq!(
+        proof_and_report,
+        [
+            "check: before panic: ok",
+            "BISMUTH_CHECK_PANIC_KILLED_132",
+            "check: waiting child panic: FAILED: panicked: controlled waiting child panic",
+            "check FAILED at waiting child panic",
+        ],
+        "{stdout}\n{stderr}"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("check FAILED at waiting child panic"),
+        "{stdout}\n{stderr}"
+    );
+}
+
+type RunnableInterceptor = Box<dyn Fn(&'static str, &Action, Rules) -> Runnable<'static>>;
+thread_local! {
+    static RUNNABLE_INTERCEPTOR: RefCell<Option<RunnableInterceptor>> = const { RefCell::new(None) };
+}
+
+pub(super) fn intercept_runnable(
+    name: &'static str,
+    action: &Action,
+    rules: Rules,
+) -> Option<Runnable<'static>> {
+    RUNNABLE_INTERCEPTOR.with(|interceptor| {
+        interceptor
+            .borrow()
+            .as_ref()
+            .map(|intercept| intercept(name, action, rules))
+    })
+}
+
+/// Written apart from check_steps: holds the names, actions and their total order.
+/// plan_problems also holds this list to workspace membership and argument shapes.
+fn expected_dispatch_steps() -> Vec<Step> {
+    let mut steps = vec![
+        ("map", Action::Own(Rule::Map)),
+        ("format", Action::Cargo(vec!["fmt", "--all", "--check"])),
+    ];
+    for (test, lint, package) in [
+        ("unit tests (xtask)", "lints (xtask)", "xtask"),
+        ("unit tests (acpi)", "lints (acpi)", "bismuth-acpi"),
+        ("unit tests (apic)", "lints (apic)", "bismuth-apic"),
+        (
+            "unit tests (descriptors)",
+            "lints (descriptors)",
+            "bismuth-descriptors",
+        ),
+        ("unit tests (display)", "lints (display)", "bismuth-display"),
+        ("unit tests (elf)", "lints (elf)", "bismuth-elf"),
+        ("unit tests (frames)", "lints (frames)", "bismuth-frames"),
+        ("unit tests (gpt)", "lints (gpt)", "bismuth-gpt"),
+        ("unit tests (handoff)", "lints (handoff)", "bismuth-handoff"),
+        ("unit tests (nvme)", "lints (nvme)", "bismuth-nvme"),
+        ("unit tests (paging)", "lints (paging)", "bismuth-paging"),
+        ("unit tests (pci)", "lints (pci)", "bismuth-pci"),
+        ("unit tests (timers)", "lints (timers)", "bismuth-timers"),
+    ] {
+        steps.push((test, Action::Cargo(vec!["test", "--package", package])));
+        steps.push((
+            lint,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+    }
+    for (plain, featured, package, target) in [
+        (
+            "lints (kernel)",
+            "lints (kernel, qemu-exit)",
+            "bismuth-kernel",
+            "x86_64-unknown-none",
+        ),
+        (
+            "lints (boot)",
+            "lints (boot, qemu-exit)",
+            "bismuth-boot",
+            "x86_64-unknown-uefi",
+        ),
+    ] {
+        steps.push((
+            plain,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--target",
+                target,
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+        steps.push((
+            featured,
+            Action::Cargo(vec![
+                "clippy",
+                "--package",
+                package,
+                "--target",
+                target,
+                "--features",
+                "qemu-exit",
+                "--",
+                "-D",
+                "warnings",
+            ]),
+        ));
+    }
+    steps.extend([
+        ("footprint", Action::Own(Rule::Footprint)),
+        ("kernel file", Action::Own(Rule::KernelFile)),
+        (
+            "reproducible kernel file",
+            Action::Own(Rule::ReproducibleKernelFile),
+        ),
+        ("boot test", Action::Own(Rule::BootTest)),
+    ]);
+    steps
+}
+
+#[test]
+#[ignore = "subprocess helper for check's real plan conversion"]
+fn check_dispatch_helper() {
+    use std::rc::Rc;
+
+    assert_eq!(
+        std::env::var("BISMUTH_CHECK_DISPATCH_HELPER").as_deref(),
+        Ok("run")
+    );
+    println!("\nBISMUTH_CHECK_DISPATCH_HELPER_REACHED_140");
+    let expected = expected_dispatch_steps();
+    assert_eq!(
+        plan_problems(&expected, &workspace_packages()),
+        Vec::<String>::new()
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&events);
+    RUNNABLE_INTERCEPTOR.with(|interceptor| {
+        *interceptor.borrow_mut() = Some(Box::new(move |name, action, rules| {
+            assert_rule_bindings(rules);
+            let step = (name, action.clone());
+            observed.borrow_mut().push(("construct", step.clone()));
+            let observed = Rc::clone(&observed);
+            (
+                name,
+                Box::new(move || {
+                    observed.borrow_mut().push(("execute", step));
+                    Ok(String::new())
+                }),
+            )
+        }));
+    });
+    // Never execute this probe. If interception is missing, stop before check
+    // can launch recursive cargo/build/QEMU work. No replacement plan is used.
+    drop(runnable(
+        "interception probe",
+        Action::Own(Rule::Map),
+        RULES,
+    ));
+    assert_eq!(
+        *events.borrow(),
+        [("construct", ("interception probe", Action::Own(Rule::Map)))]
+    );
+    events.borrow_mut().clear();
+    crate::check().expect("the intercepted real plan passes");
+    let wanted: Vec<_> = ["construct", "execute"]
+        .into_iter()
+        .flat_map(|phase| expected.iter().cloned().map(move |step| (phase, step)))
+        .collect();
+    let events = events.borrow();
+    assert_eq!(
+        events.len(),
+        wanted.len(),
+        "construction and execution count"
+    );
+    for (at, (actual, expected)) in events.iter().zip(&wanted).enumerate() {
+        assert_eq!(actual, expected, "construction and execution event {at}");
+    }
+    println!("BISMUTH_CHECK_DISPATCH_PROVED_140");
+}
+
+#[test]
+fn check_converts_and_executes_its_real_plan_with_real_rules() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut child = CheckHelper(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "check_tests::check_dispatch_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_CHECK_DISPATCH_HELPER", "run")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("dispatch helper starts"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child
+            .0
+            .try_wait()
+            .expect("dispatch helper can be waited for")
+        {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "dispatch helper timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "{stdout}\n{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_DISPATCH_HELPER_REACHED_140"),
+        "{stdout}"
+    );
+    assert!(
+        lines.contains(&"BISMUTH_CHECK_DISPATCH_PROVED_140"),
+        "{stdout}"
+    );
+    let reports: Vec<_> = lines
+        .into_iter()
+        .filter(|line| line.starts_with("check"))
+        .collect();
+    let mut expected: Vec<_> = expected_dispatch_steps()
+        .iter()
+        .map(|(name, _)| format!("check: {name}: ok"))
+        .collect();
+    expected.push("check passed".into());
+    assert_eq!(reports, expected, "{stdout}");
+}
+
+// Only command preparation is replaced: boot still owns spawn and registration.
+type BootRegisteredObserver = Box<dyn FnOnce(u32)>;
+thread_local! {
+    pub(super) static BOOT_COMMAND_OVERRIDE: RefCell<Option<Command>> = const { RefCell::new(None) };
+    pub(super) static BOOT_REGISTERED_OBSERVER: RefCell<Option<BootRegisteredObserver>> =
+        const { RefCell::new(None) };
+}
+
+/// Native stand-in for QEMU. Stdin is null in boot, so readiness and the
+/// fallback release use files. Its own deadline also bounds orphan lifetime
+/// if the parent is killed or registration loses ownership of the child.
+#[test]
+#[ignore = "native waiting child for boot registration"]
+fn boot_waiting_child() {
+    use std::time::{Duration, Instant};
+    let directory =
+        PathBuf::from(std::env::var_os("BISMUTH_BOOT_CHILD_DIR").expect("child directory"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::fs::write(
+        directory.join("ready"),
+        format!("BISMUTH_BOOT_CHILD_READY_142 {}", std::process::id()),
+    )
+    .unwrap();
+    while Instant::now() < deadline && !directory.join("release").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Natural expiry and fallback both succeed, unlike stop_all's kill.
+}
+
+#[test]
+#[ignore = "subprocess helper for actual boot registration"]
+fn boot_registration_helper() {
+    use std::time::{Duration, Instant};
+    let directory =
+        PathBuf::from(std::env::var_os("BISMUTH_BOOT_PROBE_DIR").expect("probe directory"));
+    println!("\nBISMUTH_BOOT_HELPER_REACHED_142");
+    assert!(crate::CHILDREN.list().is_empty());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::boot_waiting_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_BOOT_CHILD_DIR", &directory)
+        .stderr(Stdio::null());
+    BOOT_COMMAND_OVERRIDE.with(|replacement| *replacement.borrow_mut() = Some(command));
+    BOOT_REGISTERED_OBSERVER.with(|observer| {
+        *observer.borrow_mut() = Some(Box::new(move |id| {
+            let ready = format!("BISMUTH_BOOT_CHILD_READY_142 {id}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while std::fs::read_to_string(directory.join("ready"))
+                .ok()
+                .as_deref()
+                != Some(&ready)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "exact native child did not become ready"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                crate::CHILDREN
+                    .list()
+                    .iter()
+                    .map(|child| child.id())
+                    .collect::<Vec<_>>(),
+                [id]
+            );
+            assert!(
+                matches!(crate::CHILDREN.try_wait(id), Ok(None)),
+                "exact registered child is live"
+            );
+            let stopped = crate::CHILDREN.stop_all();
+            assert_eq!(stopped.len(), 1, "cleanup waited for one child");
+            let (stopped_id, status) = &stopped[0];
+            assert_eq!(*stopped_id, id, "cleanup waited for the exact child");
+            assert!(
+                !status.as_ref().expect("waited exit status").success(),
+                "cleanup killed the live child"
+            );
+            assert!(
+                crate::CHILDREN.list().is_empty(),
+                "cleanup emptied the registry"
+            );
+            println!("BISMUTH_BOOT_REGISTERED_KILLED_142 {id}");
+        }));
+    });
+    // No monitor, firmware, discovery or QEMU-specific arguments are needed.
+    let result = crate::boot(
+        "unused",
+        None,
+        "unused",
+        None,
+        false,
+        false,
+        None,
+        None,
+        &[],
+    );
+    // stop_all removed the child before boot's ordinary wait, so this error
+    // is expected. The observer's proof must precede any fallback cleanup.
+    assert!(
+        result.is_err(),
+        "boot must notice the child was removed by cleanup"
+    );
+    assert!(
+        BOOT_REGISTERED_OBSERVER.with(|observer| observer.borrow().is_none()),
+        "registration observer ran"
+    );
+}
+
+/// A failed probe releases the native child without claiming cleanup proof.
+/// Failed runs leave this small directory for diagnosis; a hard-killed test
+/// may leave it too. The child's own deadline does not depend on this guard.
+struct BootProbeDirectory(PathBuf);
+impl Drop for BootProbeDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("release"), b"fallback");
+    }
+}
+
+#[test]
+fn boot_registers_its_live_child_for_cleanup() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    let directory = BootProbeDirectory(std::env::temp_dir().join(format!(
+        "bismuth-boot-registration-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let stdout_path = directory.0.join("stdout");
+    let stderr_path = directory.0.join("stderr");
+    // Regular files avoid unbounded pipe reads if a faulty helper inherits
+    // output handles. Only this exact ignored test runs in the subprocess.
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "check_tests::boot_registration_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("BISMUTH_BOOT_PROBE_DIR", &directory.0)
+        .stdout(std::fs::File::create(&stdout_path).unwrap())
+        .stderr(std::fs::File::create(&stderr_path).unwrap());
+    let mut child = CheckHelper(command.spawn().expect("boot registration helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("boot helper can be waited for") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "boot registration helper timed out"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = std::fs::read_to_string(stdout_path).unwrap();
+    let stderr = std::fs::read_to_string(stderr_path).unwrap();
+    assert!(status.success(), "{stdout}\n{stderr}");
+    let lines: Vec<_> = stdout.lines().collect();
+    assert!(
+        lines.contains(&"BISMUTH_BOOT_HELPER_REACHED_142"),
+        "{stdout}"
+    );
+    let ready = std::fs::read_to_string(directory.0.join("ready")).expect("native helper reached");
+    let id: u32 = ready
+        .strip_prefix("BISMUTH_BOOT_CHILD_READY_142 ")
+        .expect("native helper marker")
+        .parse()
+        .unwrap();
+    assert!(
+        lines.contains(&format!("BISMUTH_BOOT_REGISTERED_KILLED_142 {id}").as_str()),
+        "no waited killed-child proof: {stdout}"
+    );
+    assert!(
+        !directory.0.join("release").exists(),
+        "proof preceded fallback"
+    );
+    std::fs::remove_dir_all(&directory.0).unwrap();
 }
 
 const BOOT_PANIC_HELPER: &str = "check_tests::helper_for_boot_test_panic";
