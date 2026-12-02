@@ -54,8 +54,9 @@
 //!   whole bitmap. So with memory nearly full, frees and
 //!   allocations in turn cost time in proportion to the bitmap's size per
 //!   allocation.
-//! - Freeing is constant time; adding and reserving go over the range
-//!   twice, a frame at a time.
+//! - Freeing is constant time. Adding goes over the touched bitmap word
+//!   pairs twice, validating them all before writing. Reserving goes over
+//!   the range twice, a frame at a time.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -149,6 +150,8 @@ pub struct Tracker<'a> {
     /// Free words examined by [`Tracker::allocate`], for the cost tests.
     #[cfg(test)]
     examined: u64,
+    #[cfg(test)]
+    add_examined: u64,
 }
 
 impl<'a> Tracker<'a> {
@@ -174,6 +177,8 @@ impl<'a> Tracker<'a> {
             next: frames.div_ceil(BITS),
             #[cfg(test)]
             examined: 0,
+            #[cfg(test)]
+            add_examined: 0,
         })
     }
 
@@ -181,11 +186,45 @@ impl<'a> Tracker<'a> {
     /// the range if any of them is already free or in use.
     pub fn add_usable(&mut self, start: u64, pages: u64) -> Result<(), Error> {
         let (first, end) = self.range(start, pages)?;
-        if (first..end).any(|frame| self.state(frame) != State::Unavailable) {
-            return Err(Error::Overlap);
+        // The checked, nonempty range touches groups first/BITS through
+        // (end-1)/BITS. Both masks use shifts below 64, including full words.
+        let last = end.wrapping_sub(1) / BITS;
+        let mask = |group: u64| {
+            let low = if group == first / BITS {
+                first % BITS
+            } else {
+                0
+            };
+            let high = if group == last {
+                end.wrapping_sub(1) % BITS
+            } else {
+                BITS.wrapping_sub(1)
+            };
+            (u64::MAX << low) & (u64::MAX >> BITS.wrapping_sub(1).wrapping_sub(high))
+        };
+        // Validate the whole range before writing, including in-use bits.
+        for group in first / BITS..=last {
+            #[cfg(test)]
+            {
+                self.add_examined = self.add_examined.wrapping_add(1);
+            }
+            let index = group.wrapping_mul(2) as usize;
+            let free = self.bitmap.get(index).copied().unwrap_or(0);
+            let in_use = self.bitmap.get(index.wrapping_add(1)).copied().unwrap_or(0);
+            if (free | in_use) & mask(group) != 0 {
+                return Err(Error::Overlap);
+            }
         }
-        for frame in first..end {
-            self.put(frame, State::Free);
+        for group in first / BITS..=last {
+            #[cfg(test)]
+            {
+                self.add_examined = self.add_examined.wrapping_add(1);
+            }
+            // The range is covered, so this free word exists. Its paired
+            // in-use word and all bits outside the range stay unchanged.
+            if let Some(word) = self.bitmap.get_mut(group.wrapping_mul(2) as usize) {
+                *word |= mask(group);
+            }
         }
         // Every frame was unavailable, so the total stays at most `frames`.
         self.free = self.free.wrapping_add(pages);
