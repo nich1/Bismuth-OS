@@ -645,12 +645,27 @@ a controlled missing-QEMU boot step. It checks the real environment read,
 forwarding, output and exit status for absent, empty and `0` values (exit
 3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
 and panic hook change; installed QEMU is untouched. This does not test real
-QEMU discovery, actual rule-table dispatch, panic cleanup through `check`,
-or boot child registration. The line making each step runnable with the
-real rule table remains unguarded: a different table there would pass.
+QEMU discovery, actual rule-table dispatch, or boot child registration.
+The line making each step runnable with the real rule table remains
+unguarded: a different table there would pass.
+
+A separate bounded subprocess calls actual `check()` with a passing step
+then a named panicking step. The latter registers a waiting `git hash-object
+--stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
+A test-only, thread-local observer reads the statuses returned by the
+hook's `stop_all`, emitting a unique proof line only for that PID's waited
+unsuccessful status. It performs no cleanup and does not panic. The parent
+requires the proof before the exact active-step failure verdict and exit 1;
+it runs only the exact ignored helper, with one test thread and separate
+marker lines. Killing a timed-out helper closes git's input as fallback
+cleanup, which cannot supply the waited killed-child proof. This covers the real hook's wiring in the
+host test build, not the production abort profile, actual `boot()` child
+registration, or a real QEMU hang.
 
 A panic in `check` or `test` stops the QEMU process that is running before
-the program ends. With `panic = "abort"` nothing is dropped on a panic, so
+the program ends. If the child-process list is locked when the panic hook
+runs, cleanup skips it to avoid waiting forever for a lock held by the
+panicking thread. With `panic = "abort"` nothing is dropped on a panic, so
 without this, QEMU outlives xtask when its guest has stopped printing:
 shown with a firmware that has nothing to start, and to be expected of a
 hung boot. A guest still printing ended QEMU by itself in every try, once

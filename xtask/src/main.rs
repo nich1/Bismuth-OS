@@ -3822,7 +3822,14 @@ fn check_panic(
     children: &Children,
     payload: &(dyn std::any::Any + Send),
 ) -> Vec<String> {
-    children.stop_all();
+    let stopped = children.stop_all();
+    #[cfg(test)]
+    check_tests::PANIC_CLEANUP_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(&stopped);
+        }
+    });
+    drop(stopped);
     let name = current.lock().map(|name| *name).unwrap_or("");
     failure_lines(name, &format!("panicked: {}", panic_text(payload)))
 }
