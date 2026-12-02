@@ -935,12 +935,15 @@ otherwise, from 1 to 64 tables listed, every one read (six, five without
 the HPET), and from 1 to 24576 bytes of stack used by the reading
 (`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
-in-use=... bitmap=...` with from the fewest usable pages to every page
-below the reach covered, from 0 to 256 pages held back below 1 MiB, as
-usable exactly the `FIRMWARE LEFT` line's usable pages less those held
-back, the free pages named, from 3 to 6 pages in use (74 to 114 with
-5 GiB: what the copy of the regions and the bitmap can take) and the
-block at any address, then `BISMUTH KERNEL ADDRESS SPACE root=...
+in-use=... bitmap=...`. The covered count ranges from the fewest usable
+pages to every page below the reach. The kernel holds back all usable
+pages below 1 MiB. The test expects 160 such pages on its 256 MiB and
+5 GiB machines, or 159 in the two-processor scenario, where the firmware
+keeps one more low page. The usable count must equal the `FIRMWARE LEFT`
+line's usable pages less those held back. The test records the free pages
+and expects 3 to 6 pages in use (74 to 114 with 5 GiB) for the region
+copy and bitmap. That block must start at or above 1 MiB.
+Then `BISMUTH KERNEL ADDRESS SPACE root=...
 dropped=... checked=35 frames=1` with the kernel's own top-level table at
 any address and from 1 to 256 of the boot stage's lower-half entries
 dropped (2 seen; the exact count depends on the firmware build) and none
