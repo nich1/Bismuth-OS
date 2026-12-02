@@ -1,4 +1,4 @@
-boot image bytes: 218112
+boot image bytes: 219136
 kernel file bytes: 621877
 kernel loaded pages: 177
 third-party packages: 0

@@ -47,6 +47,19 @@ mod handoff;
 #[cfg(test)]
 #[path = "../../boot/src/display.rs"]
 mod display;
+// The console GOP tests supply their own firmware table. Other boot functions,
+// public re-exports and the boot-only qemu-exit feature are unused on the host.
+#[cfg(test)]
+use boot_report as report;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../boot/src/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[allow(dead_code, unused_imports, unexpected_cfgs)]
+#[path = "../../boot/src/uefi.rs"]
+mod uefi;
+
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
@@ -92,6 +105,10 @@ use kernel_acpi as acpi;
 // tests, since the boot test is not one.
 #[path = "../../kernel/src/screen.rs"]
 mod kernel_screen;
+// And the actual text routing and refusal gate, without screen setup.
+#[cfg(test)]
+#[path = "../../kernel/src/mirror.rs"]
+mod kernel_mirror;
 // And for its walk of the PCI buses, which finds the device area's rules
 // as `crate::space`.
 #[cfg(test)]
