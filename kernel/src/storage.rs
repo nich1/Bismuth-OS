@@ -190,7 +190,8 @@ fn reach<'a>(
             taken,
         });
     }
-    ecam::check_pages(physical, root, &planned).map_err(NvmeError::Map)?;
+    ecam::check_pages(physical, memory.regions.regions(), root, &planned)
+        .map_err(NvmeError::Map)?;
     found::enable_memory(&mut config).map_err(NvmeError::Decoding)?;
     let values = nvme::read_registers(&mut Controller(&registers)).map_err(NvmeError::Read)?;
     let reached = Reached {

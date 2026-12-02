@@ -256,8 +256,8 @@ fn map(
     }
     // SAFETY: only for `translate_caching` from `root`, the top-level table
     // in CR3, whose tables are the kernel's and the boot stage's, in
-    // memory the map covers.
-    let mut reader = unsafe { crate::physical::Tables::new(physical) };
+    // memory the map covers; the regions are the kernel's copy.
+    let mut reader = unsafe { crate::physical::Tables::new(physical, memory.regions.regions()) };
     let last = planned.length() - bismuth_handoff::PAGE_SIZE;
     let tables_spanned = (0..planned.length()).step_by(bismuth_paging::LARGE_PAGE_SIZE as usize);
     for offset in tables_spanned.chain([last]) {

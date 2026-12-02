@@ -121,7 +121,12 @@ impl pci::Space for Ecam<'_> {
             pci::BUS_BYTES,
         )?;
         let planned = *registers.planned();
-        check_pages(self.physical, self.root, &planned)?;
+        check_pages(
+            self.physical,
+            self.memory.regions.regions(),
+            self.root,
+            &planned,
+        )?;
         self.buses.add(segment, bus, registers);
         Ok(Mapped {
             virtual_start: planned.virtual_start(),
@@ -186,13 +191,14 @@ pub fn map_device(
 #[inline(never)]
 pub fn check_pages(
     physical: &Physical,
+    regions: impl Iterator<Item = bismuth_handoff::Region> + Clone,
     root: u64,
     planned: &space::Planned,
 ) -> Result<(), DeviceError> {
     // SAFETY: only for `translate_caching` from `root`, the top-level
     // table in CR3, whose tables are the kernel's and the boot stage's,
-    // in memory the map covers.
-    let mut reader = unsafe { physical::Tables::new(physical) };
+    // in memory the map covers; callers pass the kernel's copied regions.
+    let mut reader = unsafe { physical::Tables::new(physical, regions) };
     for offset in (0..planned.length()).step_by(bismuth_handoff::PAGE_SIZE as usize) {
         let at = planned.virtual_start() + offset;
         let found = bismuth_paging::translate_caching(&mut reader, root, at);

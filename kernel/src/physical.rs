@@ -23,6 +23,7 @@
 //! [`not_usable`] first, which is tested here too.
 
 // Host tests cover arithmetic and the DMA lender on owned backing memory.
+// `xtask` tests the guards with injected reads; raw reads run in the kernel.
 #![cfg_attr(test, allow(dead_code))]
 
 use bismuth_handoff::{Kind, PhysicalMap, Region};
@@ -30,7 +31,7 @@ use bismuth_paging::PhysicalMemory;
 
 use crate::frames::{Frames, TableFrames};
 
-/// A physical address the map does not reach.
+/// A physical address the map does not reach, or a refused table page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outside {
     /// The address asked for.
@@ -75,40 +76,76 @@ impl Physical {
         Ok(self.map.base + physical)
     }
 
-    /// Entry `index` of the address table at `physical`, read through the
-    /// map, or [`Outside`] if the table is not on a page, the index not
-    /// below 512, or the table outside the map.
+    /// Entry `index` of an aligned table page wholly inside the reach and
+    /// a Usable, Kernel, BootServices or Loader region; otherwise `Outside`.
     ///
     /// # Safety
     ///
-    /// `physical` must be a table the processor uses, which lies in memory
-    /// the boot stage maps (its own tables, or the firmware's, all in memory
-    /// the map covers). Nothing writes it but the processor, which may set
-    /// accessed and dirty bits meanwhile.
-    pub unsafe fn read_entry(&self, physical: u64, index: u64) -> Result<u64, Outside> {
-        if !physical.is_multiple_of(4096) || index >= 512 {
+    /// `regions` must be the hand-off's regions or the kernel's copy.
+    /// The accepted page must really contain a table, mapped readable at
+    /// this map's base. Nothing writes it but the processor's accessed and
+    /// dirty bits. Region eligibility does not prove that bootstrap mapping.
+    pub unsafe fn read_entry(
+        &self,
+        regions: impl Iterator<Item = Region>,
+        physical: u64,
+        index: u64,
+    ) -> Result<u64, Outside> {
+        self.read_entry_with(regions, physical, index, |address| {
+            // SAFETY: the caller promises a readable table through this
+            // map; the shared guard checked the whole page and the index.
+            unsafe { (address as *const u64).read_volatile() }
+        })
+    }
+
+    fn table_address(
+        &self,
+        mut regions: impl Iterator<Item = Region>,
+        physical: u64,
+    ) -> Result<u64, Outside> {
+        if !physical.is_multiple_of(4096) {
             return Err(Outside { physical });
         }
         let address = self.address(physical, 4096)?;
-        // SAFETY: by the contract the table is mapped and readable through
-        // the map; the entry is 8-byte aligned and inside the 4 KiB just
-        // checked to lie inside the reach. Volatile, since the processor
-        // may write it.
-        Ok(unsafe { ((address + index * 8) as *const u64).read_volatile() })
+        let end = physical + 4096; // `address` checked this sum.
+        if !regions.any(|region| {
+            matches!(
+                region.kind,
+                Kind::Usable | Kind::Kernel | Kind::BootServices | Kind::Loader
+            ) && region.start <= physical
+                && end <= region.end()
+        }) {
+            return Err(Outside { physical });
+        }
+        Ok(address)
     }
 
-    /// Copies the 512 entries of the address table at `physical`, read
-    /// through the map, into `table`, or gives [`Outside`] as
-    /// [`Physical::read_entry`] does, leaving `table` as it was.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Physical::read_entry`].
-    pub unsafe fn read_table(&self, physical: u64, table: &mut [u64; 512]) -> Result<(), Outside> {
-        self.address(physical, 4096)?;
+    // Both production consumers use these adapters. Tests substitute only
+    // the last, raw read, so removing a guard is safe and observable there.
+    fn read_entry_with(
+        &self,
+        regions: impl Iterator<Item = Region>,
+        physical: u64,
+        index: u64,
+        mut read: impl FnMut(u64) -> u64,
+    ) -> Result<u64, Outside> {
+        if index >= 512 {
+            return Err(Outside { physical });
+        }
+        let address = self.table_address(regions, physical)?;
+        Ok(read(address + index * 8))
+    }
+
+    fn read_table_with(
+        &self,
+        regions: impl Iterator<Item = Region>,
+        physical: u64,
+        table: &mut [u64; 512],
+        mut read: impl FnMut(u64) -> u64,
+    ) -> Result<(), Outside> {
+        let address = self.table_address(regions, physical)?;
         for (index, entry) in (0u64..).zip(table.iter_mut()) {
-            // SAFETY: the caller's contract is the one `read_entry` needs.
-            *entry = unsafe { self.read_entry(physical, index) }?;
+            *entry = read(address + index * 8);
         }
         Ok(())
     }
@@ -255,42 +292,54 @@ pub fn not_usable(regions: impl Iterator<Item = Region>, start: u64, end: u64) -
 
 /// The address tables in use, read through the map for
 /// `bismuth_paging::translate`, which only reads. Each table asked for is
-/// copied out; one outside the map reads as empty and is remembered.
-pub struct Tables<'a> {
+/// copied out; a page outside the reach or eligible regions reads as
+/// empty and is remembered.
+pub struct Tables<'a, R, F = fn(u64) -> u64> {
     physical: &'a Physical,
+    regions: R,
+    read: F,
     copy: [u64; 512],
-    /// The first table asked for that lies outside the map.
+    /// The first table refused by the reach, alignment or region guard.
     pub outside: Option<Outside>,
 }
 
-impl<'a> Tables<'a> {
+impl<'a, R: Iterator<Item = Region> + Clone> Tables<'a, R> {
     /// A reader of the tables under the top-level table in CR3.
     ///
     /// # Safety
     ///
     /// Only for `bismuth_paging::translate` from the top-level table in
     /// CR3, which asks only for that table and the tables its entries lead
-    /// to: each a table the processor uses, as [`Physical::read_table`]
-    /// requires.
-    pub unsafe fn new(physical: &'a Physical) -> Self {
+    /// to. The regions must be genuine and each accepted table mapped
+    /// readable, as [`Physical::read_entry`] requires.
+    pub unsafe fn new(physical: &'a Physical, regions: R) -> Self {
         Tables {
             physical,
+            regions,
+            read: |address: u64| {
+                // SAFETY: the constructor promises readable tables; the
+                // shared guard checks eligibility before this callback.
+                unsafe { (address as *const u64).read_volatile() }
+            },
             copy: [0; 512],
             outside: None,
         }
     }
 }
 
-impl PhysicalMemory for Tables<'_> {
+impl<R: Iterator<Item = Region> + Clone, F: FnMut(u64) -> u64> PhysicalMemory for Tables<'_, R, F> {
     /// None: reading the tables never needs a frame.
     fn allocate_frame(&mut self) -> Option<u64> {
         None
     }
 
     fn table(&mut self, address: u64) -> &mut [u64; 512] {
-        // SAFETY: by `Tables::new`'s contract, `address` is a table the
-        // processor uses.
-        if let Err(outside) = unsafe { self.physical.read_table(address, &mut self.copy) } {
+        if let Err(outside) = self.physical.read_table_with(
+            self.regions.clone(),
+            address,
+            &mut self.copy,
+            &mut self.read,
+        ) {
             self.copy = [0; 512];
             self.outside.get_or_insert(outside);
         }
@@ -540,6 +589,193 @@ mod tests {
             // refuses it without making a slice.
             let read = unsafe { physical.bytes(at, length) };
             assert_eq!(read, Err(Outside { physical: at }), "{at:#x} {length}");
+        }
+    }
+
+    #[test]
+    fn table_guard_checks_kinds_boundaries_and_never_reads_refusals() {
+        let physical = map(4 << 20);
+        let mut reads = 0;
+        assert_eq!(
+            physical.read_entry_with(
+                [region(0x1000, 3, Kind::Kernel)].into_iter(),
+                0x1008,
+                0,
+                |_| {
+                    reads += 1;
+                    0
+                }
+            ),
+            Err(Outside { physical: 0x1008 })
+        );
+        assert_eq!(reads, 0);
+        for kind in [
+            Kind::Usable,
+            Kind::Kernel,
+            Kind::BootServices,
+            Kind::Loader,
+            Kind::FirmwareRuntime,
+            Kind::AcpiReclaimable,
+            Kind::AcpiPreserved,
+            Kind::Device,
+            Kind::Persistent,
+            Kind::Reserved,
+            Kind::from_number(99),
+        ] {
+            let allowed = matches!(
+                kind,
+                Kind::Usable | Kind::Kernel | Kind::BootServices | Kind::Loader
+            );
+            let regions = [region(0x1000, 1, kind), region((4 << 20) - 4096, 1, kind)];
+            for (at, index, valid) in [
+                (0x1000, 0, true),
+                (0x1000, 511, true),
+                ((4 << 20) - 4096, 511, true),
+                (0, 0, false),
+                (0x2000, 0, false),
+                (2 << 20, 0, false),
+                (4 << 20, 0, false),
+                (u64::MAX - 4095, 0, false),
+                (0x1001, 0, false),
+                (0x1000, 512, false),
+                (0x1000, u64::MAX, false),
+            ] {
+                let mut reads = Vec::new();
+                let result = physical.read_entry_with(regions.into_iter(), at, index, |address| {
+                    reads.push(address);
+                    42
+                });
+                if allowed && valid {
+                    assert_eq!(result, Ok(42));
+                    assert_eq!(reads, [BASE + at + index * 8]);
+                } else {
+                    assert_eq!(
+                        result,
+                        Err(Outside { physical: at }),
+                        "{kind:?} {at:#x} {index}"
+                    );
+                    assert!(reads.is_empty());
+                }
+            }
+            let mut copy = [77; 512];
+            let mut reads = 0;
+            let result =
+                physical.read_table_with(regions.into_iter(), 0x1000, &mut copy, |address| {
+                    reads += 1;
+                    address
+                });
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(reads, if allowed { 512 } else { 0 });
+            assert_eq!(
+                copy,
+                if allowed {
+                    core::array::from_fn(|index| BASE + 0x1000 + index as u64 * 8)
+                } else {
+                    [77; 512]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn paging_reader_guards_roots_and_children_and_resets_scratch() {
+        let physical = map(2 << 20);
+        for accepted in 0..=4u64 {
+            let regions = [region(0x1000, accepted, Kind::Kernel)];
+            let mut reads = Vec::new();
+            let mut tables = Tables {
+                physical: &physical,
+                regions: regions.into_iter(),
+                copy: [99; 512],
+                outside: None,
+                read: |address: u64| {
+                    reads.push(address);
+                    let offset = address - BASE;
+                    if offset.is_multiple_of(4096) {
+                        if offset == 0x4000 {
+                            0x9003
+                        } else {
+                            offset + 4096 + 3
+                        }
+                    } else {
+                        0
+                    }
+                },
+            };
+            let found = bismuth_paging::translate(&mut tables, 0x1000, 0);
+            if accepted == 4 {
+                assert_eq!(found.map(|(at, _)| at), Some(0x9000));
+                assert_eq!(tables.outside, None);
+            } else {
+                assert_eq!(found, None);
+                assert_eq!(
+                    tables.outside,
+                    Some(Outside {
+                        physical: (accepted + 1) * 4096
+                    })
+                );
+                assert_eq!(tables.copy, [0; 512]);
+            }
+            // A later refusal must clear even a previous successful copy,
+            // and must not replace the first refusal.
+            tables.table(0x7000);
+            assert_eq!(tables.copy, [0; 512]);
+            let first = tables.outside;
+            tables.table(0x8000);
+            assert_eq!(tables.outside, first);
+            assert_eq!(tables.allocate_frame(), None);
+            assert_eq!(reads.len(), accepted as usize * 512);
+            assert!(reads.iter().all(|at| *at < BASE + (accepted + 1) * 4096));
+        }
+    }
+
+    #[test]
+    fn proof_entry_adapter_guards_roots_and_descendants() {
+        use crate::kernel_proof::{ProofError, check_map};
+        use bismuth_handoff::Handoff;
+        let physical = map(2 << 20);
+        for accepted in 0..=3u64 {
+            // A genuine decoded hand-off: only the initial pages are table
+            // storage; a later ACPI region establishes the map's reach.
+            let regions = [(0x1000u64, accepted, 2u32), (0x10_0000, 1, 6)];
+            let regions: Vec<_> = regions.into_iter().filter(|r| r.1 != 0).collect();
+            let mut bytes = b"BISMHAND".to_vec();
+            bytes.extend(1u16.to_le_bytes());
+            bytes.extend(1u16.to_le_bytes());
+            bytes.extend((40 + 24 * regions.len() as u32).to_le_bytes());
+            bytes.extend(40u32.to_le_bytes());
+            bytes.extend((regions.len() as u32).to_le_bytes());
+            bytes.extend(BASE.to_le_bytes());
+            bytes.extend((2u64 << 20).to_le_bytes());
+            for (start, pages, kind) in regions {
+                bytes.extend(start.to_le_bytes());
+                bytes.extend(pages.to_le_bytes());
+                bytes.extend(kind.to_le_bytes());
+                bytes.extend([0; 4]);
+            }
+            let handoff = Handoff::read(&bytes).unwrap();
+            let mut reads = Vec::new();
+            let result = check_map(&handoff, BASE, physical.reach(), 0x1000, |table, index| {
+                physical
+                    .read_entry_with(handoff.regions(), table, index, |address| {
+                        reads.push(address);
+                        match address - BASE {
+                            0x1800 => 0x2003,
+                            0x2000 => 0x3003,
+                            0x3000 => (1 << 63) | 0x83,
+                            _ => 0,
+                        }
+                    })
+                    .ok()
+            });
+            if accepted == 3 {
+                assert_eq!(result, Ok((2, 1)));
+                assert_eq!(reads.len(), 1025);
+            } else {
+                assert_eq!(result, Err(ProofError::OutsideMap((accepted + 1) * 4096)));
+                assert_eq!(reads.len(), accepted as usize);
+                assert!(reads.iter().all(|at| *at < BASE + (accepted + 1) * 4096));
+            }
         }
     }
 

@@ -320,14 +320,27 @@ the kernel reads the top-level table at is mapped: with the base moved by
 the processor's table; with the base moved by 1 GiB on the 5 GiB machine
 it is not, and the kernel faults.
 
-**A corrupt map can fault too.** The walk reads each directory at the
-address its directory-pointer entry names before it knows that address is
-mapped: it refuses an address past the reach, but an entry that names a
-table in a block below the reach that holds no memory makes the read
-fault. The lookups the kernel makes with the `paging` library read tables
-the same way and have the same gap. Such a map can only come from a fault
-in the boot stage; the kernel checking a table's address against the
-hand-off's regions before reading it is left for later.
+**Checking table pages before reading.** Both the proof's single-entry
+reader and the `paging` library's whole-table reader check each table
+page before any raw read. Its address must be aligned to 4 KiB, and the
+whole page must lie inside the map's reach and one hand-off region of
+kind Usable, Kernel, BootServices or Loader. The proof uses the hand-off's
+regions; later lookups use the kernel's copy. A single-entry read also
+requires an index below 512. A table in a hole, device memory or another
+ineligible kind is refused even when its address is below the reach.
+The entry reader returns `Outside`; the proof reports `OutsideMap`.
+The whole-table reader clears its scratch copy to an empty table and
+remembers the first refusal, so a later lookup cannot reuse old entries
+or hide that first failure. No refused table page is read.
+
+**A corrupt map can still fault.** Region eligibility does not establish
+that the page is readable at the stated virtual address, that its contents
+are a table the processor uses, or that nothing writes it except the
+processor setting accessed and dirty bits. Those remain the callers'
+obligations. In particular, the first lookup still reads through the map
+it is trying to check: the moved-base fault above remains possible, as
+does a corrupt mapping of an otherwise eligible table page. The region
+guard does not make arbitrary table or mapping corruption safe.
 
 **How deep the stack goes.** The kernel's stack is 64 KiB. Before the
 proof the kernel fills the stack below its stack pointer with a marker
