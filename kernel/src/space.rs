@@ -641,6 +641,8 @@ pub enum DeviceError {
     /// The range, this many pages, does not fit what is left of the device
     /// area.
     NoRoom(u64),
+    /// Another plan advanced the device area after this plan was made.
+    StalePlan,
     /// The record of the kernel's table frames is full, this many runs,
     /// and the frame for a table joins none of them.
     TablesFull(u64),
@@ -686,6 +688,10 @@ pub fn device_reason(error: DeviceError) -> (&'static str, Option<Value>) {
         DeviceError::RecordFull(ranges) => (
             "the record of device mappings is full, ranges:",
             Some(Count(ranges)),
+        ),
+        DeviceError::StalePlan => (
+            "the device area has advanced since the mapping was planned",
+            None,
         ),
         DeviceError::NoRoom(pages) => (
             "the range does not fit what is left of the device area, pages:",
@@ -824,12 +830,13 @@ fn record_error<const N: usize>(refusal: Refusal, first: u64) -> DeviceError {
 /// Hands `planned`'s addresses out of `area` for good and records its
 /// physical pages as mapped, whether or not the mapping then succeeds, so
 /// a page mapped before a failure is never handed out or mapped again.
-/// Refuses, changing nothing, a plan that no longer fits `area`: one made
-/// before another was committed, whose addresses were handed out since
-/// ([`DeviceError::NoRoom`]) or whose pages were recorded since (as
-/// [`plan`] refuses them).
+/// Refuses a stale starting address before checking the remaining room or
+/// the physical range. A refusal leaves both the cursor and record unchanged.
 pub fn commit(area: &mut DeviceArea, planned: &Planned) -> Result<(), DeviceError> {
-    if planned.virtual_start != area.next || planned.length > DEVICE_END - area.next {
+    if planned.virtual_start != area.next {
+        return Err(DeviceError::StalePlan);
+    }
+    if planned.length > DEVICE_END - area.next {
         return Err(DeviceError::NoRoom(planned.length / PAGE_SIZE));
     }
     let end = planned
@@ -1507,11 +1514,20 @@ mod tests {
         let first = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
         let same = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
         let other = plan_of(&area, 0xFEC0_0000, 4096).unwrap();
+        let whole = plan_of(&area, 1 << 40, TOP_SPAN).unwrap();
         commit(&mut area, &first).unwrap();
         // `DeviceArea` is not `Clone`: what it holds, copied by field.
         let recorded = (area.next, area.mapped.clone());
-        // Its addresses were handed out since.
-        assert_eq!(commit(&mut area, &other), Err(DeviceError::NoRoom(1)));
+        // Both starts are stale, even though the smaller plan still fits.
+        for stale in [&other, &whole] {
+            let error = commit(&mut area, stale).unwrap_err();
+            assert_eq!(error, DeviceError::StalePlan);
+            assert_eq!(
+                device_error_line(error).as_str(),
+                "BISMUTH KERNEL DEVICE ERROR: the device area has advanced since the mapping was planned"
+            );
+            assert_eq!((area.next, &area.mapped), (recorded.0, &recorded.1));
+        }
         // Its pages were recorded since, though its addresses are free.
         let moved = Planned {
             virtual_start: area.next,
@@ -1793,6 +1809,7 @@ mod tests {
             DeviceError::InMap(0),
             DeviceError::Mapped(0),
             DeviceError::RecordFull(0),
+            DeviceError::StalePlan,
             DeviceError::NoRoom(0),
             DeviceError::TablesFull(0),
             DeviceError::NoFrame,
