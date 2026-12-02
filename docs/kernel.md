@@ -3203,21 +3203,20 @@ the panic handler's included, and most are printed in a dozen pieces or
 so: the text, a number, more text. The writer sends each piece to the
 serial port, then hands the same piece to `mirror::text`, the one place
 text reaches the screen. The mirror collects the pieces in a buffer of
-512 bytes (`screen::Line`) and draws nothing until the line's newline has
+512 bytes (`screen::Line`). For a line that fits, it draws nothing until the newline has
 come, and so has been sent to the port: a line is all on the serial port
 before any of it is drawn. Drawing each piece as it came, as this
 branch first did, let a fault in the console code, or a non-maskable
 interrupt that arrived while it drew, end the kernel in the middle of a
-line, whose rest never reached the port. The kernel's longest line under
-QEMU is the `SCREEN` line, 152 bytes with the 5 GiB boot's figures; its
-line type holds up to 256 bytes, and 512 leaves room for those with
-their numbers at their widest. A line longer than the buffer
-is drawn in parts as the buffer fills, whole characters only, so for such
-a line the guarantee holds only for the parts drawn: a fault while one is
-drawn could still cut the line on the port. Text that does not end in a
-newline is never drawn, only sent to the port: every line the kernel
-prints today ends in one, and nothing checks that a future last line
-does.
+line, whose rest never reached the port. In the ordinary 5 GiB QEMU
+boot, the longest line measured was the 152-byte `SCREEN` line. Its
+line type holds up to 256 bytes, and 512 leaves room for its numbers
+at their widest. The `screen-scroll` test prints a 545-character line.
+Such a line is drawn in parts as the buffer fills, whole characters
+only. A fault while one part is drawn could still cut the line on the
+port. The last buffered part waits for the newline before it is drawn.
+Every line the kernel prints today ends in one, and nothing checks
+that a future last line does.
 
 The line and the console live in one static behind a flag that is
 *taken*, never waited for: a writer takes it with an atomic swap, and if
@@ -3358,8 +3357,9 @@ acceleration, with the debug kernel the boot test runs:
   writes only the cells whose character changed ("The grid"). Measured in
   copies of the kernel before and after the change (not committed), each
   printing 50 short lines to fill the screen and then timing, with the
-  time-stamp counter, the forty lines of `screen::scroll_line`, which
-  take 48 rows and so 48 scrolls, each with the drawing of its new line;
+  time-stamp counter, the forty lines of `screen::scroll_line` used
+  then. Every fifth line was 200 characters long. The forty lines took
+  48 rows and so 48 scrolls, each with the drawing of its new line;
   three boots each, alternating, with the debug kernel the boot test
   runs: 58.6 to 60.3 billion ticks before (1.22 to 1.26 billion a row,
   about 0.28 s at the development machine's 4.4 GHz, if QEMU's counter
