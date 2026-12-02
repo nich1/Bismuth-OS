@@ -1366,6 +1366,10 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
             // less `n`. `n` may also be a name recorded before, on an
             // earlier line or earlier on this one.
             let (name, plus, minus) = match name.split_once(['+', '-']) {
+                // A complete captured name, such as proof-frame, is a reference itself.
+                Some(_) if found.iter().chain(named.iter()).any(|(key, _)| key == name) => {
+                    (name, 0, 0)
+                }
                 Some((short, n)) => {
                     // This line's first, then the latest of earlier lines'.
                     let known = found
@@ -6364,6 +6368,41 @@ LEFT u=42
         }
         // An unknown name matches nothing.
         assert!(!super::line_matches("MEMORY u=[=u]", "MEMORY u=42"));
+    }
+
+    #[test]
+    fn an_exact_captured_name_takes_precedence_over_arithmetic() {
+        let capture = "FRAME n=[proof-frame:0..=99] proof=[proof:0..=99] delta=[frame:0..=99] end";
+        // The first line fails after the captures. Its 88 must not be available.
+        let serial =
+            "BISMUTH BOOT OK\nFRAME n=88 proof=7 delta=3 wrong\nFRAME n=42 proof=8 delta=3 end";
+        for (reference, echoed, passes) in [
+            ("proof-frame", 42, true),
+            ("proof-frame", 5, false),
+            ("proof-frame", 88, false),
+            ("unknown-key", 42, false),
+            ("proof-3", 5, true),
+            ("proof+frame", 11, true),
+        ] {
+            let mut scenario = Scenario::new("named", None, capture.to_string(), 65);
+            scenario.lines.push(format!("ECHO n=[={reference}]"));
+            let output = format!("{serial}\nECHO n={echoed}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(65), &output).is_none(),
+                passes,
+                "{reference} echoed as {echoed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_plus_can_be_referenced_on_the_same_line() {
+        let expected = "FRAME n=[step+1:0..=99] step=[step:0..=99] echo=[=step+1]";
+        let scenario = Scenario::new("named", None, expected.to_string(), 65);
+        for (echo, passes) in [(42, true), (9, false)] {
+            let output = format!("BISMUTH BOOT OK\nFRAME n=42 step=8 echo={echo}\n");
+            assert_eq!(boot_failure(&scenario, Some(65), &output).is_none(), passes);
+        }
     }
 
     #[test]
