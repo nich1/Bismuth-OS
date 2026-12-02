@@ -2020,6 +2020,7 @@ impl FaultLine {
             let value = field
                 .strip_prefix(name)
                 .and_then(|field| field.strip_prefix("=0x"))
+                .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .and_then(|digits| u64::from_str_radix(digits, 16).ok());
             match (value, range) {
                 (None, _) => return Some(format!("{field:?} is not {name}=0x<hexadecimal>")),
@@ -6770,6 +6771,31 @@ LEFT u=42
             0xffff80000fe45000,
         ] {
             assert!(check(wrong).is_some(), "accepted wrong hole {wrong:#x}");
+        }
+    }
+
+    #[test]
+    fn fault_addresses_require_hexadecimal_digits_after_the_prefix() {
+        let fault = FaultLine {
+            start: "BISMUTH KERNEL FAULT vector=14 #PF error=0x3".to_string(),
+            rip: Some(0x1000..0x2000),
+            rsp: 0x8000..0x9000,
+            cr2: Some(0x3000..0x4000),
+            proof_frame: false,
+        };
+        let good = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x1AbC rsp=0x8Ff0 cr2=0x3aB1";
+        let named = Vec::new();
+        assert_eq!(fault.mismatch(good, &named), None);
+        for digits in ["1AbC", "8Ff0", "3aB1"] {
+            for bad in [
+                format!("+{digits}"),
+                format!("-{digits}"),
+                String::new(),
+                format!("{digits}g"),
+            ] {
+                let line = good.replace(digits, &bad);
+                assert!(fault.mismatch(&line, &named).is_some(), "accepted {line}");
+            }
         }
     }
 
