@@ -723,8 +723,6 @@ struct Machine {
     memory: &'static str,
     /// The range the usable pages must fall in.
     usable: (u64, u64),
-    /// Usable pages below 1 MiB in this firmware configuration.
-    held: u64,
     /// The map of physical memory's reach in MiB, its 2 MiB pages and its
     /// tables, exactly.
     reach: u64,
@@ -748,7 +746,6 @@ struct Machine {
 const SMALL: Machine = Machine {
     memory: "256M",
     usable: (40000, 60000),
-    held: 160,
     reach: 256,
     blocks: 128,
     tables: 2,
@@ -765,7 +762,6 @@ const SMALL: Machine = Machine {
 const LARGE: Machine = Machine {
     memory: "5G",
     usable: (1_200_000, 1_310_720),
-    held: 160,
     reach: 7168,
     blocks: 2560,
     tables: 6,
@@ -828,12 +824,14 @@ fn frames_line(machine: &Machine) -> String {
     let (least, _) = machine.usable;
     let most = machine.reach * 256;
     let (fewest, block) = machine.block;
-    let held = machine.held;
+    // All these fixtures have usable low memory. Its exact size depends
+    // on the firmware, but at most one MiB of pages can be held back.
+    let max_held = 0x10_0000 / place::PAGE_SIZE;
     format!(
-        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held={held} \
-         usable=[=usable-{held}] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
+        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held=[held:1..={max_held}] \
+         usable=[=usable-held] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
          bitmap=[hex>=100000]",
-        least - held - block
+        least - max_held - block
     )
 }
 
@@ -2598,8 +2596,7 @@ fn processors_scenario(kernel: &[u8]) -> Result<Scenario> {
             started("processors", kernel, KERNEL_MARKER, KERNEL_SUCCESS_EXIT)?,
             2,
         ),
-        // The firmware keeps one low page for starting the second processor.
-        &Machine { held: 159, ..SMALL },
+        &SMALL,
     );
     scenario.processors = Some("2,maxcpus=4");
     Ok(scenario)
@@ -4968,12 +4965,12 @@ mod tests {
                  ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
                  read=[=acpi_tables] skipped=0 stack=[1..=24576]"
             );
-            // The boot stage's usable pages less the 160 held back below
+            // The boot stage's usable pages less the count held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
             assert_eq!(
                 scenario.lines[14],
-                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=160 \
-                 usable=[=usable-160] free=[free:39834..=65536] in-use=[inuse:3..=6] \
+                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:1..=256] \
+                 usable=[=usable-held] free=[free:39738..=65536] in-use=[inuse:3..=6] \
                  bitmap=[hex>=100000]"
             );
             // Then the switch, one frame, and the device mapping, three,
@@ -5072,8 +5069,8 @@ mod tests {
         );
         assert_eq!(
             large.lines[14],
-            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=160 \
-             usable=[=usable-160] free=[free:1199726..=1835008] in-use=[inuse:74..=114] \
+            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:1..=256] \
+             usable=[=usable-held] free=[free:1199630..=1835008] in-use=[inuse:74..=114] \
              bitmap=[hex>=100000]"
         );
         for at in [
@@ -5082,7 +5079,7 @@ mod tests {
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
-        // Two processors: the count and the low-memory holdback differ.
+        // Two processors: only the expected processor count changes.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
         assert_eq!(processors.lines.len(), 33);
@@ -5091,7 +5088,7 @@ mod tests {
             all[0].lines[13].replacen("processors=1", "processors=2", 1)
         );
         assert_eq!(processors.lines[..13], all[0].lines[..13]);
-        assert_eq!(processors.lines[15..], all[0].lines[15..]);
+        assert_eq!(processors.lines[14..], all[0].lines[14..]);
         // Captured FIRMWARE LEFT and FRAMES lines from each configuration.
         for (scenario, left, frames) in [
             (
@@ -5108,6 +5105,22 @@ mod tests {
                 &large,
                 "descriptors=104 usable=1297558",
                 "covered=1834752 held=160 usable=1297398 free=1297285 in-use=113",
+            ),
+            // The hosted firmware leaves a different number of low pages usable.
+            (
+                &all[0],
+                "descriptors=130 usable=52866",
+                "covered=64887 held=159 usable=52707 free=52702 in-use=5",
+            ),
+            (
+                &processors,
+                "descriptors=124 usable=52808",
+                "covered=64839 held=158 usable=52650 free=52645 in-use=5",
+            ),
+            (
+                &large,
+                "descriptors=133 usable=1298046",
+                "covered=1834752 held=159 usable=1297887 free=1297774 in-use=113",
             ),
         ] {
             let lines = [scenario.lines[7].clone(), scenario.lines[14].clone()];
@@ -6107,6 +6120,23 @@ mod tests {
         };
         let passes = |frames: &str, leak: &str| seen(frames, space, device, leak);
         assert!(passes(frames, leak));
+        // Isolate the capacity check: keep a valid bitmap address and make
+        // every downstream count agree for each synthetic held count.
+        for (held, accepted) in [(0, false), (1, true), (256, true), (257, false)] {
+            let usable = 52607 - held;
+            let free = usable - 5;
+            let before = free - 4;
+            let during = before - 2048;
+            let frames = format!(
+                "BISMUTH KERNEL FRAMES covered=64838 held={held} usable={usable} free={free} \
+                 in-use=5 bitmap=0x0000000000100000"
+            );
+            let leak = format!(
+                "BISMUTH KERNEL LEAK TEST frames=2048 before={before} during={during} \
+                 after={before} in-use=9 recount={before}"
+            );
+            assert_eq!(passes(&frames, &leak), accepted, "{frames}");
+        }
         // If the tracker took all low memory, the counts could still agree
         // across every line, including the larger bitmap and its users.
         let no_holdback = "BISMUTH KERNEL FRAMES covered=65094 held=0 usable=52607 free=52601 \
