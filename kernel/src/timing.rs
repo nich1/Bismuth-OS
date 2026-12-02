@@ -2045,6 +2045,29 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_never_polls_past_its_turn_budget() {
+        let mut tally = Tally::new(Counter::Up64, 0);
+        let mut reads = 0;
+        let mut polls = 0;
+        let result = wait(
+            &mut tally,
+            1000,
+            7,
+            || {
+                reads += 1;
+                reads
+            },
+            || {
+                polls += 1;
+                (polls == 8).then_some(())
+            },
+            || {},
+        );
+        assert_eq!(result, Err(TimerError::SpinLimit(7)));
+        assert_eq!((reads, polls), (7, 7));
+    }
+
+    #[test]
     fn the_ticks_counted_are_those_the_waits_saw() {
         let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
         // Every read of the counter finds one more tick: a count read again
