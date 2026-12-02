@@ -910,7 +910,7 @@ under the boot test). No boot reaches that line; the second request's
 `None` is tested on the development machine, for the place and for the
 device area and the record of table frames through their own functions.
 Not for `ecam::kept`: its record holds the walk's mappings
-(`device::Registers`), and `ecam.rs` and `device.rs` are not compiled on
+(`device::Registers`), and `ecam.rs` is not compiled on
 the development machine, so no test there can ask it twice.
 
 **What they cost.** A static whose bytes are all zero goes into the
@@ -1174,6 +1174,20 @@ needs flushing: every entry written was not present, and the processor
 caches no translation from an entry that is not present (SDM vol. 3A
 ch. 4, "Invalidation of TLBs and Paging-Structure Caches", "Optional
 Invalidation").
+
+The host regression calls actual `device::map` with `OwnTables`, a real
+tracker and its frame tokens. Only two frames are available, at the
+physical map's reach; the root lies past them. Every table loan is refused
+before making a host pointer, returning scratch, so descent allocates two
+frames and then runs out before mapping even the first page. The public
+error must be `NotLent(root)`, ahead of the allocation failure. Both tokens
+stay kept, and the tracker's in-use and recount totals agree. An unaligned
+request reserves four whole pages: retries of each page, including the
+unattempted tail, must report `Mapped` without changing counts or the
+reservation, and the next disjoint plan starts after all four virtual
+pages. This tests failure retention, not preservation of a successfully
+mapped page prefix or real device access. `xtask` compiles `device.rs` for
+this test using the kernel physical module instead of its boot module.
 
 **What has been mapped.** The device area records the physical pages it
 has mapped (`space::DeviceArea`, a `space::Ranges`), so the same device
