@@ -53,7 +53,7 @@ fn image(file: Option<(usize, u16, &[u8])>) -> Vec<u8> {
     disk
 }
 
-pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
+pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 4]> {
     let case = |name: &'static str,
                 contents: fn() -> Vec<u8>,
                 line: &str,
@@ -62,16 +62,36 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
         let mut run = pci_scenarios(kernel)?.remove(0);
         run.name = name;
         let path = format!("{SCENARIO_DISKS}/{name}.img");
+        let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
         let drive = run
             .devices
-            .iter_mut()
-            .find(|d| d.starts_with("if=none,id=nv0,"))
+            .chunks_exact_mut(2)
+            .find(|pair| pair[1].starts_with("if=none,id=nv0,"))
             .ok_or("missing NVMe drive for file test")?;
-        *drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+        if name == "nvme-file-error" {
+            // Firmware also reads across sector 587. Keep the rule active for
+            // the kernel's single-sector read. The path is fixed ASCII.
+            drive[0] = "-blockdev".into();
+            drive[1] = format!(
+                r#"{{"driver":"blkdebug","node-name":"nv0","read-only":true,"image":{{"driver":"file","filename":"{path}","read-only":true}},"inject-error":[{{"event":"none","iotype":"read","sector":587,"once":false}}]}}"#
+            );
+            run.lines[left] = format!(
+                "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads={reads} kept=6; \
+                reset again in [reset:1..=7500000]us, bus mastering turned off: command=0x403"
+            );
+            run.lines.insert(
+                left + 1,
+                "BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 \
+                 wrote=1 enabled=0 ready=0 fatal=0 waited=[=reset]us \
+                 was-master=1 master=0 command=0x403"
+                    .into(),
+            );
+        } else {
+            drive[1] = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+            run.lines[left] = run.lines[left].replace("reads=11 ", &format!("reads={reads} "));
+        }
         run.image = Some(path);
         run.contents = Some(contents);
-        let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
-        run.lines[left] = run.lines[left].replace("reads=11 ", &format!("reads={reads} "));
         run.lines
             .insert(left, format!("BISMUTH KERNEL FILE {line}"));
         run.absent_prefixes = if line.starts_with("ERROR:") {
@@ -99,6 +119,12 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
             || image(None),
             "ERROR: HELLO.TXT not found",
             13,
+        )?,
+        case(
+            "nvme-file-error",
+            || image(Some((0, 5, b"Hello from Bismuth!"))),
+            "ERROR: test disk read failed",
+            15,
         )?,
     ])
 }

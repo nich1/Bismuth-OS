@@ -3535,6 +3535,15 @@ fn boot_scenarios(update: bool) -> Result<()> {
             scenario.machine,
             &scenario.devices,
         )?;
+        if scenario.name == "nvme-file-error" {
+            let path = scenario.image.as_ref().ok_or("missing error test disk")?;
+            let original = scenario.contents.ok_or("missing error test contents")?();
+            if fs::read(root().join(path)).map_err(|e| format!("could not check {path}: {e}"))?
+                != original
+            {
+                return Err(format!("read-only test disk changed: {path}"));
+            }
+        }
         let seconds = started.elapsed().as_secs_f32();
         let failure = boot_failure(&scenario, status, &serial)
             .or_else(|| picture.and_then(|picture| screen_failure(&scenario, &serial, picture)));
@@ -7280,6 +7289,49 @@ mod tests {
     }
 
     #[test]
+    fn file_image_error_requires_the_data_stage_and_a_second_reset() {
+        let cases = super::file_image::scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|r| r.name == "nvme-file-error")
+            .expect("mandatory file error boot");
+        assert_eq!(run.contents.unwrap()(), cases[0].contents.unwrap()());
+        assert_eq!(run.exit_code, 65);
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-file-error.img")
+        );
+        assert!(run.devices.windows(2).any(|pair| pair == ["-blockdev", r#"{"driver":"blkdebug","node-name":"nv0","read-only":true,"image":{"driver":"file","filename":"target/boot-scenarios/nvme-file-error.img","read-only":true},"inject-error":[{"event":"none","iotype":"read","sector":587,"once":false}]}"#]));
+        let left = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap();
+        assert!(
+            run.lines[left - 2].starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
+        );
+        let mut check = Scenario::new("error", None, run.lines[left - 1].clone(), 65);
+        check.lines = run.lines[left - 1..=left + 1].to_vec();
+        check.absent_prefixes = run.absent_prefixes;
+        let good = "BISMUTH KERNEL FILE ERROR: test disk read failed\n\
+                    BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=15 kept=6; reset again in 6us, bus mastering turned off: command=0x403\n\
+                    BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=6us was-master=1 master=0 command=0x403\n";
+        assert_eq!(crate::boot_failure(&check, Some(65), good), None);
+        for bad in [
+            good.replace("reads=15", "reads=14"),
+            good.replace("waited=6", "waited=7"),
+            good.replace("master=0", "master=1"),
+            good.replace("enabled=0", "enabled=1"),
+            good.replace("ready=0", "ready=1"),
+            good.split("BISMUTH KERNEL NVME RESET")
+                .next()
+                .unwrap()
+                .to_string(),
+            format!("{good}BISMUTH KERNEL FILE partition=1 name=HELLO.TXT\n"),
+        ] {
+            assert!(
+                crate::boot_failure(&check, Some(65), &bad).is_some(),
+                "{bad}"
+            );
+        }
+    }
+    #[test]
     fn nvme_file_images_bind_the_disk_and_serial_oracles() {
         let kernel = two_segment_kernel();
         let cases = super::file_image::scenarios(&kernel).unwrap();
@@ -7314,9 +7366,12 @@ mod tests {
             assert_eq!(run.exit_code, KERNEL_SUCCESS_EXIT);
             let path = format!("target/boot-scenarios/{name}.img");
             assert_eq!(run.image.as_ref(), Some(&path));
-            assert!(run.devices.contains(&format!(
-                "if=none,id=nv0,format=raw,readonly=on,file={path}"
-            )));
+            let drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+            assert!(
+                run.devices
+                    .windows(2)
+                    .any(|pair| pair == ["-drive", &drive])
+            );
             let disk = run.contents.unwrap()();
             assert_eq!(&disk[sector * 512..sector * 512 + text.len()], text);
             let left = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap();
