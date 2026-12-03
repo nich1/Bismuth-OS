@@ -4857,6 +4857,31 @@ mod tests {
     }
 
     #[test]
+    fn a_lean_kernel_with_loaded_section_names_ends_at_the_section_headers() {
+        let mut linked = linked_kernel_file();
+        // The first segment has room for the names after the program headers.
+        let names = 0x300;
+        linked[names..names + LINKED_NAMES.len()].copy_from_slice(LINKED_NAMES);
+        let names_header = get_u64(&linked, 40) as usize + 3 * 64;
+        set_u64(&mut linked, names_header + 24, names as u64);
+
+        let (full, lean) = split_kernel(&linked).expect("splits");
+        let full_elf = bismuth_elf::Elf::parse(&full).expect("full reads");
+        let lean_elf = bismuth_elf::Elf::parse(&lean).expect("lean reads");
+        assert_eq!(page_images(&full, &full_elf), page_images(&lean, &lean_elf));
+        assert_eq!(section_at(&lean, 3), (3, names as u64));
+        assert_eq!(&lean[names..names + LINKED_NAMES.len()], LINKED_NAMES);
+
+        // Five headers follow the note at 0x2010. Only the full file has
+        // the debug payload after those headers.
+        let end = 0x2010 + 5 * 64;
+        assert_eq!(section_at(&full, 2), (1, end as u64));
+        assert_eq!(&full[end..], &[0xDB; 0x31]);
+        assert_eq!(section_at(&lean, 2), (8, end as u64));
+        assert_eq!(lean.len(), end);
+    }
+
+    #[test]
     fn a_kernel_file_with_a_section_partly_loaded_is_refused() {
         let mut linked = linked_kernel_file();
         let header = get_u64(&linked, 40) as usize + 64 * 2;
