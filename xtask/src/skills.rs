@@ -14,7 +14,8 @@ const SKILLS: &str = ".claude/skills";
 /// - it starts with a front matter of `name: <folder>` and a
 ///   `description:`, between `---` lines;
 /// - it has at least one numbered step, written `<n>. **<what>.**` at the
-///   start of a line after indentation, numbered from 1 without a gap under each heading; a
+///   start of a line after indentation, with nonblank text between the bold markers on that line,
+///   numbered from 1 without a gap under each heading; a
 ///   line that starts `<n>. ` is a step, and one not written that way is
 ///   reported;
 /// - every step has a line that starts with `*Check:*`, after its
@@ -78,7 +79,10 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
         if digits > 0 && line[digits..].starts_with(". ") {
             close(&mut open, &mut problems);
             let number: usize = line[..digits].parse().unwrap_or(0);
-            if !line[digits..].starts_with(". **") {
+            let title = line[digits..]
+                .strip_prefix(". **")
+                .and_then(|rest| rest.split_once("**"));
+            if title.is_none_or(|(text, _)| text.trim().is_empty()) {
                 problems.push(format!(
                     "step {number} is not written `{number}. **<what>.**`"
                 ));
@@ -209,6 +213,41 @@ fn procedure(body: &str) -> String {
     format!(
         "---\nname: x\ndescription: Do x.\n---\n{body}\n## When a step fails\n\n| Situation | Do this |\n|---|---|\n| It fails | Stop |\n"
     )
+}
+
+#[test]
+fn step_titles_need_nonblank_text_and_a_closing_pair_on_the_step_line() {
+    for title in [
+        "**One.",
+        "**One.\n   continued**",
+        "****",
+        "** \t **",
+        "**** more **bold**",
+    ] {
+        let body = format!("   1. {title}\n   *Check:* done.");
+        assert_eq!(
+            shape_problems("x", &procedure(&body)),
+            ["step 1 is not written `1. **<what>.**`"],
+            "{title:?}"
+        );
+    }
+    // A malformed title still counts as a step and needs its own check.
+    assert_eq!(
+        shape_problems("x", &procedure("3. **Open\n4. **Next**\n*Check:* done.")),
+        [
+            "step 3 is not written `3. **<what>.**`",
+            "step 3 comes where step 1 should",
+            "step 3 has no `*Check:*` line",
+        ]
+    );
+}
+
+#[test]
+fn step_titles_allow_prose_and_varied_punctuation_outside_fences() {
+    let body = "1. **One:** Do this **first**.\n*Check:* done.\n\
+                ~~~text\n2. **Open\n~~~\n\
+                \t2. **Next**\n*Check:* done.";
+    assert_eq!(shape_problems("x", &procedure(body)), Vec::<String>::new());
 }
 
 #[test]
