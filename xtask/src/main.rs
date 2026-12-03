@@ -3422,12 +3422,10 @@ fn screen_failure(scenario: &Scenario, serial: &str, picture: Result<Vec<u8>>) -
         .map(|reason| format!("the screen is not the kernel's lines: {reason}"))
 }
 
-/// The kernel's text `text`, from its first line on, as its screen shows
-/// it: what it printed before its `SCREEN` line kept and replayed as the
-/// kernel keeps and replays it (`screen::Early`: the first
-/// [`kernel_screen::EARLY_BYTES`] bytes, whole characters only, and a
-/// newline if that cut a line), then the rest as printed. Without a
-/// `SCREEN` line, the text as printed.
+/// The kernel's text as the screen shows it. Before the `SCREEN` line,
+/// the kernel offers each completed line or full line-buffer chunk to its
+/// early buffer. It replays the whole characters that fit, ending a cut
+/// row with a newline. From the screen line on, it draws what is printed.
 fn as_drawn(text: &str) -> String {
     let at = if text.starts_with(SCREEN_LINE) {
         Some(0)
@@ -3438,7 +3436,8 @@ fn as_drawn(text: &str) -> String {
         return text.to_string();
     };
     let mut early = kernel_screen::Early::new();
-    early.push(&text[..at]);
+    let mut line = kernel_screen::Line::new();
+    line.push(&text[..at], &mut |piece| early.push(piece));
     let mut drawn = String::new();
     early.replay(&mut |piece| drawn.push_str(piece));
     drawn.push_str(&text[at..]);
@@ -6405,6 +6404,33 @@ mod tests {
         // No screen line, as without a display: drawn nowhere, kept as is.
         let none = "BISMUTH KERNEL TABLES OK\nBISMUTH KERNEL OK\n";
         assert_eq!(as_drawn(none), none);
+    }
+
+    #[test]
+    fn early_replay_uses_the_room_left_after_a_character_does_not_fit() {
+        use super::{
+            as_drawn,
+            kernel_screen::{EARLY_BYTES, LINE_BYTES},
+        };
+        let prefix = format!("{}\n", "a".repeat(EARLY_BYTES - 3));
+        let screen = "BISMUTH KERNEL SCREEN width=1280\n";
+        // Two bytes remain. The emoji does not fit, but the next line does.
+        assert_eq!(
+            as_drawn(&format!("{prefix}\u{1f600}\nX\n{screen}")),
+            format!("{prefix}X\n{screen}")
+        );
+        // A full line-buffer chunk also hands its bytes over before the
+        // newline. The same two bytes are available for the next chunk.
+        let chunk = format!("\u{1f600}{}", "b".repeat(LINE_BYTES - 4));
+        assert_eq!(
+            as_drawn(&format!("{prefix}{chunk}X\n{screen}")),
+            format!("{prefix}X\n{screen}")
+        );
+        // Two ASCII bytes fill the buffer; replay then ends the cut row.
+        assert_eq!(
+            as_drawn(&format!("{prefix}AB\nX\n{screen}")),
+            format!("{prefix}AB\n{screen}")
+        );
     }
 
     #[test]
