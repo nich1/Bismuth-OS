@@ -505,12 +505,13 @@ its own segment, task state segment and interrupt tables
 address, makes the window into bytes (`kernel/src/handoff.rs`) and reads
 the structure with the `handoff` library's reader. If either fails it
 prints `BISMUTH KERNEL HANDOFF ERROR:` and what is wrong (for example
-`the marker is wrong`) and stops the same way; otherwise it prints
-`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`: the
-number of regions, the reader's sum of usable pages, and the sum of the
-pages of the kernel's own kind. A structure of version 1.0, which has no
-physical map, is refused with `BISMUTH KERNEL HANDOFF ERROR: version 1.0
-has no physical map`. Then it checks the map of physical memory from its
+`the marker is wrong`) and stops the same way. After reading the structure,
+the kernel looks for the physical map. Version 1.0 has none, so the kernel
+prints `BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map`
+and stops. With valid map fields it prints
+`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`, giving
+the number of regions, the reader's sum of usable pages, and the sum of the
+pages of the kernel's own kind. Then it checks the map of physical memory from its
 own side (`docs/kernel.md`, "The map of physical memory"). The rest of
 the list it does not check: a broken mapping or a missing `NXE` makes it
 fault instead, and the boot stage's own checks come first.
@@ -845,8 +846,9 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
    target/boot-damaged-madt-copy), one with `damage-hpet` (kept in
    target/boot-damaged-hpet), one with `unreadable-tables` (kept in
-   target/boot-unreadable-tables), one more
-   kernel file for each of the kernel's `fault-*` features, which
+   target/boot-unreadable-tables), and one with `legacy-handoff`, which
+   writes a version 1.0 hand-off (kept in target/boot-legacy). It builds
+   one more kernel file for each of the kernel's `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses, its NVMe line and its screen line are printed, on the kernel's own address
    table,
@@ -909,7 +911,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are fifty-three scenarios: the forty-one rows of the table below,
+There are fifty-four scenarios: the forty-two rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -1063,6 +1065,7 @@ frames, in use one more for the walk's.
 | The real kernel file, on a processor without no-execute pages (QEMU's `-cpu qemu64,-nx`) | The `FILE OK` and `COPIED` lines, then `BISMUTH KERNEL MAP ERROR: the processor cannot mark pages no-execute` | 35 |
 | The kernel file built to panic once it has read the hand-off | Started up to the `MEMORY` line, then `BISMUTH KERNEL PANIC`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to damage the hand-off structure's marker | Started up to the `JUMP` line and the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the marker is wrong`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, with the `legacy-handoff` boot stage writing a version 1.0 header and its real regions | Through `BISMUTH KERNEL TABLES OK`, then `BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map`, before memory, map proof, ACPI or frame reporting, without a fault or kernel success line | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base off 2 MiB | Started up to the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
@@ -1114,7 +1117,7 @@ machine, a 256 MiB boot to the kernel's end took 3.2 s, the same boot
 without a display device 2.6 s, and the 5 GiB one 5.4 s. They were not
 timed on the code host's machines.
 
-The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
+The `qemu-exit`, `legacy-handoff`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
 `unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
 `damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,

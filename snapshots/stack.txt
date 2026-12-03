@@ -41,6 +41,7 @@ scenario frames-no-room: PHYSICAL MAP, ACPI
 scenario hpet-refused: all
 scenario kernel-panic: none
 scenario large-memory: all
+scenario legacy-handoff: none
 scenario linked-low: none
 scenario listed-table-skipped: all
 scenario long-segment: all
