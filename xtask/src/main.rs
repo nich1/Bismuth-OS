@@ -1573,16 +1573,26 @@ fn set_u64(file: &mut [u8], at: usize, value: u64) {
     file[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(test)]
+thread_local! {
+    // One call consumes both private paths, even when a read fails.
+    static KERNEL_CHECK_PATHS: std::cell::Cell<Option<(PathBuf, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Runs the ELF reader on the kernel file [`build`] produced, and checks
 /// that the full kernel file it left next to the build loads the same pages.
 fn check_kernel() -> Result<()> {
     let read = |path: PathBuf| {
         fs::read(&path).map_err(|error| format!("could not read {}: {error}", path.display()))
     };
-    let lean = read(kernel_image())?;
+    let (lean_path, full_path) = (kernel_image(), full_kernel(&root()));
+    #[cfg(test)]
+    let (lean_path, full_path) = KERNEL_CHECK_PATHS.take().unwrap_or((lean_path, full_path));
+    let lean = read(lean_path)?;
     print!("kernel file check passed: {}", describe_kernel(&lean)?);
     // The build that put the lean file on the disk left the full one here.
-    let full = read(full_kernel(&root()))?;
+    let full = read(full_path)?;
     let parse = |bytes| {
         bismuth_elf::Elf::parse(bytes)
             .map_err(|error| format!("the ELF reader rejected the kernel: {error:?}"))
@@ -5016,6 +5026,62 @@ mod tests {
         let header = get_u64(file, 40) as usize + 64 * index;
         let kind = u32::from_le_bytes(file[header + 4..header + 8].try_into().expect("four"));
         (kind, get_u64(file, header + 24))
+    }
+
+    #[test]
+    fn kernel_rule_compares_both_files_and_reports_a_missing_full_file() {
+        use super::{KERNEL_CHECK_PATHS, check_kernel};
+        use std::fs;
+
+        struct Files(PathBuf);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("lean"));
+                let _ = fs::remove_file(self.0.join("full"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bismuth-kernel-rule-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let files = Files(dir);
+        let lean_path = files.0.join("lean");
+        let full_path = files.0.join("full");
+        let check = || {
+            KERNEL_CHECK_PATHS.set(Some((lean_path.clone(), full_path.clone())));
+            check_kernel()
+        };
+
+        let (mut full, lean) = split_kernel(&linked_kernel_file()).unwrap();
+        assert_ne!(full.len(), lean.len());
+        fs::write(&lean_path, &lean).unwrap();
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(check(), Ok(()));
+
+        // Change one byte of the loaded .text section, leaving both ELF
+        // layouts intact. A parse or placement error would prove nothing.
+        full[0x1000] ^= 1;
+        describe_kernel(&full).expect("the changed full file is still valid");
+        let images = |bytes: &[u8]| page_images(bytes, &bismuth_elf::Elf::parse(bytes).unwrap());
+        assert_ne!(images(&full), images(&lean));
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(
+            check(),
+            Err("the lean kernel file loads other pages than the full one".into())
+        );
+
+        fs::remove_file(&full_path).unwrap();
+        let error = check().unwrap_err();
+        assert!(
+            error.starts_with(&format!("could not read {}: ", full_path.display())),
+            "{error}"
+        );
     }
 
     #[test]

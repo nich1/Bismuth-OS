@@ -700,6 +700,13 @@ values in a mismatch, a missing file and a failed measurement. It uses
 the real file reader and comparison. Only the full check builds the image
 and compares its measured report with the repository snapshot.
 
+The kernel file rule also has a host test. It calls `check_kernel()` with
+two private paths supplied once per call on the test thread. The real
+reader and page comparison accept the distinct full and lean fixtures.
+Changing a loaded byte in the still-valid full file must report different
+pages. Removing the full file must name its path in the read error.
+This test exercises neither the build nor the choice of production paths.
+
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
 --stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
