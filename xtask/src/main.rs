@@ -3185,22 +3185,12 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     Ok(vec![devices, bridge, host])
 }
 
-/// The kernel file built with its `nvme-stale-frames` feature, `stale`, on
-/// `pci-devices`'s machine: before the NVMe driver takes its three frames,
-/// the kernel fills the frames the tracker hands out next with a completion
-/// entry repeated (phase tag 1, the first command's identifiers, and
-/// `0xA5` bytes besides: `kernel/src/dma.rs`, `STALE`) and gives them back,
-/// so the driver takes those. The lines are `pci-devices`'s, with
-/// `BISMUTH KERNEL NVME STALE frames=3` before the bring-up's: a lend that
-/// clears the frames and reads them back zero changes nothing else. One
-/// that did not clear them is refused by its read-back, so the `ENABLE`
-/// line becomes an error line, and this scenario and `pci-devices` fail.
-/// With the read-back gone too, nothing here fails: QEMU writes the
-/// Identify's data and its completion into slot 0 before the kernel's first
-/// poll, so the line is right, while slots 1 to 255 keep the stale
-/// entries, and the next command's completion slot would already read as
-/// complete. The read-back is what makes a missing clearing visible
-/// (`docs/kernel.md`, "Reaching a device", "Memory the controller writes").
+/// The ordinary PCI disk boot, with stale completion entries written to
+/// each batch of three frames before the driver takes it. Keep the admin
+/// marker before ENABLE. Before the controller learns the I/O addresses,
+/// the fixture checks each returned frame independently of the lender,
+/// then reports how many it dirtied and how many read back entirely zero.
+/// The driver prints the namespace only after the disk step returns.
 fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
     let mut scenario = pci_scenarios(stale)?.remove(0);
     scenario.name = "nvme-stale-frames";
@@ -3215,6 +3205,11 @@ fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
     scenario
         .lines
         .insert(enable, "BISMUTH KERNEL NVME STALE frames=3".to_string());
+    let namespace = line_starting(&scenario, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    scenario.lines.insert(
+        namespace,
+        "BISMUTH KERNEL NVME STALE IO filled=3 zero=3".to_string(),
+    );
     Ok(scenario)
 }
 
@@ -7101,7 +7096,7 @@ mod tests {
             )
         );
         assert_eq!(stale.devices.len(), devices.devices.len());
-        // The same lines, and the stale line just before the bring-up's.
+        // Only the two fixture lines differ from the ordinary boot.
         let at = stale
             .lines
             .iter()
@@ -7110,6 +7105,13 @@ mod tests {
         assert!(stale.lines[at + 1].starts_with("BISMUTH KERNEL NVME ENABLE "));
         let mut without = stale.lines.clone();
         without.remove(at);
+        let io = without
+            .iter()
+            .position(|line| line == "BISMUTH KERNEL NVME STALE IO filled=3 zero=3")
+            .expect("the I/O frame check");
+        assert!(without[io - 1].starts_with("BISMUTH KERNEL NVME IDENTIFY "));
+        assert!(without[io + 1].starts_with("BISMUTH KERNEL NVME NAMESPACE "));
+        without.remove(io);
         assert_eq!(without, devices.lines);
         assert_eq!(stale.exit_code, devices.exit_code);
     }
