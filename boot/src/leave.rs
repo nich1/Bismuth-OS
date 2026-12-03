@@ -396,14 +396,21 @@ mod tests {
     }
 
     #[test]
+    fn a_map_that_exactly_fills_the_buffer_ends_boot_services() {
+        let (result, made) = run(script(&[read(SUCCESS, CAPACITY, 19)], &[SUCCESS]));
+        assert_eq!(result, Ok(map(CAPACITY)));
+        assert_eq!(made, calls(&[Call::Exit(19)]));
+    }
+
+    #[test]
     fn a_stale_key_reads_the_map_again_into_the_same_buffer() {
-        let maps = [read(SUCCESS, NEEDED, 7), read(SUCCESS, NEEDED + STRIDE, 8)];
+        let maps = [read(SUCCESS, NEEDED, 7), read(SUCCESS, NEEDED + STRIDE, 91)];
         let (result, made) = run(script(&maps, &[INVALID_PARAMETER, SUCCESS]));
         // The map as read the second time.
         assert_eq!(result, Ok(map(NEEDED + STRIDE)));
         assert_eq!(
             made,
-            calls(&[Call::Exit(7), Call::Map { buffer: true }, Call::Exit(8)])
+            calls(&[Call::Exit(7), Call::Map { buffer: true }, Call::Exit(91)])
         );
     }
 
@@ -560,6 +567,21 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn extended_descriptors_need_their_whole_stated_stride() {
+        let stride = 64;
+        let mut map = marked(stride, 7, 0x10_0000, 2, 0);
+        map.extend(marked(stride, 4, 0x20_0000, 3, 0));
+        // The third record has all its known fields, but lacks its last byte.
+        map.extend(marked(stride - 1, 7, 0x30_0000, 5, 0));
+
+        let records: Vec<_> = descriptors(&map, stride)
+            .map(|d| (d.firmware_type, d.start, d.pages))
+            .collect();
+        assert_eq!(records, [(7, 0x10_0000, 2), (4, 0x20_0000, 3)]);
+        assert_eq!(count(&map, stride, |kind| kind == 7), (2, 2));
     }
 
     #[test]

@@ -246,24 +246,28 @@ fn map(
     .map_err(Refused::Device)?;
     let taken = tables.taken;
     let planned = *registers.planned();
-    let expected = screen::table_frames(space::DEVICE_BASE, planned.virtual_start, planned.length);
+    let expected = screen::table_frames(
+        space::DEVICE_BASE,
+        planned.virtual_start(),
+        planned.length(),
+    );
     if taken != expected {
         return Err(Refused::Screen(ScreenError::Frames { taken, expected }));
     }
     // SAFETY: only for `translate_caching` from `root`, the top-level table
     // in CR3, whose tables are the kernel's and the boot stage's, in
-    // memory the map covers.
-    let mut reader = unsafe { crate::physical::Tables::new(physical) };
-    let last = planned.length - bismuth_handoff::PAGE_SIZE;
-    let tables_spanned = (0..planned.length).step_by(bismuth_paging::LARGE_PAGE_SIZE as usize);
+    // memory the map covers; the regions are the kernel's copy.
+    let mut reader = unsafe { crate::physical::Tables::new(physical, memory.regions.regions()) };
+    let last = planned.length() - bismuth_handoff::PAGE_SIZE;
+    let tables_spanned = (0..planned.length()).step_by(bismuth_paging::LARGE_PAGE_SIZE as usize);
     for offset in tables_spanned.chain([last]) {
         // The first page of each 2 MiB of the area the mapping reaches.
         let offset = offset.min(last);
         let found =
-            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start + offset);
+            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start() + offset);
         if reader.outside.is_some() {
             return Err(Refused::Device(DeviceError::NotAsMapped(
-                planned.virtual_start + offset,
+                planned.virtual_start() + offset,
             )));
         }
         space::check_mapped(&planned, offset, found).map_err(Refused::Device)?;

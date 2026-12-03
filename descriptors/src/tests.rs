@@ -372,17 +372,21 @@ fn tss_refuses_a_stack_for_ring_3() {
 #[test]
 fn tss_refuses_a_non_canonical_stack() {
     let mut tss = Tss::new();
+    tss.set_privilege_stack(KERNEL, 0x1000).unwrap();
+    tss.set_interrupt_stack(stack(1), 0x2000).unwrap();
+    let installed = tss.clone();
     for top in NON_CANONICAL {
         assert_eq!(
             tss.set_privilege_stack(KERNEL, top),
             Err(Error::NonCanonical)
         );
+        assert_eq!(tss, installed);
         assert_eq!(
             tss.set_interrupt_stack(stack(1), top),
             Err(Error::NonCanonical)
         );
+        assert_eq!(tss, installed);
     }
-    assert_eq!(tss, Tss::new());
 }
 
 #[test]

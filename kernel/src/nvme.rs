@@ -2507,7 +2507,7 @@ mod tests {
             ),
             (
                 Err(ResetError::Read(DeviceError::Register(0x1C))),
-                Err(ConfigError::Access(DeviceError::Register(0x4))),
+                Err(ConfigError::Read(DeviceError::Register(0x4))),
                 "a register may not be read: the register may not be read at 0x1c; \
                  turning bus mastering off: the register may not be read at 0x4",
             ),

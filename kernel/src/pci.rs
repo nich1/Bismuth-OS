@@ -100,6 +100,8 @@ pub enum Skip {
     OutsideParent { limit: u8 },
     /// A bridge naming as its secondary bus one an earlier bridge named.
     BusTwice,
+    /// A bridge whose inclusive bus range overlaps an accepted sibling.
+    SiblingOverlap,
     /// The reader refused the function's address registers.
     Bars(ReaderError),
 }
@@ -337,6 +339,8 @@ fn walk_entry<S: Space>(
         }
         walked.buses += 1;
         walked.frames += mapped.frames;
+        // Reservations belong to this parent bus, across all its functions.
+        let mut siblings = [0u64; 4];
         for device in 0..32 {
             let at = Location {
                 segment,
@@ -350,14 +354,14 @@ fn walk_entry<S: Space>(
             // Functions 1 to 7 only when function 0 says the device has
             // them (PCI Local Bus Specification, "Header Type").
             let multi = header(&first).is_some_and(|h| h.multi_function());
-            found_function(entry, &first, &mut reached, walked, found);
+            found_function(entry, &first, &mut reached, &mut siblings, walked, found);
             if !multi {
                 continue;
             }
             for function in 1..8 {
                 let at = Location { function, ..at };
                 if let Some(next) = read_function(space, at)? {
-                    found_function(entry, &next, &mut reached, walked, found);
+                    found_function(entry, &next, &mut reached, &mut siblings, walked, found);
                 }
             }
         }
@@ -401,13 +405,14 @@ fn found_function(
     entry: &bismuth_pci::Allocation,
     function: &Function,
     reached: &mut Reached,
+    siblings: &mut [u64; 4],
     walked: &mut Walked,
     found: &mut impl FnMut(Event<'_>),
 ) {
     let Some(header) = header(function) else {
         return;
     };
-    match follow(entry, function.at, &header, reached) {
+    match follow(entry, function.at, &header, reached, siblings) {
         Some(skip) => {
             found(Event::Skipped(function, skip));
             walked.skipped += 1;
@@ -437,6 +442,7 @@ fn follow(
     at: Location,
     header: &Header<'_>,
     reached: &mut Reached,
+    siblings: &mut [u64; 4],
 ) -> Option<Skip> {
     // Checked here, so the line has nothing left to refuse; a layout the
     // reader does not know has no registers to print.
@@ -462,6 +468,16 @@ fn follow(
     }
     if reached.has(secondary) {
         return Some(Skip::BusTwice);
+    }
+    // Secondary through subordinate is inclusive (Intel Core i7 LGA2011
+    // Datasheet Volume 2, 3.2.4.13-14). Keeping the first accepted sibling
+    // is our traversal policy; it does not change hardware routing.
+    if (secondary..=subordinate).any(|bus| siblings[usize::from(bus / 64)] & (1 << (bus % 64)) != 0)
+    {
+        return Some(Skip::SiblingOverlap);
+    }
+    for bus in secondary..=subordinate {
+        siblings[usize::from(bus / 64)] |= 1 << (bus % 64);
     }
     reached.add(secondary, subordinate);
     None
@@ -586,6 +602,7 @@ pub fn skipped_line(function: &Function, skip: Skip) -> Line {
             push_digits(&mut line, limit.into(), 2)
         }
         Skip::BusTwice => line.push("an earlier bridge named its secondary bus"),
+        Skip::SiblingOverlap => line.push("the bridge's buses overlap an earlier sibling's"),
         Skip::Bars(ReaderError::WideBarInLastSlot { index }) => line
             .push("a 64-bit address register in its last slot, ")
             .push_decimal(index as u64),
@@ -1207,6 +1224,99 @@ mod tests {
     }
 
     #[test]
+    fn sibling_ranges_keep_the_first_and_allow_only_disjoint_later_bridges() {
+        // Partial overlap, containment, shared endpoints, adjacency, and
+        // every bitmap word boundary including the final bus.
+        for (a, b, overlaps) in [
+            ((2, 5), (4, 7), true),
+            ((2, 8), (4, 6), true),
+            ((2, 4), (4, 6), true),
+            ((2, 4), (5, 7), false),
+            ((63, 64), (64, 65), true),
+            ((127, 128), (128, 129), true),
+            ((191, 192), (192, 193), true),
+            ((253, 255), (255, 255), true),
+            ((254, 254), (255, 255), false),
+        ] {
+            for (first, second) in [(a, b), (b, a)] {
+                for multi in [false, true] {
+                    let mut first_header = bridge(0, first.0, first.1);
+                    if multi {
+                        first_header[0x0E] |= 0x80;
+                    }
+                    let later = if multi { (0, 0, 7) } else { (0, 31, 0) };
+                    let headers = [
+                        ((0, 0, 0), first_header),
+                        (later, bridge(0, second.0, second.1)),
+                        ((first.0, 0, 0), device(0xAAAA, 1)),
+                        ((second.0, 0, 0), device(0xBBBB, 2)),
+                    ];
+                    let mut fake = Fake::new(BASE, &headers);
+                    let (walked, lines) = walk_lines(&one_entry(), &mut fake);
+                    let mut expected = vec![0, first.0];
+                    if !overlaps {
+                        expected.push(second.0);
+                    }
+                    expected.sort();
+                    assert_eq!(fake.mapped, expected, "{first:?} {second:?} multi={multi}");
+                    assert_eq!(walked.map(|w| w.skipped), Ok(u64::from(overlaps)));
+                    assert_eq!(
+                        lines[1]
+                            .ends_with(" skipped: the bridge's buses overlap an earlier sibling's"),
+                        overlaps
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_reservations_are_local_and_rejected_ranges_reserve_nothing() {
+        let headers = [
+            ((0, 0, 0), bridge(0, 1, 10)),
+            // These are siblings inside the accepted parent. The rejected
+            // 4..8 must neither map 4 nor reserve 7..8 against the next.
+            ((1, 0, 0), bridge(1, 2, 6)),
+            ((1, 1, 0), bridge(1, 4, 8)),
+            ((1, 2, 0), bridge(1, 7, 8)),
+            // Rejected before the overlap check: outside the parent.
+            ((1, 3, 0), bridge(1, 9, 11)),
+            ((1, 4, 0), bridge(1, 9, 10)),
+            // Children reuse their parent's reserved buses.
+            ((7, 0, 0), bridge(7, 8, 8)),
+            ((2, 0, 0), bridge(2, 3, 6)),
+        ];
+        let mut fake = Fake::new(BASE, &headers);
+        let (walked, lines) = walk_lines(&one_entry(), &mut fake);
+        assert_eq!(fake.mapped, [0, 1, 2, 3, 7, 8, 9]);
+        assert_eq!(walked.map(|w| (w.functions, w.skipped)), Ok((6, 2)));
+        assert!(lines[2].ends_with(" skipped: the bridge's buses overlap an earlier sibling's"));
+        assert!(
+            lines[4].ends_with(" skipped: the bridge's buses reach past its parent's last, 0a")
+        );
+    }
+
+    #[test]
+    fn duplicate_secondary_and_bad_registers_reserve_no_extra_buses() {
+        let mut bad = bridge(0, 9, 12);
+        // A 64-bit address register in the bridge's last slot is refused.
+        bad[0x14] = 4;
+        let headers = [
+            ((0, 0, 0), bridge(0, 2, 4)),
+            ((0, 1, 0), bridge(0, 2, 8)),
+            ((0, 2, 0), bridge(0, 5, 8)),
+            ((0, 3, 0), bad),
+            ((0, 4, 0), bridge(0, 9, 12)),
+        ];
+        let mut fake = Fake::new(BASE, &headers);
+        let (walked, lines) = walk_lines(&one_entry(), &mut fake);
+        assert_eq!(fake.mapped, [0, 2, 5, 9]);
+        assert_eq!(walked.map(|w| (w.functions, w.skipped)), Ok((3, 2)));
+        assert!(lines[1].ends_with(" skipped: an earlier bridge named its secondary bus"));
+        assert!(lines[3].ends_with(" skipped: a 64-bit address register in its last slot, 1"));
+    }
+
+    #[test]
     fn a_bus_two_bridges_name_is_walked_through_the_first_only() {
         let headers = [
             ((0, 0, 0), bridge(0, 1, 1)),
@@ -1633,6 +1743,7 @@ mod tests {
                         Skip::NotBehind,
                         Skip::OutsideParent { limit: 0xFF },
                         Skip::BusTwice,
+                        Skip::SiblingOverlap,
                     ],
                 };
                 for skip in skips {

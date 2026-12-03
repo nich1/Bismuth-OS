@@ -55,14 +55,18 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
-There are fifty-three scenarios: the forty-one rows of the table in
+The `top-page` scenario puts one byte of zero-filled memory on the last
+page of the address range. The ELF reader accepts the file, then the
+placement check refuses the last segment for using that page.
+
+There are fifty-five scenarios: the forty-three rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
 figures are not `snapshots/stack.txt`'s ("Stack figures", below). They
 are a good boot, kernel files that are
 missing, empty, damaged or cannot be placed, a processor without
-no-execute pages, a kernel that panics, a damaged hand-off structure, a
+no-execute pages, a kernel that panics, a version 1.0 hand-off refused for lacking a physical map, a damaged hand-off structure, a
 hand-off structure with damaged physical map fields, one whose map base
 is moved to where nothing is mapped (the kernel's first read through it
 faults), a good boot with 5 GiB, memory above 4 GiB, a good boot with two
@@ -83,11 +87,11 @@ behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
 three whose screen the test captures and compares (a good boot, one
-that prints enough to scroll, and a fault, below), five where the
+that prints enough to scroll, and a fault, below), six where the
 kernel cannot read the ACPI
 tables (no root pointer; one at 2 GiB, past the reach with 256 MiB and in
 a block the map leaves out with 5 GiB; one in the legacy hole at 640 KiB;
-a MADT with one bit flipped), a kernel that finds no usable range
+one at 4 KiB in mapped usable RAM; a MADT with one bit flipped), a kernel that finds no usable range
 large enough for its frame tracker's bitmap, a machine without an HPET
 (the timer is measured against the interval timer), one without an HPET
 or an interval timer, a kernel whose timer never fires, and the
@@ -155,6 +159,13 @@ tested", lists them with their lines, and `docs/kernel.md` describes the
 fault scenarios and the ACPI tables. Without hardware acceleration a 256 MiB boot that reaches the kernel's end takes about 3.5 s (the `timer-masked` one about 5.5 s, its wait for a tick being 2 s)
 on the development machine and a 5 GiB one about 6 s; the code host's
 machines have not been timed.
+
+These firmware fixtures have usable pages below 1 MiB. The `FRAMES`
+line must report at least one page held back and at most 256, the number
+of 4 KiB pages in 1 MiB. The checker subtracts that count from the
+firmware's usable-page total and requires the bitmap address to be at
+least 1 MiB. The serial lines give no independent count of usable low
+pages, so a partial holdback with consistent totals can pass.
 
 **What the expected lines depend on.** Most expected lines hold what
 the boot test controls: the kernel file, the memory, the processors and
@@ -248,8 +259,9 @@ kernel files are built with the `wait-at-end` feature, which makes the
 kernel halt at its last line instead of making QEMU exit, so that the
 screen stays as it was drawn: `screen`, a normal boot; `screen-scroll`,
 a normal boot whose kernel is built with `screen-scroll` too and prints
-forty lines more just before its last (`screen::scroll_line`, every
-fifth 200 characters long, so that it wraps), so that with the boot's
+forty lines more just before its last (`screen::scroll_line`, seven
+lines wrap at 200 characters and the fortieth is 545, crossing the
+512-byte line buffer), so that with the boot's
 own lines the 50 rows scroll many times; and `screen-fault`, the
 `fault-invalid-opcode` fault, whose `FAULT` line must be on the screen
 as well. QEMU runs with no window, as always; the test
@@ -348,6 +360,19 @@ Two steps of `cargo xtask check` look at the kernel file itself:
   repository in the system's temporary folder, and fails unless the
   linker's file, the full file and the lean file are the same bytes as the
   ones built here. It takes a few seconds.
+
+## DMA frame clearing on the host
+
+`cargo test --package xtask device_frame_lend_clears_every_byte_of_a_dirty_frame`
+runs the real `kernel/src/dma.rs` lender. The private fixture in
+`kernel/src/physical.rs` owns an aligned frame filled with nonzero bytes,
+allocates its token through the real tracker, and checks all 4096 settled
+bytes independently before any device writes. It detects removing both
+clear and read-back loops and narrowing both to leave stale tail bytes,
+which the `nvme-stale-frames` boot scenario alone does not detect. The
+fixture substitutes host backing for the proved physical map; it does not
+verify DMA ordering, hardware coherency, read-back failure on faulty
+memory, or every storage queue's use of the lender.
 
 ## Mutation testing
 
@@ -704,6 +729,18 @@ without this, QEMU outlives xtask when its guest has stopped printing:
 shown with a firmware that has nothing to start, and to be expected of a
 hung boot. A guest still printing ended QEMU by itself in every try, once
 its output had no reader.
+
+The boot-test entry has a separate subprocess regression in
+`xtask/src/check_tests.rs`. An ignored helper calls the real
+`test(false)` with a thread-local, test-only boot workload that registers
+a live waiting git child and then panics. It checks that the installed hook
+cleared the child before its fallback cleanup, and prints a completion
+marker only after that check. The parent bounds its wait and requires both
+success and the marker. Removing the installation call fails this test;
+fallback cleanup still stops the child. The parent installs no hooks and
+changes no environment variables. This covers the unwinding test executable
+and the test-entry installation, not production abort behavior, the check
+entry's installation, or boot's child-registration wiring.
 
 ## Rules
 

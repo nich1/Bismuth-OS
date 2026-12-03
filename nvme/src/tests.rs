@@ -725,6 +725,16 @@ fn number_of_queues_matches_hand_worked_entries() {
         completion: count(65535),
     };
     assert_eq!(most.encode().dwords()[1], 0xFFFE_FFFE);
+    // With one submission queue, the maximum completion count is still valid.
+    let mut entry = Command::new(0x09);
+    entry.set_dwords([0x07, 0xFFFE_0000, 0, 0, 0, 0]);
+    assert_eq!(
+        Admin::decode(&entry),
+        Some(Admin::SetNumberOfQueues {
+            submission: count(1),
+            completion: count(65535),
+        })
+    );
     // Granted 0x0003_0007: 8 submission queues and 4 completion queues.
     let granted = completion([0x0003_0007, 0, 0, 0]);
     assert_eq!(granted.granted_queues(), (8, 4));
@@ -868,6 +878,7 @@ fn other_admin_entries_are_not_read() {
     change(&queues, &|b| b[40] = 0x01);
     change(&queues, &|b| b[43] = 0x80);
     change(&queues, &|b| b[44..46].copy_from_slice(&[0xFF, 0xFF]));
+    change(&queues, &|b| b[46..48].copy_from_slice(&[0xFF, 0xFF]));
     for entry in cases {
         assert_eq!(Admin::decode(&entry), None, "{:x?}", entry.bytes());
     }
