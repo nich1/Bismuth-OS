@@ -814,7 +814,7 @@ impl<'a> Handoff<'a> {
     }
 
     /// The regions, sorted by address and not overlapping.
-    pub fn regions(&self) -> impl Iterator<Item = Region> + use<'a> {
+    pub fn regions(&self) -> impl Iterator<Item = Region> + Clone + use<'a> {
         self.table.iter().map(decode)
     }
 

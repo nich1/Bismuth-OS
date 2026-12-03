@@ -831,6 +831,20 @@ fn accepts_a_newer_minor_version_and_skips_what_it_added() {
     );
 }
 
+#[test]
+fn reads_regions_at_the_stated_byte_offset_of_a_future_header() {
+    // Version 1.7 adds one byte to the 104-byte header and three after the list.
+    let regions = [(0, 2, 1), (4 * PAGE, 1, 2)];
+    let mut bytes = encode_display(7, 105, 0, NO_DISPLAY, &regions);
+    bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+    let length = bytes.len() as u32;
+    put32(&mut bytes, 12, length);
+    assert_eq!(
+        read_back(&bytes),
+        [at(0, 2, Kind::Usable), at(4, 1, Kind::Kernel)]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The ACPI root pointer's field (version 1.2).
 
