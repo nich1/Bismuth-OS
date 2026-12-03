@@ -59,7 +59,19 @@ The `top-page` scenario puts one byte of zero-filled memory on the last
 page of the address range. The ELF reader accepts the file, then the
 placement check refuses the last segment for using that page.
 
-There are fifty-seven scenarios: the forty-five rows of the table in
+The three `nvme-test-file` boots read the second GPT partition of the
+synthetic 1 MiB disk. The host writes a controlled FAT12 volume at LBA
+576. Its root is at 583. The first boot reads `HELLO.TXT` from cluster 5
+(LBA 587). The next moves the entry from slot 0 to slot 3, after three
+deleted entries, and puts different, shorter text in cluster 19 (LBA
+601). The third has an empty directory. The test checks the messages in
+`docs/boot.md` and the number of reads. The first two add five reads to
+the GPT's eleven (volume header, directory, both FAT entries and data).
+The third stops after the directory. The host tests check absolute byte
+offsets without calling the kernel reader. The volume is attached
+read-only and the ordinary kernel has no file test enabled.
+
+There are sixty scenarios: the forty-eight rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -78,14 +90,14 @@ interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
 before reading the good one, one whose table of tables names nine tables
 the kernel may not read, of which it prints eight skip lines and then
-the count of the rest, six with devices added
+the count of the rest, nine with devices added
 to the machine (an
 NVMe and a USB controller, the NVMe controller's disk a partition table
 the test writes; the same with the frames the NVMe driver
 takes next filled first with a stale completion queue's entries, by the
 kernel's `nvme-stale-frames` feature; the same with the table's primary
 header damaged, so the kernel uses the backup, and with a blank disk,
-both read-only; a USB controller behind a bridge
+both read-only; the three read-only file tests above; a USB controller behind a bridge
 behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,

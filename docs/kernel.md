@@ -3360,6 +3360,47 @@ of 0xFFFFFF, though a disk of 2048 blocks could be given in CHS (the
 verifier's reading of UEFI, from memory); the firmware accepts it, and the
 kernel's reader does not look at the CHS fields.
 
+**One file from a test disk.** Only the `nvme-test-file` test kernel,
+which also enables `qemu-exit`, reads a file. The boot test supplies
+private, read-only images made by `xtask/src/file_image.rs`. This is a
+demonstration on controlled input. The partition ID is a selector, not
+authentication. It does not let the normal kernel parse arbitrary file
+systems, choose a native disk format or run anything it reads.
+
+After printing the GPT, the driver requires both copies to be sound and
+the namespace to use 512-byte blocks. It looks for exactly one partition
+with unique ID `F0E1D2C3-B4A5-4697-8879-6A5B4C3D2E1F`, blocks 576 through
+1535 inclusive, within the namespace. Two partitions share the data
+type, so the type alone would not pick the right one. The safe reader in
+`kernel/src/test_file.rs` asks for one sector at a time. It checks the
+partition-relative address before every request. The adapter in
+`kernel/src/storage.rs` sends one polled Read through the existing I/O
+pair, checks no command remains outstanding, then copies the sector by
+aligned volatile reads from the same data frame. The ordering assumption
+is the one for the GPT reads. A read failure takes the same reset and
+bus-master shutdown path. A refused file needs no reset.
+
+The layout follows the FAT specification, version 1.03, sections
+"Boot Sector and BPB", "FAT Data Structure" and "FAT Directory Structure".
+The volume has 960 sectors, one reserved, two three-sector FATs, one
+sector for 16 root entries and one sector per cluster. The reader looks
+for the exact short name `HELLO   TXT`, stops at the end of the directory,
+skips deleted entries and refuses a duplicate. It accepts only the
+fixture's archive attribute, a single data cluster and 1 to 64 printable
+ASCII bytes without a double quote. Both packed 12-bit FAT entries must
+agree on an end marker. No chain is followed. The reader checks the
+fields it relies on, not every byte or every other file's allocation.
+
+On `nvme-file` the kernel prints
+`BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text="Hello from Bismuth!"`.
+On `nvme-file-moved` it finds the entry in slot 3 instead of slot 0
+and reads `Moved on disk!` from cluster 19 instead of 5. These two
+boots add five reads to the eleven for the GPT: the boot sector, the
+root, one sector of each FAT and the file data. With no entry on
+`nvme-file-missing` it stops after the root and prints
+`BISMUTH KERNEL FILE ERROR: HELLO.TXT not found`. All six driver frames
+stay in use. No command writes the disk.
+
 **Where the rules come from, for the first read.** Checked against the
 NVM Express 1.4 text: the Identify command's single-page buffer, CNS
 00h and 02h and the 1.0/1.1 note (5.15.1, Figure 244); the active list's

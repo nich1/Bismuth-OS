@@ -1,0 +1,151 @@
+//! A fixed FAT12 volume on the host's synthetic data partition. Field
+//! offsets and 12-bit packing follow the Microsoft FAT specification,
+//! version 1.03, Boot Sector, FAT Data Structure and Directory Structure.
+
+use crate::{Result, SCENARIO_DISKS, Scenario, gpt_image, line_starting, pci_scenarios};
+
+/// One root sector after the reserved sector and two three-sector FATs.
+/// The two files use odd clusters, hence the high twelve bits at 3n/2.
+/// The kernel under test shares neither the writer nor its expected text.
+fn image(file: Option<(usize, u16, &[u8])>) -> Vec<u8> {
+    let mut disk = gpt_image::image();
+    let volume = &mut disk[576 * 512..1536 * 512];
+    let boot = &mut volume[..512];
+    boot[..11].copy_from_slice(b"\xeb\x3c\x90BISMUTH ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = 1; // sectors per cluster
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved
+    boot[16] = 2; // FATs
+    boot[17..19].copy_from_slice(&16u16.to_le_bytes()); // root entries
+    boot[19..21].copy_from_slice(&960u16.to_le_bytes());
+    boot[21] = 0xf8;
+    boot[22..24].copy_from_slice(&3u16.to_le_bytes());
+    boot[24..26].copy_from_slice(&32u16.to_le_bytes()); // sectors per track
+    boot[26..28].copy_from_slice(&64u16.to_le_bytes()); // heads
+    boot[28..32].copy_from_slice(&576u32.to_le_bytes()); // hidden sectors
+    boot[36] = 0x80;
+    boot[38] = 0x29;
+    boot[39..43].copy_from_slice(&0xb15a_0272u32.to_le_bytes());
+    boot[43..62].copy_from_slice(b"NO NAME    FAT12   ");
+    boot[510..].copy_from_slice(&[0x55, 0xaa]);
+
+    for sector in [1, 4] {
+        let fat = &mut volume[sector * 512..(sector + 3) * 512];
+        fat[..3].copy_from_slice(&[0xf8, 0xff, 0xff]);
+        if let Some((_, cluster, _)) = file {
+            let at = 3 * usize::from(cluster) / 2;
+            fat[at..at + 2].copy_from_slice(&[0xf0, 0xff]);
+        }
+    }
+    if let Some((slot, cluster, text)) = file {
+        let root = &mut volume[7 * 512..8 * 512];
+        for deleted in root[..slot * 32].chunks_exact_mut(32) {
+            deleted[0] = 0xe5;
+        }
+        let entry = &mut root[slot * 32..][..32];
+        entry[..11].copy_from_slice(b"HELLO   TXT");
+        entry[11] = 0x20;
+        entry[26..28].copy_from_slice(&cluster.to_le_bytes());
+        entry[28..32].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        let at = (8 + usize::from(cluster) - 2) * 512;
+        volume[at..at + text.len()].copy_from_slice(text);
+    }
+    disk
+}
+
+pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
+    let case = |name: &'static str,
+                contents: fn() -> Vec<u8>,
+                line: &str,
+                reads: u8|
+     -> Result<Scenario> {
+        let mut run = pci_scenarios(kernel)?.remove(0);
+        run.name = name;
+        let path = format!("{SCENARIO_DISKS}/{name}.img");
+        let drive = run
+            .devices
+            .iter_mut()
+            .find(|d| d.starts_with("if=none,id=nv0,"))
+            .ok_or("missing NVMe drive for file test")?;
+        *drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+        run.image = Some(path);
+        run.contents = Some(contents);
+        let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
+        run.lines[left] = run.lines[left].replace("reads=11 ", &format!("reads={reads} "));
+        run.lines
+            .insert(left, format!("BISMUTH KERNEL FILE {line}"));
+        run.absent_prefixes = if line.starts_with("ERROR:") {
+            &["BISMUTH KERNEL FILE partition="]
+        } else {
+            &["BISMUTH KERNEL FILE ERROR:"]
+        };
+        Ok(run)
+    };
+    Ok([
+        case(
+            "nvme-file",
+            || image(Some((0, 5, b"Hello from Bismuth!"))),
+            "partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"",
+            16,
+        )?,
+        case(
+            "nvme-file-moved",
+            || image(Some((3, 19, b"Moved on disk!"))),
+            "partition=1 name=HELLO.TXT bytes=14 text=\"Moved on disk!\"",
+            16,
+        )?,
+        case(
+            "nvme-file-missing",
+            || image(None),
+            "ERROR: HELLO.TXT not found",
+            13,
+        )?,
+    ])
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_image_layout_is_pinned_at_absolute_disk_offsets() {
+        let plain = crate::gpt_image::image();
+        for (slot, cluster, message, sector, packed) in [
+            (0, 5, &b"Hello from Bismuth!"[..], 587, 7),
+            (3, 19, &b"Moved on disk!"[..], 601, 28),
+        ] {
+            let disk = image(Some((slot, cluster, message)));
+            assert_eq!(&disk[..576 * 512], &plain[..576 * 512]);
+            assert_eq!(&disk[1536 * 512..], &plain[1536 * 512..]);
+            let start = 576 * 512;
+            assert_eq!(
+                &disk[start + 11..start + 36],
+                &[
+                    0, 2, 1, 1, 0, 2, 16, 0, 192, 3, 248, 3, 0, 32, 0, 64, 0, 64, 2, 0, 0, 0, 0, 0,
+                    0
+                ]
+            );
+            assert_eq!(&disk[start + 510..start + 512], &[0x55, 0xaa]);
+            for fat in [577 * 512, 580 * 512] {
+                assert_eq!(&disk[fat..fat + 3], &[0xf8, 0xff, 0xff]);
+                assert_eq!(&disk[fat + packed..fat + packed + 2], &[0xf0, 0xff]);
+            }
+            let root = &disk[583 * 512..584 * 512];
+            for earlier in root[..slot * 32].chunks_exact(32) {
+                assert_eq!(earlier[0], 0xe5);
+            }
+            let entry = &root[slot * 32..];
+            assert_eq!(&entry[..12], b"HELLO   TXT\x20");
+            assert_eq!(&entry[20..22], &[0, 0]);
+            assert_eq!(&entry[26..28], &cluster.to_le_bytes());
+            assert_eq!(&entry[28..32], &(message.len() as u32).to_le_bytes());
+            assert_eq!(entry[32], 0);
+            assert_eq!(&disk[sector * 512..sector * 512 + message.len()], message);
+        }
+        let missing = image(None);
+        assert_eq!(missing[583 * 512], 0);
+        assert_eq!(
+            &missing[576 * 512..577 * 512],
+            &image(Some((0, 5, b"Hello from Bismuth!")))[576 * 512..577 * 512]
+        );
+    }
+}

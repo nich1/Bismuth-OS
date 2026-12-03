@@ -79,6 +79,8 @@ frames-no-room = []
 # (`kernel/src/dma.rs`). Only the boot test turns this on, for a kernel file
 # of its own.
 nvme-stale-frames = []
+# Only the private QEMU FAT12 test disks. No normal kernel reads a file.
+nvme-test-file = ["qemu-exit"]
 # With `qemu-exit`: halt instead of making QEMU exit, once the kernel has
 # printed its last line (its normal end, an error or a fault), so the boot
 # test can capture the screen and then end QEMU itself. Only the boot test
