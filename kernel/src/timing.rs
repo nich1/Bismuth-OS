@@ -953,11 +953,13 @@ pub const ASKED_HZ: u64 = 100;
 pub const TICKS: u64 = 10;
 
 /// The periodic initial count for `asked` Hz on a timer that counts `rate`
-/// Hz: `rate / asked`, rounded to the nearest, from 1 to 2^32 - 1.
+/// Hz: `rate / asked`, rounded to the nearest with halves up, from 1 to
+/// 2^32 - 1. A zero request uses 1 Hz.
 pub fn periodic_count(rate: u64, asked: u64) -> Result<u32, TimerError> {
-    let count = Rate::hz(rate)
-        .and_then(|rate| rate.to_ticks(1_000_000_000 / asked.max(1), Rounding::Nearest))
-        .map_err(|_| TimerError::Rate(rate))?;
+    let asked = asked.max(1);
+    // Compare the remainder with half the divisor without doubling it.
+    // If the quotient is u64::MAX the divisor is 1 and the remainder is 0.
+    let count = rate / asked + u64::from(rate % asked >= asked.div_ceil(2));
     match u32::try_from(count) {
         Ok(count) if count > 0 => Ok(count),
         _ => Err(TimerError::Rate(rate)),
@@ -980,12 +982,12 @@ pub const LEAST_PERCENT: u64 = 70;
 /// exactly, and the least [`LEAST_PERCENT`] allows; refused if it does not
 /// fit in 64 bits.
 pub fn elapsed_bounds(ticks: u64, asked: u64) -> Result<(u64, u64), TimerError> {
-    let exact = ticks
-        .checked_mul(1_000_000_000)
-        .ok_or(TimerError::TickCount(ticks))?
-        / asked.max(1);
-    // At most `exact`, so neither step can overflow.
-    let least = exact / 100 * LEAST_PERCENT;
+    let exact = Rate::hz(asked.max(1))
+        .and_then(|rate| rate.to_nanoseconds(ticks, Rounding::Down))
+        .map_err(|_| TimerError::TickCount(ticks))?;
+    // Scale the whole hundreds and their remainder separately so the
+    // product fits even when `exact` is u64::MAX.
+    let least = exact / 100 * LEAST_PERCENT + exact % 100 * LEAST_PERCENT / 100;
     Ok((exact, least))
 }
 
@@ -2472,10 +2474,63 @@ mod tests {
 
     #[test]
     fn the_periodic_count_is_the_rate_over_the_rate_asked() {
+        // The requested period at 60 Hz is not a whole number of nanoseconds.
+        // The three rates straddle a half count (62,499,990 / 60).
+        assert_eq!(periodic_count(62_499_990, 60), Ok(1_041_667));
+        assert_eq!(periodic_count(62_499_989, 60), Ok(1_041_666));
+        assert_eq!(periodic_count(62_499_991, 60), Ok(1_041_667));
+        assert_eq!(periodic_count(62_499_990, 100), Ok(625_000));
+        // The two sides of half a count for the largest (odd) divisor.
+        assert_eq!(
+            periodic_count(u64::MAX / 2, u64::MAX),
+            Err(TimerError::Rate(u64::MAX / 2))
+        );
+        assert_eq!(periodic_count(u64::MAX / 2 + 1, u64::MAX), Ok(1));
+        assert_eq!(periodic_count(u64::MAX, u64::MAX), Ok(1));
+        assert_eq!(periodic_count(0, 100), Err(TimerError::Rate(0)));
+        assert_eq!(periodic_count(25, 0), Ok(25)); // A zero request means 1 Hz.
+        let last = u64::from(u32::MAX) * 2;
+        assert_eq!(periodic_count(last - 1, 2), Ok(u32::MAX));
+        assert_eq!(periodic_count(last, 2), Ok(u32::MAX));
+        assert_eq!(periodic_count(last + 1, 2), Err(TimerError::Rate(last + 1)));
         assert_eq!(periodic_count(62_500_000, 100), Ok(625_000));
         assert_eq!(periodic_count(1_000_000_150, 100), Ok(10_000_002));
         assert_eq!(periodic_count(49, 100), Err(TimerError::Rate(49)));
         assert_eq!(periodic_count(1 << 40, 100), Err(TimerError::Rate(1 << 40)));
+    }
+
+    #[test]
+    fn elapsed_bounds_keep_the_percentage_of_partial_hundreds() {
+        assert_eq!(elapsed_bounds(1, 20_000_000), Ok((50, 35)));
+        assert_eq!(elapsed_bounds(99, 1_000_000_000), Ok((99, 69)));
+        assert!(check_elapsed(1, 20_000_000, 34).is_err());
+        assert_eq!(check_elapsed(1, 20_000_000, 35), Ok(()));
+        // Floor fractional nanoseconds, then floor the percentage of that time.
+        assert_eq!(elapsed_bounds(1, 30_000_000), Ok((33, 23)));
+        assert_eq!(elapsed_bounds(1, 3), Ok((333_333_333, 233_333_333)));
+        assert_eq!(elapsed_bounds(0, 0), Ok((0, 0)));
+        assert_eq!(elapsed_bounds(1, 0), Ok((1_000_000_000, 700_000_000)));
+    }
+
+    #[test]
+    fn elapsed_bounds_refuse_only_an_overflowing_result() {
+        assert_eq!(
+            elapsed_bounds(u64::MAX, u64::MAX),
+            Ok((1_000_000_000, 700_000_000))
+        );
+        assert_eq!(
+            elapsed_bounds(u64::MAX, 1_000_000_000),
+            Ok((u64::MAX, 12_912_720_851_596_686_130))
+        );
+        let last = u64::MAX / 2;
+        assert_eq!(
+            elapsed_bounds(last, 500_000_000),
+            Ok((u64::MAX - 1, 12_912_720_851_596_686_129))
+        );
+        assert_eq!(
+            elapsed_bounds(last + 1, 500_000_000),
+            Err(TimerError::TickCount(last + 1))
+        );
     }
 
     #[test]
