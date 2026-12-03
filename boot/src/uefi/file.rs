@@ -359,3 +359,48 @@ fn open_volume(file_system: NonNull<SimpleFileSystem>) -> Result<File, Failure> 
         .map(File)
         .ok_or(Failure::NoInterface(Step::OpenVolume))
 }
+
+#[cfg(test)]
+#[test]
+fn finding_the_file_size_reports_a_failed_rewind() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Set(u64),
+        Get,
+    }
+    std::thread_local! {
+        static CALLS: std::cell::RefCell<Vec<Call>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const DEVICE_ERROR: Status = (1 << (usize::BITS - 1)) | 7;
+
+    extern "efiapi" fn set(_: *mut Protocol, position: u64) -> Status {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Set(position)));
+        if position == 0 { DEVICE_ERROR } else { SUCCESS }
+    }
+
+    /// # Safety
+    /// The caller must provide a writable, aligned u64 at position.
+    unsafe extern "efiapi" fn get(_: *mut Protocol, position: *mut u64) -> Status {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Get));
+        // SAFETY: File::size passes its local position by mutable reference.
+        unsafe { position.write(23) };
+        SUCCESS
+    }
+
+    let mut protocol = Protocol {
+        revision: 0,
+        open: None,
+        close: None,
+        _delete: 0,
+        read: None,
+        _write: 0,
+        get_position: Some(get),
+        set_position: Some(set),
+    };
+    let file = File(NonNull::from(&mut protocol));
+    assert_eq!(
+        file.size(),
+        Err(Failure::Firmware(Step::Size, DEVICE_ERROR))
+    );
+    assert_eq!(CALLS.take(), [Call::Set(u64::MAX), Call::Get, Call::Set(0)]);
+}
