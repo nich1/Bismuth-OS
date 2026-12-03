@@ -1059,7 +1059,7 @@ frames, in use one more for the walk's.
 | A file whose signature is damaged | `BISMUTH KERNEL FILE ERROR: ELF reader: BadSignature` | 35 |
 | A file cut off in the middle of the segment table | `BISMUTH KERNEL FILE ERROR: ELF reader: ProgramHeadersOutsideFile` | 35 |
 | The kernel moved to a low address | `BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000` | 35 |
-| The second segment moved onto the first one's page | `BISMUTH KERNEL PLACE ERROR: segments 0 and 1 share a page` | 35 |
+| A nonempty loadable segment's header copied over another loadable header, so both describe the same pages | `BISMUTH KERNEL PLACE ERROR: segments 0 and 1 share a page` for the linked kernel, with the participating loadable segment numbers in file order | 35 |
 | The last segment grown to 64 MiB | `BISMUTH KERNEL PLACE ERROR: ... pages, more than the limit of 16384` | 35 |
 | The last segment grown by two pages the file does not fill | Started, with the pages and sum the test lays out from this file, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | The entry point moved to the start of the read-only segment | `BISMUTH KERNEL PLACE ERROR: entry point not in an executable segment` | 35 |
