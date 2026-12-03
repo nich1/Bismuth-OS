@@ -1703,11 +1703,26 @@ fn snapshot(update: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    // A single call takes both inputs before it can return or unwind.
+    static SNAPSHOT_INPUTS: std::cell::Cell<Option<(Result<String>, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn snapshot_inputs() -> Result<(String, PathBuf)> {
+    #[cfg(test)]
+    if let Some((report, path)) = SNAPSHOT_INPUTS.take() {
+        return Ok((report?, path));
+    }
+    Ok((footprint_report()?, root().join(footprint::STORED)))
+}
+
 /// Fails, showing the difference, if the footprint report does not match the
 /// stored one.
 fn check_snapshot() -> Result<()> {
-    let report = footprint_report()?;
-    let stored = fs::read_to_string(root().join(footprint::STORED)).map_err(|error| {
+    let (report, path) = snapshot_inputs()?;
+    let stored = fs::read_to_string(path).map_err(|error| {
         format!(
             "could not read {}: {error}. Run `cargo xtask snapshot --update` to create it",
             footprint::STORED
@@ -4517,6 +4532,58 @@ mod tests {
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn footprint_rule_checks_the_report_and_propagates_input_errors() {
+        use super::{SNAPSHOT_INPUTS, check_snapshot};
+        use std::fs;
+
+        struct Stored(PathBuf);
+        impl Drop for Stored {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bismuth-footprint-rule-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::File::create_new(&path).unwrap();
+        let stored = Stored(path);
+        fs::write(&stored.0, "kernel file bytes: 100\r\n").unwrap();
+
+        let check = |report| {
+            SNAPSHOT_INPUTS.set(Some((report, stored.0.clone())));
+            check_snapshot()
+        };
+        assert_eq!(check(Ok("kernel file bytes: 100\n".into())), Ok(()));
+        let changed = check(Ok("kernel file bytes: 101\n".into())).unwrap_err();
+        assert!(
+            changed.starts_with(
+                "the footprint differs from snapshots/footprint.txt (- stored, + now):\n\
+                 - kernel file bytes: 100\n+ kernel file bytes: 101\n"
+            ),
+            "{changed}"
+        );
+        fs::remove_file(&stored.0).unwrap();
+        let missing = check(Ok("kernel file bytes: 100\n".into())).unwrap_err();
+        assert!(
+            missing.starts_with("could not read snapshots/footprint.txt:"),
+            "{missing}"
+        );
+        assert!(
+            missing.ends_with("Run `cargo xtask snapshot --update` to create it"),
+            "{missing}"
+        );
+        assert_eq!(
+            check(Err("measurement failed".into())),
+            Err("measurement failed".into())
+        );
+    }
 
     fn missing() -> Scenario {
         Scenario::error("missing", None, "file not found")

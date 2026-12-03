@@ -693,6 +693,13 @@ the actual rule bodies, command-line command selection, or the external
 programs those steps would start. The initial probe cannot prevent a fault
 that bypasses the replacement selectively after the probe.
 
+A separate host test calls `check_snapshot()` itself. Each call takes a
+report result and a private file path from that test thread. It checks
+matching reports with different line endings, the stored and current
+values in a mismatch, a missing file and a failed measurement. It uses
+the real file reader and comparison. Only the full check builds the image
+and compares its measured report with the repository snapshot.
+
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
 --stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
