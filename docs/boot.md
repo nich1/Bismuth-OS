@@ -787,9 +787,11 @@ address range: its first byte goes at `0xFFFF_FFFF_8000_0000`. Its ELF file
 is a *fixed-address executable*, so loading it needs no fixing up of
 addresses. The settings that do this are in `.cargo/config.toml`. The kernel
 has one loadable segment per kind of permission: one read-only, one read and
-execute (the code), and one read and write for data it changes (today
-only eight bytes, brought in by the Rust core library). Each segment starts on a page
-of its own, so each can be given its own permissions.
+execute (the code), and one read and write for data it changes. The boot
+stage copies the writable segment's initial values from the file and leaves
+the rest of the segment zeroed. The kernel uses some of that memory for its
+interrupt table and emergency stacks. Each segment starts on a page of its
+own, so each can be given its own permissions.
 
 **The reader** is the `elf` library (`bismuth-elf`). Given the bytes of a
 file, it checks the header and the segment table and returns the entry point
@@ -955,12 +957,16 @@ otherwise, from 1 to 64 tables listed, every one read (six, five without
 the HPET), and from 1 to 24576 bytes of stack used by the reading
 (`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
-in-use=... bitmap=...` with from the fewest usable pages to every page
-below the reach covered, from 0 to 256 pages held back below 1 MiB, as
-usable exactly the `FIRMWARE LEFT` line's usable pages less those held
-back, the free pages named, from 3 to 6 pages in use (74 to 114 with
-5 GiB: what the copy of the regions and the bitmap can take) and the
-block at any address, then `BISMUTH KERNEL ADDRESS SPACE root=...
+in-use=... bitmap=...`. The covered count ranges from the fewest usable
+pages to every page below the reach. The kernel holds back all usable
+pages below 1 MiB. The test accepts 1 to 256 held pages. A MiB holds
+256 pages of 4 KiB each. The serial output gives no independent count
+of usable pages below 1 MiB, so a partial holdback can pass if the
+reported totals agree. The usable count must equal the `FIRMWARE LEFT`
+line's usable pages less those held back. The test records the free pages
+and expects 3 to 6 pages in use (74 to 114 with 5 GiB) for the region
+copy and bitmap. That block must start at or above 1 MiB.
+Then `BISMUTH KERNEL ADDRESS SPACE root=...
 dropped=... checked=35 frames=1` with the kernel's own top-level table at
 any address and from 1 to 256 of the boot stage's lower-half entries
 dropped (2 seen; the exact count depends on the firmware build) and none
@@ -1080,7 +1086,7 @@ frames, in use one more for the walk's.
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line, no line for the display adapter (`0000:00:01.0`) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line, no line for the display adapter (`0000:00:01.0`, which `-vga none` leaves out; `ramfb` is not a PCI device) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library's reading console renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
-| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth 200 characters long, so that it wraps) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
+| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth wraps, seven at 200 characters and the fortieth at 545 so it crosses the 512-byte line buffer) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, and the screen a page sooner (`at=0xffff808000102000`, no HPET page before it, the same two table frames), then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's HPET table, `hpet-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum` (QEMU's XSDT lists it third), the ACPI line with one table fewer read and `skipped=1`; then, after the `IOAPIC` line, `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails its checksum`, and from there the lines of the machine without an HPET above: the interval timer's `CLOCK` and `TIMER` lines and the screen a page sooner, though QEMU's HPET is there, since the kernel maps no HPET it refused; then `BISMUTH KERNEL OK` | 65 |
