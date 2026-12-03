@@ -379,7 +379,8 @@ runs the real `kernel/src/dma.rs` lender. The private fixture in
 allocates its token through the real tracker, and checks all 4096 settled
 bytes independently before any device writes. It detects removing both
 clear and read-back loops and narrowing both to leave stale tail bytes,
-which the `nvme-stale-frames` boot scenario alone does not detect. The
+even without a boot. The `nvme-stale-frames` boot independently checks
+the three I/O frames before the controller gets their addresses. The
 fixture substitutes host backing for the proved physical map; it does not
 verify DMA ordering, hardware coherency, read-back failure on faulty
 memory, or every storage queue's use of the lender.
@@ -678,9 +679,12 @@ run. A bounded subprocess test calls actual `check()` with a thread-local,
 test-only replacement for its runnable steps: a successful step followed by
 a controlled missing-QEMU boot step. It checks the real environment read,
 forwarding, output and exit status for absent, empty and `0` values (exit
-3), and `1`, `false`, `00` and ` 0` (exit 1). Only the child's environment
-and panic hook change; installed QEMU is untouched. This does not test real
-QEMU discovery or boot child registration.
+3), and `1`, `false`, `00` and ` 0` (exit 1). Before calling `check()`, the child
+calls the real QEMU lookup from the rule table. It must return the exact
+`BISMUTH_QEMU` path supplied to the child, including spaces, even though
+it cannot exist under the test executable. Only the child's environment
+and panic hook change. This test does not start QEMU, exercise fallback
+discovery or check boot child registration.
 
 A separate subprocess calls actual `check()` with its real plan. At the
 entry to `runnable`, a replacement used only by this test thread records
