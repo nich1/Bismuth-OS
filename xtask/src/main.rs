@@ -4558,6 +4558,15 @@ fn find_firmware() -> Result<Firmware> {
 /// The feature map: what exists, where it lives and how to exercise it.
 const MAP_FILE: &str = "docs/map.md";
 
+#[cfg(test)]
+type MapInputs = (PathBuf, Result<Vec<String>>);
+
+#[cfg(test)]
+thread_local! {
+    // Consume both inputs together, even if reading the map fails.
+    static MAP_INPUTS: std::cell::Cell<Option<MapInputs>> = const { std::cell::Cell::new(None) };
+}
+
 /// Fails if the feature map names a file or folder that does not exist, or
 /// does not name a file that [`map_rows`] says needs a row, and otherwise
 /// returns how many paths it names.
@@ -4565,10 +4574,18 @@ const MAP_FILE: &str = "docs/map.md";
 /// A map that points at things that have moved misleads whoever reads it, so
 /// this keeps it from going stale without anyone noticing.
 fn check_map() -> Result<usize> {
+    #[cfg(not(test))]
     let root = root();
+    #[cfg(test)]
+    let (root, listing) = MAP_INPUTS
+        .take()
+        .map_or_else(|| (root(), None), |(root, files)| (root, Some(files)));
     let text = fs::read_to_string(root.join(MAP_FILE))
         .map_err(|error| format!("could not read {MAP_FILE}: {error}"))?;
-    let files = map_rows::repository_files(&root)?;
+    let list = || map_rows::repository_files(&root);
+    #[cfg(test)]
+    let list = || listing.unwrap_or_else(list);
+    let files = list()?;
     map_problems(&text, |path| root.join(path).exists(), &files)
 }
 
