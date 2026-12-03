@@ -2121,17 +2121,15 @@ fn a_copy_that_stops_building_unchanged_stops_the_run() {
 
 // The lock.
 
-/// A process id that no process has now: that of a program that ran and
-/// ended.
-fn ended_process() -> u32 {
-    let mut child = std::process::Command::new(std::env::current_exe().expect("this program"))
+/// A short-lived child. After waiting, the caller keeps it alive so its
+/// Windows process handle prevents PID reuse during the lookup.
+fn short_lived_child() -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().expect("this program"))
         .args(["--exact", "no-such-test"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("started");
-    child.wait().expect("ended");
-    child.id()
+        .expect("started")
 }
 
 /// This test program's file name.
@@ -2220,7 +2218,9 @@ fn a_lock_left_by_a_killed_run_is_taken_over_and_its_test_program_stopped() {
     }
     let child = child.expect("the helper started its child");
     stops.0.push(child);
-    let dead = ended_process();
+    let mut ended = short_lived_child();
+    ended.wait().expect("ended");
+    let dead = ended.id();
     std::fs::write(
         &path,
         format!(
@@ -2294,7 +2294,9 @@ fn a_running_program_is_matched_by_its_name() {
         .expect("can tell")
         .expect("this process runs");
     assert!(process::same_program(&this_file_name(), &me), "{me}");
-    assert_eq!(process::running(ended_process()), Ok(None));
+    let mut ended = short_lived_child();
+    ended.wait().expect("ended");
+    assert_eq!(process::running(ended.id()), Ok(None));
 }
 
 #[test]
