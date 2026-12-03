@@ -3535,7 +3535,10 @@ fn boot_scenarios(update: bool) -> Result<()> {
             scenario.machine,
             &scenario.devices,
         )?;
-        if scenario.name == "nvme-file-error" {
+        if matches!(
+            scenario.name,
+            "nvme-file-error" | "nvme-file-bad-primary" | "nvme-file-bad-backup"
+        ) {
             let path = scenario.image.as_ref().ok_or("missing error test disk")?;
             let original = scenario.contents.ok_or("missing error test contents")?();
             if fs::read(root().join(path)).map_err(|e| format!("could not check {path}: {e}"))?
@@ -7284,6 +7287,66 @@ mod tests {
             assert_eq!(
                 scenario.image.as_deref(),
                 Some(format!("target/boot-scenarios/{}.img", scenario.name).as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn file_image_requires_two_good_gpt_headers_before_reading_the_volume() {
+        let runs = super::file_image::scenarios(&two_segment_kernel()).unwrap();
+        let sound = runs.iter().find(|r| r.name == "nvme-file").unwrap();
+        let good = sound.contents.unwrap()();
+        let table = super::line_starting(sound, "BISMUTH KERNEL GPT ").unwrap();
+        for (name, byte, copy, health) in [
+            (
+                "nvme-file-bad-primary",
+                528,
+                "backup",
+                "primary=header-checksum backup=ok",
+            ),
+            (
+                "nvme-file-bad-backup",
+                1_048_080,
+                "primary",
+                "primary=ok backup=header-checksum",
+            ),
+        ] {
+            let run = runs
+                .iter()
+                .find(|r| r.name == name)
+                .expect("damaged header boot");
+            let mut expected = good.clone();
+            expected[byte] ^= 1;
+            assert!(
+                run.contents.unwrap()() == expected,
+                "{name} changed other disk bytes"
+            );
+            let path = format!("target/boot-scenarios/{name}.img");
+            assert_eq!(run.image.as_ref(), Some(&path));
+            let drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+            assert!(run.devices.windows(2).any(|p| p == ["-drive", &drive]));
+            assert_eq!(run.exit_code, KERNEL_SUCCESS_EXIT);
+            assert_eq!(
+                run.lines[table],
+                format!(
+                    "BISMUTH KERNEL GPT 0000:00:05.0 copy={copy} mbr=protective disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 {health}"
+                )
+            );
+            assert_eq!(
+                run.lines[table + 1..table + 4],
+                sound.lines[table + 1..table + 4]
+            );
+            assert_eq!(
+                run.lines[table + 4],
+                "BISMUTH KERNEL FILE ERROR: unsupported test volume"
+            );
+            assert_eq!(
+                run.lines[table + 5],
+                "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=7 kept=6; left enabled with its admin queues and I/O queue pair 1, nothing outstanding"
+            );
+            assert!(
+                run.absent_prefixes
+                    .contains(&"BISMUTH KERNEL FILE partition=")
             );
         }
     }
