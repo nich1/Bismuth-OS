@@ -121,6 +121,8 @@ fn continues_word(c: char) -> bool {
 
 /// Splits Rust source into tokens, dropping whitespace and comments.
 fn tokens(source: &str) -> Result<Vec<Token>> {
+    // Rust Reference, Input format: remove one initial byte order mark.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let chars: Vec<char> = source.chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let mut out = Vec::new();
@@ -159,7 +161,9 @@ fn tokens(source: &str) -> Result<Vec<Token>> {
                     }
                 }
             }
-        } else if is_ident_char(c) {
+        } else if continues_word(c) && !c.is_whitespace() {
+            // A name can start with a non-alphanumeric symbol such as U+2118.
+            // Approximate starts too, but leave non-Rust spaces as punctuation.
             let start = i;
             i += 1;
             while at(i).is_some_and(continues_word) {
@@ -521,6 +525,65 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_one_initial_byte_order_mark_is_removed() {
+        for prefix in ["", "\u{feff}"] {
+            assert_eq!(counts(&format!("{prefix}unsafe fn witness() {{}}")), (0, 1));
+        }
+        // Scanner controls, not valid Rust separators. A second or later
+        // mark stays part of the scanner's approximate word.
+        for prefix in ["\u{feff}\u{feff}", " \u{feff}"] {
+            assert_eq!(
+                tokens(&format!("{prefix}unsafe")).unwrap(),
+                [Token::Ident("\u{feff}unsafe".into())]
+            );
+        }
+        assert_eq!(counts("let s = \"\u{feff}unsafe fn hidden() {}\";"), (0, 0));
+    }
+
+    #[test]
+    fn non_alphabetic_name_starts_do_not_expose_an_unsafe_suffix() {
+        for name in ["\u{2118}unsafe", "\u{212e}unsafe", "\u{2118}\u{301}unsafe"] {
+            let program =
+                format!("#![forbid(unsafe_code)]\nfn {name}() {{}}\nfn main() {{ {name}(); }}");
+            assert_eq!(
+                count_unsafe(&program).unwrap(),
+                UnsafeCounts::default(),
+                "{name:?}"
+            );
+            let words = tokens(&program).unwrap();
+            assert_eq!(
+                words.iter().filter(|t| is_word(t, name)).count(),
+                2,
+                "{name:?}"
+            );
+
+            let with_attribute =
+                format!("fn {name}() {{}} #[unsafe(no_mangle)] fn real() {{ {name}(); }}");
+            assert_eq!(
+                count_unsafe(&with_attribute).unwrap(),
+                UnsafeCounts {
+                    attributes: 1,
+                    ..UnsafeCounts::default()
+                },
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symbol_name_does_not_hide_the_next_unsafe_keyword() {
+        let source = "fn \u{212e}unsafe() {}\u{200e}unsafe\u{200f}fn real(p: *const u8) -> u8 { unsafe { *p } }";
+        assert_eq!(
+            count_unsafe(source).unwrap(),
+            UnsafeCounts {
+                fns: 1,
+                blocks: 1,
+                ..UnsafeCounts::default()
+            }
+        );
     }
 
     #[test]
