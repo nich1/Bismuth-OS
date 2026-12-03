@@ -2687,7 +2687,7 @@ mod tests {
     fn fields_reserved_in_nvm_express_1_4_are_refused_before_any_read() {
         let start = "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 ";
         type Change = fn(&mut Fake);
-        let cases: [(Change, &str); 6] = [
+        let cases: [(Change, &str); 10] = [
             // The verifier's case: a 2.0 controller with 18 formats whose
             // FLBAS names format 17 by bits 6:5 and 3:0 (a later revision's
             // reading, not 1.4's): format 1 is plain 512-byte blocks, format
@@ -2727,12 +2727,45 @@ mod tests {
                 |f| f.namespace[29] = 0x10,
                 "its DPS bits 7:4 read 0x1, reserved in NVM Express 1.4 (Figure 245)",
             ),
+            // The largest count and reserved fields the namespace can report.
+            (
+                |f| f.namespace[25] = 0xFF,
+                "it lists 256 LBA formats, more than the 16 NVM Express 1.4 allows (Figure 245), \
+                 so the format in use may not be the one FLBAS bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[26] = 0xE0,
+                "its FLBAS bits 7:5 read 0x7, reserved in NVM Express 1.4 (Figure 245), so the \
+                 format in use may not be the one bits 3:0 name",
+            ),
+            (
+                |f| f.namespace[131] = 0xFC,
+                "its LBA format in use has bits 31:26 at 0x3f, reserved in NVM Express 1.4 \
+                 (Figure 246)",
+            ),
+            (
+                |f| f.namespace[29] = 0xF0,
+                "its DPS bits 7:4 read 0xf, reserved in NVM Express 1.4 (Figure 245)",
+            ),
         ];
         for (change, words) in cases {
             let fake = self::fake(crate::gpt_image::image(), 9);
             change(&mut fake.borrow_mut());
-            let ran = run(&fake);
+            let mut ran = run(&fake);
             assert_eq!(ran.lines[0], format!("{start}{words}"));
+            assert!(ran.lines[0].len() < Line::CAPACITY);
+            ran.read.at = Location {
+                segment: 0xFFFF,
+                bus: 0xFF,
+                device: 0x1F,
+                function: 7,
+            };
+            let widest = namespace_line(&ran.read);
+            assert_eq!(
+                widest.as_str(),
+                format!("BISMUTH KERNEL NVME NAMESPACE ERROR: ffff:ff:1f.7 {words}")
+            );
+            assert!(widest.as_str().len() < Line::CAPACITY);
             assert_eq!(
                 ran.lines[1],
                 "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its \
