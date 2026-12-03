@@ -245,6 +245,12 @@ pub fn check(
     taken: u64,
     mut look_up: impl FnMut(u64) -> Option<(u64, Permissions)>,
 ) -> Result<u64, PhysicalFailure> {
+    // Check the policy independently so a change to the builder's MAPPED
+    // cannot change what both passes accept.
+    const REQUIRED: Permissions = Permissions {
+        write: true,
+        execute: false,
+    };
     if taken != extent.tables {
         return Err(PhysicalFailure::Tables {
             expected: extent.tables,
@@ -254,7 +260,7 @@ pub fn check(
     let mut expect = |physical: u64| {
         let address = BASE + physical;
         let found = look_up(address);
-        if found == Some((physical, MAPPED)) {
+        if found == Some((physical, REQUIRED)) {
             Ok(found)
         } else {
             Err(PhysicalFailure::Walk {
@@ -325,7 +331,7 @@ pub fn check(
         if block >= extent.reach || !held {
             return Err(PhysicalFailure::Extra { address });
         }
-        if found != (block, MAPPED) {
+        if found != (block, REQUIRED) {
             return Err(PhysicalFailure::Walk {
                 address,
                 found: Some(found),
@@ -565,6 +571,54 @@ mod tests {
             check(&map, STRIDE, extent, tables.taken(), |a| tables.look_up(a)),
             Ok(3)
         );
+    }
+
+    #[test]
+    fn both_passes_check_permissions_at_the_mapped_block() {
+        let block = 4 * MIB;
+        let map = memory_map(&[(CONVENTIONAL, block, 1)]);
+        let (mut tables, extent, blocks) = built(&map);
+        let taken = tables.taken();
+        assert_eq!(blocks, 1);
+        assert_eq!(
+            check(&map, STRIDE, extent, taken, |a| tables.look_up(a)),
+            Ok(1)
+        );
+
+        // The descriptor walk visits the block start first, the sweep second.
+        // Change just one answer so the other pass cannot mask a missed check.
+        for visit in [1, 2] {
+            for permissions in [
+                Permissions {
+                    write: false,
+                    execute: false,
+                },
+                Permissions {
+                    write: true,
+                    execute: true,
+                },
+            ] {
+                let mut visits = 0;
+                let result = check(&map, STRIDE, extent, taken, |address| {
+                    if address == BASE + block {
+                        visits += 1;
+                        if visits == visit {
+                            return Some((block, permissions));
+                        }
+                    }
+                    tables.look_up(address)
+                });
+                assert_eq!(visits, visit);
+                assert_eq!(
+                    result,
+                    Err(PhysicalFailure::Walk {
+                        address: BASE + block,
+                        found: Some((block, permissions)),
+                        expected: block,
+                    })
+                );
+            }
+        }
     }
 
     #[test]
