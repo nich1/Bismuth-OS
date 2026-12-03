@@ -355,8 +355,8 @@ pub fn size_bar(config: &mut impl Config, slot: u8) -> Result<SizedBar, ConfigEr
         return Err(error);
     }
     write(config, COMMAND, command_dword(command))?;
-    let (low_back, high_back) = probed?;
     check(config, COMMAND, command.into(), 0xFFFF)?;
+    let (low_back, high_back) = probed?;
     let size = bismuth_pci::bar_size(low_back, high_back).map_err(|error| ConfigError::Size {
         error,
         low: low_back,
@@ -1148,6 +1148,45 @@ mod tests {
             }
             self.fake.write(offset, value)
         }
+    }
+
+    #[test]
+    fn a_failed_bar_probe_still_checks_the_restored_command() {
+        let bar = memory_bar(0x1000, 0x9000_0000, 0);
+        for (sticky, command, error) in [
+            (None, 6, ConfigError::Write(DeviceError::Register(0x10))),
+            (
+                Some(COMMAND_AT),
+                4,
+                ConfigError::NotRestored {
+                    offset: COMMAND_AT,
+                    wrote: 6,
+                    read: 4,
+                },
+            ),
+        ] {
+            let mut fake = Fake::new(6, &[(0, bar)]);
+            fake.refuse = Some(('w', 0x10));
+            fake.sticky = sticky;
+            assert_eq!(size_bar(&mut fake, 0), Err(error));
+            assert_eq!(fake.command & 0xFFFF, command);
+            assert_eq!(fake.log.last(), Some(&('r', COMMAND_AT, fake.command)));
+        }
+
+        // The command accepts its old value, but its confirming read fails.
+        let mut fake = Fake::new(6, &[(0, bar)]);
+        fake.refuse = Some(('w', 0x10));
+        let mut late = LateRefusal {
+            fake: &mut fake,
+            after: (COMMAND_AT, 6),
+            refuse: ('r', COMMAND_AT),
+            armed: false,
+        };
+        assert_eq!(
+            size_bar(&mut late, 0),
+            Err(ConfigError::Read(DeviceError::Register(COMMAND_AT)))
+        );
+        assert_eq!(fake.command & 0xFFFF, 6);
     }
 
     #[test]
