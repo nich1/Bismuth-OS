@@ -5,7 +5,7 @@ use std::cell::RefCell;
 
 #[derive(Default)]
 struct Calls {
-    console_has_mode: bool,
+    console_info_size: Option<usize>,
     console_gop: *mut c_void,
     global_gop: *mut c_void,
     open_status: Status,
@@ -94,21 +94,22 @@ const GLOBAL_FB: u64 = 0xb0000;
 
 fn find(console: usize, has_open: bool, has_locate: bool, mut calls: Calls) -> (Found, Calls) {
     let info = [0, 640, 480, 0, 0, 0, 0, 0, 640];
-    let console_mode = Mode {
+    let global_mode = Mode {
         max: 1,
         current: 0,
         info: &raw const info,
         info_size: 36,
-        framebuffer: CONSOLE_FB,
+        framebuffer: GLOBAL_FB,
         size: 640 * 480 * 4,
     };
-    let global_mode = Mode {
-        framebuffer: GLOBAL_FB,
-        ..console_mode
+    let console_mode = Mode {
+        info_size: calls.console_info_size.unwrap_or(0),
+        framebuffer: CONSOLE_FB,
+        ..global_mode
     };
     let mut console_gop = Gop {
         functions: [0; 3],
-        mode: if calls.console_has_mode {
+        mode: if calls.console_info_size.is_some() {
             &raw const console_mode
         } else {
             ptr::null()
@@ -145,11 +146,27 @@ fn console_gop_supplies_its_own_framebuffer() {
         true,
         true,
         Calls {
-            console_has_mode: true,
+            console_info_size: Some(36),
             ..Calls::default()
         },
     );
     assert!(matches!(found, Found::Shown { reported, .. } if reported.frame_buffer == CONSOLE_FB));
+    assert_eq!(calls.opened, [(CONSOLE, true, IMAGE, 0, 2)]);
+    assert!(calls.located.is_empty());
+}
+
+#[test]
+fn selected_console_with_short_mode_information_is_refused() {
+    let (found, calls) = find(
+        CONSOLE,
+        true,
+        true,
+        Calls {
+            console_info_size: Some(35),
+            ..Calls::default()
+        },
+    );
+    assert_eq!(found, Found::NoInformation(35));
     assert_eq!(calls.opened, [(CONSOLE, true, IMAGE, 0, 2)]);
     assert!(calls.located.is_empty());
 }

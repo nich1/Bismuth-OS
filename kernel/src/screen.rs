@@ -425,16 +425,14 @@ pub fn line(report: &Report, out: &mut dyn FnMut(&str)) {
 
 /// How many lines a kernel built with the `screen-scroll` feature prints
 /// before its last line: with the 23 lines a normal boot draws before them
-/// and the eight rows the long ones wrap onto, enough to scroll QEMU's 50
+/// and the extra rows the long ones wrap onto, enough to scroll QEMU's 50
 /// rows over twenty times.
 pub const SCROLL_LINES: u64 = 40;
 
-/// The longest of them, in characters: past 160, so it wraps at scale 1.
-pub const SCROLL_LONGEST: usize = 200;
-
 /// Line `number` (1 to [`SCROLL_LINES`]) of the `screen-scroll` kernel:
 /// `BISMUTH KERNEL SCROLL line=<number> `, then letters, and a newline.
-/// Every fifth line is [`SCROLL_LONGEST`] characters long; the others
+/// The last line is 545 characters, so it passes through the 512-byte
+/// line buffer in two pieces. Earlier fifth lines are 200; the others
 /// have from none to 116 letters, so that after a scroll some cells keep
 /// their character (the common start, the blank ends) and some change.
 pub fn scroll_line(number: u64, out: &mut dyn FnMut(&str)) {
@@ -444,8 +442,10 @@ pub fn scroll_line(number: u64, out: &mut dyn FnMut(&str)) {
     out(" ");
     // The start's 27 characters, the number's one or two, the space.
     let written = START.len() + if number < 10 { 2 } else { 3 };
-    let letters = if number.is_multiple_of(5) {
-        SCROLL_LONGEST.saturating_sub(written)
+    let letters = if number == SCROLL_LINES {
+        545usize.saturating_sub(written)
+    } else if number.is_multiple_of(5) {
+        200usize.saturating_sub(written)
     } else {
         (number.wrapping_mul(29) % 117) as usize
     };
@@ -1088,8 +1088,10 @@ mod tests {
                     .enumerate()
                     .all(|(at, byte)| { byte == b'a' + ((number + at as u64) % 26) as u8 })
             );
-            if number.is_multiple_of(5) {
-                assert_eq!(length, SCROLL_LONGEST, "line {number}");
+            if number == 40 {
+                assert_eq!(length, LINE_BYTES + 33);
+            } else if number.is_multiple_of(5) {
+                assert_eq!(length, 200, "line {number}");
             } else {
                 assert_eq!(letters.len() as u64, number * 29 % 117, "line {number}");
                 assert!(length < 160, "line {number} wraps");
@@ -1103,8 +1105,6 @@ mod tests {
         assert!(line.ends_with("abcde\n"), "{line:?}");
         // Eight lines wrap, past 160 characters.
         assert_eq!(lines.iter().filter(|line| line.len() > 161).count(), 8);
-        assert_eq!(SCROLL_LONGEST, 200);
-        const { assert!(SCROLL_LONGEST < LINE_BYTES) };
     }
 
     #[test]

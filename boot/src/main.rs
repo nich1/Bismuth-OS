@@ -73,8 +73,8 @@ pub unsafe extern "efiapi" fn efi_main(
     // table while boot services run, for the hand-off. None is not a
     // failure here: the kernel reports it. The test features put no
     // address, one at 2 GiB (past the map's reach with 256 MiB, in the
-    // 2 GiB below 4 GiB that hold no memory with 5 GiB) or one at 640 KiB,
-    // which the memory map does not list, in its place.
+    // 2 GiB below 4 GiB that hold no memory with 5 GiB), one at 640 KiB
+    // in the unlisted legacy hole, or one at 4 KiB in mapped usable RAM.
     // SAFETY: as above, and boot services are still running.
     let found = unsafe { uefi::acpi_root(system_table) };
     let acpi_root = if cfg!(feature = "drop-acpi-root") {
@@ -83,6 +83,8 @@ pub unsafe extern "efiapi" fn efi_main(
         0x8000_0000
     } else if cfg!(feature = "unlisted-acpi-root") {
         0xA_0000
+    } else if cfg!(feature = "ram-acpi-root") {
+        0x1000
     } else {
         found
     };
@@ -253,9 +255,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 left.bytes,
                 left.map.descriptor_size,
                 segments.chain(own),
-                map,
-                acpi_root,
-                display,
+                (!cfg!(feature = "legacy-handoff")).then_some((map, acpi_root, display)),
                 left.space,
                 placed.handoff,
             );

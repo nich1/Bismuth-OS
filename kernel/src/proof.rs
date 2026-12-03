@@ -661,6 +661,21 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_directory_reports_its_first_covered_block() {
+        // Blocks 131 and 132 in gigabyte 1 start in bitmap word 2 at bit 3.
+        let first = GIB + 131 * LARGE_PAGE_SIZE;
+        let reach = first + 2 * LARGE_PAGE_SIZE;
+        let bytes = structure(reach, &[(0, 0x800, 1), (first, 1024, 1)]);
+        let handoff = Handoff::read(&bytes).unwrap();
+        let mut memory = walked();
+        set(0x2000, 1, 0)(&mut memory);
+        assert_eq!(
+            check_map(&handoff, BASE, reach, 0x1000, entry_of(&memory)),
+            Err(ProofError::Missing(0xFFFF_8000_5060_0000))
+        );
+    }
+
+    #[test]
     fn an_extra_block_is_refused_inside_the_reach_or_past_it() {
         // Reserved memory, a device, and nothing at all.
         for index in [4, 6, 100] {
