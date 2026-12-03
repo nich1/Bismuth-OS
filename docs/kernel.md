@@ -3671,8 +3671,9 @@ at their widest. The `screen-scroll` test prints a 545-character line.
 Such a line is drawn in parts as the buffer fills, whole characters
 only. A fault while one part is drawn could still cut the line on the
 port. The last buffered part waits for the newline before it is drawn.
-Every line the kernel prints today ends in one, and nothing checks
-that a future last line does.
+Every line the kernel prints today ends in one. When the boot test
+expects `BISMUTH KERNEL OK`, it checks that the matched line ends in a
+newline. It does not require one on every error or fault line.
 
 The line and the console live in one static behind a flag that is
 *taken*, never waited for: a writer takes it with an atomic swap, and if
