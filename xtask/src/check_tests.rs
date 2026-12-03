@@ -378,6 +378,74 @@ fn the_map_rule_is_the_feature_map_check() {
 }
 
 #[test]
+fn the_map_rule_checks_private_files_and_propagates_input_errors() {
+    use crate::MAP_INPUTS;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "bismuth-map-rule-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let directory = Directory(root.clone());
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    let map = root.join("docs/map.md");
+    let check = |listing| {
+        MAP_INPUTS.set(Some((root.clone(), listing)));
+        let result = check_map();
+        assert!(MAP_INPUTS.take().is_none());
+        result
+    };
+    // The map is read before the repository listing is needed.
+    let missing = check(Err("listing failed".into())).unwrap_err();
+    assert!(
+        missing.starts_with("could not read docs/map.md:"),
+        "{missing}"
+    );
+    fs::write(&map, "| Commands | `tools/a.sh`, `tools/b.sh` |\n").unwrap();
+    assert_eq!(
+        check(Err("listing failed".into())),
+        Err("listing failed".into())
+    );
+
+    fs::write(root.join("tools/a.sh"), "").unwrap();
+    let files = vec!["tools/a.sh".to_string(), "tools/b.sh".to_string()];
+    assert_eq!(
+        check(Ok(files.clone())),
+        Err("docs/map.md names paths that do not exist: tools/b.sh".into())
+    );
+    fs::write(root.join("tools/b.sh"), "").unwrap();
+    MAP_INPUTS.set(Some((root.clone(), Ok(files.clone()))));
+    std::thread::spawn(|| assert!(MAP_INPUTS.take().is_none()))
+        .join()
+        .unwrap();
+    assert_eq!(check_map(), Ok(2));
+    assert!(MAP_INPUTS.take().is_none());
+
+    fs::write(root.join("tools/c.sh"), "").unwrap();
+    let mut unlisted = files;
+    unlisted.push("tools/c.sh".into());
+    assert_eq!(
+        check(Ok(unlisted)),
+        Err("docs/map.md does not name tools/c.sh; add a row for each, or name it in the row of the part it belongs to".into())
+    );
+    drop(directory);
+    assert!(!root.exists());
+}
+
+#[test]
 fn each_rule_is_bound_to_the_function_it_must_run() {
     assert_rule_bindings(RULES);
 }
@@ -579,6 +647,13 @@ fn a_passing_scenario_shows_the_lines_the_boot_printed() {
     );
 }
 
+// The test executable is a file, so this path cannot name a program.
+fn missing_qemu_path() -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .join("missing QEMU with spaces")
+}
+
 /// Re-executed alone: check changes the panic hook and exits the process.
 #[test]
 #[ignore = "subprocess helper for check's environment forwarding"]
@@ -587,6 +662,10 @@ fn check_environment_helper() {
         std::env::var("BISMUTH_CHECK_ENV_HELPER").as_deref(),
         Ok("run")
     );
+    // Exercise discovery directly. The controlled boot step below only
+    // checks how check() handles the separate requirement variable.
+    let selected = (RULES.look_for_qemu)().expect("explicit QEMU override");
+    assert_eq!(selected.as_os_str(), missing_qemu_path().as_os_str());
     crate::CHECK_STEPS_OVERRIDE.with(|steps| {
         *steps.borrow_mut() = Some(vec![
             ("environment probe", Box::new(|| Ok(String::new()))),
@@ -636,6 +715,7 @@ fn check_forwards_the_real_qemu_environment() {
                 "--test-threads=1",
             ])
             .env("BISMUTH_CHECK_ENV_HELPER", "run")
+            .env("BISMUTH_QEMU", missing_qemu_path())
             .env_remove("BISMUTH_REQUIRE_QEMU")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -41,8 +41,8 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
     }
     let (mut steps, mut expected) = (0, 1);
     // The step whose check has not been seen yet.
-    let mut open: Option<usize> = None;
-    let close = |open: &mut Option<usize>, problems: &mut Vec<String>| {
+    let mut open: Option<&str> = None;
+    let close = |open: &mut Option<&str>, problems: &mut Vec<String>| {
         if let Some(number) = open.take() {
             problems.push(format!("step {number} has no `*Check:*` line"));
         }
@@ -78,7 +78,7 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
         let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 && line[digits..].starts_with(". ") {
             close(&mut open, &mut problems);
-            let number: usize = line[..digits].parse().unwrap_or(0);
+            let number = &line[..digits];
             let title = line[digits..]
                 .strip_prefix(". **")
                 .and_then(|rest| rest.split_once("**"));
@@ -87,10 +87,19 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
                     "step {number} is not written `{number}. **<what>.**`"
                 ));
             }
-            if number != expected {
-                problems.push(format!("step {number} comes where step {expected} should"));
+            if let Ok(value) = number.parse::<usize>()
+                && let Some(next) = value.checked_add(1)
+            {
+                if value != expected {
+                    problems.push(format!("step {value} comes where step {expected} should"));
+                }
+                expected = next;
+            } else {
+                // Keep the previous expectation so a bad number cannot reset the sequence.
+                problems.push(format!(
+                    "step {number} is too large to number the next step"
+                ));
             }
-            expected = number + 1;
             steps += 1;
             open = Some(number);
         } else if line.trim_start().starts_with("*Check:*") {
@@ -248,6 +257,49 @@ fn step_titles_allow_prose_and_varied_punctuation_outside_fences() {
                 ~~~text\n2. **Open\n~~~\n\
                 \t2. **Next**\n*Check:* done.";
     assert_eq!(shape_problems("x", &procedure(body)), Vec::<String>::new());
+}
+
+#[test]
+fn the_largest_step_number_does_not_wrap_or_advance_the_sequence() {
+    let max = usize::MAX;
+    let body = format!(
+        "1. **Start**\n*Check:* ok.\n  {max}. **Too far**\n*Check:* ok.\n\
+         2. **Continue**\n*Check:* ok."
+    );
+    assert_eq!(
+        shape_problems("x", &procedure(&body)),
+        [format!("step {max} is too large to number the next step")]
+    );
+}
+
+#[test]
+fn oversized_step_numbers_keep_their_digits_and_other_diagnostics() {
+    let digits = format!("00{}0", usize::MAX);
+    let body = format!(
+        "1. **Start**\n*Check:* ok.\n\t{digits}. **Open\n\
+         3. **Gap**\n*Check:* ok.\n4. **Next**\n*Check:* ok.\n\
+         ## Again\n1. **Restart**\n*Check:* ok."
+    );
+    assert_eq!(
+        shape_problems("x", &procedure(&body)),
+        [
+            format!("step {digits} is not written `{digits}. **<what>.**`"),
+            format!("step {digits} is too large to number the next step"),
+            format!("step {digits} has no `*Check:*` line"),
+            "step 3 comes where step 2 should".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn large_step_numbers_inside_fences_are_ignored() {
+    for fence in ["```", "~~~"] {
+        let body = format!(
+            "{fence}\n{}. **Open\n{fence}\n1. **Start**\n*Check:* ok.",
+            usize::MAX
+        );
+        assert!(shape_problems("x", &procedure(&body)).is_empty());
+    }
 }
 
 #[test]

@@ -2912,16 +2912,10 @@ the tracker, and a frame lent before it stays in use for good), and
 keeps only the map's address. The read-back is what makes a missing
 clearing visible: the `nvme-stale-frames` scenario fills the frames
 first with stale completion entries, and without the clearing the
-read-back refuses the first frame and the scenario fails. With both the
-clearing and the read-back gone, nothing fails under QEMU: its
-controller writes the Identify's data and its completion into slot 0 of
-the completion queue before the kernel's first poll, so the lines are
-right, while slots 1 to 255 keep the stale entries and the next
-command's completion slot would already read as complete. That is a
-limit of the boot test: reading slot 1 through QEMU's monitor after the
-kernel's last line would show it, but the boot test reads the monitor
-only for the screen's picture, and reading memory through it would be
-a new kind of capture, not built. A host regression in
+read-back refuses the first frame and the scenario fails. The admin check alone can miss the removal of both
+clearing and read-back. QEMU can write the Identify data and completion
+before the first poll. The I/O check below looks before the controller
+can write those frames. A host regression in
 `kernel/src/physical.rs` now calls the real `DeviceFrame::lend` with a
 real tracker token and an owned, aligned 4096-byte allocation filled
 with nonzero bytes. Its private test map substitutes that allocation
@@ -3347,10 +3341,20 @@ and one of one); and it checks that no buffer is read while a command is
 outstanding, on either pair. QEMU's machines give none of the error
 lines.
 
-**Limits of the first read.** No boot scenario dirties the frames the
-I/O queues take: `nvme-stale-frames` fills only the three the admin
-queues take, so no boot shows that the I/O frames were cleared (the
-lend and its read-back are the same code as for the admin frames). Two paths in
+**Checking the I/O frames.** In `nvme-stale-frames` the callback that
+takes the I/O frames first fills the next three free frames with the
+same nonzero pattern as for the admin queues and gives them back.
+The tracker lends the lowest free frames first. No allocation intervenes.
+Before the controller gets the addresses, the test checks all 1,024
+aligned 32-bit words in each returned frame with volatile reads. It prints
+`BISMUTH KERNEL NVME STALE IO filled=3 zero=3` after `IDENTIFY` and before
+the driver reports the namespace. The counts are the frames filled and
+the frames found entirely zero. The test kernel stops if either count
+differs from three. This catches missing clearing even if the lender's
+own read-back is removed too. It cannot show whether the lender read
+back a frame that was cleared correctly.
+
+**Limits of the first read.** Two paths in
 `storage.rs` that QEMU never takes are noticed by no test, since that
 file has none and no scenario reaches them: the condition before
 `read_disk` (that the bring-up left the controller enabled and said who
@@ -3671,8 +3675,9 @@ at their widest. The `screen-scroll` test prints a 545-character line.
 Such a line is drawn in parts as the buffer fills, whole characters
 only. A fault while one part is drawn could still cut the line on the
 port. The last buffered part waits for the newline before it is drawn.
-Every line the kernel prints today ends in one, and nothing checks
-that a future last line does.
+Every line the kernel prints today ends in one. When the boot test
+expects `BISMUTH KERNEL OK`, it checks that the matched line ends in a
+newline. It does not require one on every error or fault line.
 
 The line and the console live in one static behind a flag that is
 *taken*, never waited for: a writer takes it with an atomic swap, and if
