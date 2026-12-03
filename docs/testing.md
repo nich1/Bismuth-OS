@@ -707,6 +707,15 @@ Changing a loaded byte in the still-valid full file must report different
 pages. Removing the full file must name its path in the read error.
 This test exercises neither the build nor the choice of production paths.
 
+A host test of `check_reproducible()` supplies private source and copy
+folders and a stand-in for the two kernel builds. The rule copies a
+source marker, reads the three outputs from each folder, compares their
+bytes and removes the copy. The test checks the ordered summary for equal
+files, a one-byte change without a size change in each output separately,
+a failed second build and a missing file in the copy. It requires cleanup
+in every case. Only the real builds check compiler reproducibility and
+the remapping of build paths.
+
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
 --stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
