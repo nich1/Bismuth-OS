@@ -443,6 +443,19 @@ fn read_disk(
     disk::table_lines(&read, &buffer[..], &mut |line| {
         crate::print_line(serial, line);
     });
+    #[cfg(feature = "nvme-test-file")]
+    let io = {
+        let mut io = io;
+        if read.left == disk::Left::Io
+            && let Some((frames, pair)) = io.as_mut()
+        {
+            let line = test_file_line(
+                &mut read, buffer, frames, pair, admin, config, reached, clock,
+            );
+            crate::print_line(serial, &line);
+        }
+        io
+    };
     crate::print_line(serial, &disk::left_line(&read));
     admin.enabled = matches!(read.left, disk::Left::Admin | disk::Left::Io);
     if let disk::Left::Disabled { reset, master } = read.left {
@@ -498,6 +511,85 @@ fn stale_io_frames(
         crate::stop_failed();
     }
     Ok(frames)
+}
+
+/// Only the dedicated QEMU fixture may read a file. The GPT lines were
+/// already printed, and the entry array is still the reader's final copy.
+#[cfg(feature = "nvme-test-file")]
+#[allow(clippy::too_many_arguments)]
+fn test_file_line(
+    read: &mut disk::Read,
+    buffer: &[u8],
+    io: &mut QueueFrames,
+    pair: &mut Pair,
+    admin: &Admin,
+    config: &mut ecam::Config<'_>,
+    reached: &Reached,
+    clock: &Timekeeper,
+) -> crate::acpi::Line {
+    use crate::test_file::{self, Error};
+    use bismuth_nvme::{BlockCount, DataPointer, Io, Transfer};
+
+    let (Ok(ns), Some(Ok(bismuth_gpt::Outcome::Found(table)))) = (&read.namespace, &read.table)
+    else {
+        return Error::Partition.line();
+    };
+    // The successful GPT reads already established that a block fits
+    // both the transfer limit and the single-page data frame.
+    if ns.block_shift != 9 || table.primary.is_err() || table.backup.is_err() {
+        return Error::Volume.line();
+    }
+    let entries = table
+        .partitions(buffer)
+        .map(|p| (p.index, p.unique_guid, p.first, p.last));
+    let mut controller = Controller(&admin.registers);
+    let capabilities = reached.values.capabilities;
+    let result = test_file::hello(entries, ns.blocks, |start, sector| {
+        let command = Io::Read(Transfer {
+            namespace: ns.id,
+            start,
+            blocks: BlockCount::new(1).map_err(|_| Error::Read)?,
+            data: DataPointer {
+                prp1: io.data.physical(),
+                prp2: 0,
+            },
+        })
+        .encode();
+        disk::send(
+            &mut controller,
+            io,
+            pair,
+            command,
+            capabilities,
+            &Clock(clock),
+        )
+        .map_err(|_| Error::Read)?;
+        if admin.pair.outstanding() != 0 {
+            return Err(Error::Read);
+        }
+        read.reads += 1;
+        // send matched the completion and checked the pair is idle.
+        // Copy volatile words from the same data frame as the GPT reads
+        // before submitting another command, under the same DMA ordering.
+        for (index, word) in sector.chunks_exact_mut(4).enumerate() {
+            let value = io.data.read_u32(index * 4).ok_or(Error::Read)?;
+            word.copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    });
+    match result {
+        Ok(line) => line,
+        Err(error) => {
+            if error == Error::Read {
+                // As for a failed GPT command, the device might still hold it.
+                read.left = disk::Left::Disabled {
+                    reset: nvme::reset(&mut controller, capabilities, &Clock(clock)),
+                    master: found::stop_bus_mastering(config),
+                };
+            }
+            error.line()
+        }
+    }
 }
 
 /// Three frames lent to the controller: a submission queue, a completion

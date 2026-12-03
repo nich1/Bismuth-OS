@@ -871,7 +871,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    ramfb`) for the one that says so, and on the q35 machine as QEMU makes
    it, or without its HPET (`-machine hpet=off`), or without its HPET and
    interval timer (`-machine hpet=off,pit=off`) for the two that say so,
-   and with the machine's own devices, or more for the three that say so
+   and with the machine's own devices, or more for the scenarios that say so
    (each NVMe controller's disk is written first to
    target/boot-scenarios/<scenario>.img: 1 MiB with a partition table for
    the controller the kernel reads, blank for `nvme-no-table` and for the
@@ -914,7 +914,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are fifty-eight scenarios: the forty-six rows of the table below,
+There are sixty-one scenarios: the forty-nine rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -1081,6 +1081,9 @@ frames, in use one more for the walk's.
 | The real kernel file, on `pci-devices`'s machine with the image's primary header's checksum wrong, its drive read-only (QEMU's firmware otherwise writes the primary back from the backup before the kernel runs), `nvme-gpt-backup` | `pci-devices`'s lines, but for the table: `BISMUTH KERNEL GPT 0000:00:05.0 copy=backup mbr=protective disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 primary=header-checksum backup=ok`, the same three partitions, and `reads=7` on the `LEFT` line (block 0, block 1, the backup's header and array) | 65 |
 | The real kernel file, on `pci-devices`'s machine with a blank 1 MiB image, read-only, `nvme-no-table` | `pci-devices`'s lines, but for the table: `BISMUTH KERNEL GPT 0000:00:05.0 none: block 0 is blank`, no partition line, and `reads=1` on the `LEFT` line | 65 |
 | The real kernel file, on `pci-devices`'s machine with the 1 MiB `sfdisk` image read-only and the NVMe logical and physical block sizes both 4096, `nvme-4k` | As on `pci-devices`, but 256 blocks of 4096 bytes and capacity 1 to 256. Both GPT copies sound, the primary used, disk `6C2E4F8B-AD30-4F72-9B1C-2D3E4F506172`, two of 128 entries used: `EFI system` at blocks 6 to 69 and `Bismuth data` at 70 to 219. Still eleven reads and six frames kept | 65 |
+| The `nvme-test-file` kernel on the `pci-devices` machine with a read-only FAT12 test volume, `nvme-file` | After the GPT partitions, `BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text="Hello from Bismuth!"`, then `reads=16` on the `LEFT` line | 65 |
+| The same kernel and machine with the file moved and its contents changed, `nvme-file-moved` | `BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=14 text="Moved on disk!"`, then `reads=16` | 65 |
+| The same kernel and machine with an empty root directory, `nvme-file-missing` | `BISMUTH KERNEL FILE ERROR: HELLO.TXT not found`, no file contents line and `reads=13` | 65 |
 | The kernel file built with `nvme-stale-frames`, on `pci-devices`'s machine, `nvme-stale-frames` | `pci-devices`'s lines, with `BISMUTH KERNEL NVME STALE frames=3` before the `ENABLE` line: the kernel filled the three frames the tracker hands out next with a stale completion entry repeated (phase tag 1, the first command's identifiers, `0xA5` bytes besides) and gave them back, and the driver, taking those, cleared them and read them back zero, so the bring-up goes as on `pci-devices`. Without the clearing, the read-back refuses the first frame and the `ENABLE` line is an error line (`a frame for its admin queues did not read back as zero at ...`), which fails this scenario and `pci-devices` too (the leak test leaves those frames written). After `IDENTIFY` and before `NAMESPACE`, `BISMUTH KERNEL NVME STALE IO filled=3 zero=3` reports three more frames filled before allocation and all three found entirely zero before queue creation. The test kernel stops if either count differs from three | 65 |
 | The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a second host bridge in slot 9 rooting bus 0x80 (`-device pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9`), a PCI Express root port on that bus and an NVMe controller over an empty 1 MiB image behind it, `pci-host-bridge` | Started, then the walk's lines: the machine's five and `0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00`, followed by `BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`, and `buses=1 functions=6 skipped=0 hosts=1 frames=0`: QEMU's monitor lists the root port on bus 128 and the controller on bus 129, which the kernel cannot find without the ACPI namespace (`docs/kernel.md`, "Other host bridges"), so the NVMe line is the none line; then `BISMUTH KERNEL OK` | 65 |
@@ -1129,7 +1132,7 @@ The `qemu-exit`, `legacy-handoff`, `damage-handoff`, `damage-physical-map`,
 `unlisted-acpi-root`, `ram-acpi-root`, `damage-madt`, `move-listed-table`,
 `damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,
 `panic-at-entry`, `fault-*`,
-`frames-no-room`, `nvme-stale-frames`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
+`frames-no-room`, `nvme-stale-frames`, `nvme-test-file`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage

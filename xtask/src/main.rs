@@ -21,6 +21,7 @@ mod check_tests;
 #[cfg(test)]
 mod command_tables;
 mod figures;
+mod file_image;
 mod footprint;
 mod gpt_image;
 mod host;
@@ -144,6 +145,9 @@ mod kernel_nvme;
 #[cfg(test)]
 #[path = "../../kernel/src/disk.rs"]
 mod kernel_disk;
+#[cfg(test)]
+#[path = "../../kernel/src/test_file.rs"]
+mod test_file;
 #[cfg(test)]
 use kernel_found as found;
 #[cfg(test)]
@@ -3482,6 +3486,10 @@ fn boot_scenarios(update: bool) -> Result<()> {
     let stale = fs::read(&stale)
         .map_err(|error| format!("could not read the nvme-stale-frames kernel file: {error}"))?;
     all.push(stale_frames_scenario(&stale)?);
+    let file = build_kernel(&["nvme-test-file"])?;
+    let file = fs::read(&file)
+        .map_err(|error| format!("could not read the nvme-test-file kernel file: {error}"))?;
+    all.extend(file_image::scenarios(&file)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -7271,6 +7279,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nvme_file_images_bind_the_disk_and_serial_oracles() {
+        let kernel = two_segment_kernel();
+        let cases = super::file_image::scenarios(&kernel).unwrap();
+        for (run, name, sector, text, expected, reads) in [
+            (
+                &cases[0],
+                "nvme-file",
+                587,
+                &b"Hello from Bismuth!"[..],
+                "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"",
+                16,
+            ),
+            (
+                &cases[1],
+                "nvme-file-moved",
+                601,
+                &b"Moved on disk!"[..],
+                "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=14 text=\"Moved on disk!\"",
+                16,
+            ),
+            (
+                &cases[2],
+                "nvme-file-missing",
+                583,
+                &b"\0"[..],
+                "BISMUTH KERNEL FILE ERROR: HELLO.TXT not found",
+                13,
+            ),
+        ] {
+            assert_eq!(run.name, name);
+            assert_eq!(run.kernel.as_deref(), Some(kernel.as_slice()));
+            assert_eq!(run.exit_code, KERNEL_SUCCESS_EXIT);
+            let path = format!("target/boot-scenarios/{name}.img");
+            assert_eq!(run.image.as_ref(), Some(&path));
+            assert!(run.devices.contains(&format!(
+                "if=none,id=nv0,format=raw,readonly=on,file={path}"
+            )));
+            let disk = run.contents.unwrap()();
+            assert_eq!(&disk[sector * 512..sector * 512 + text.len()], text);
+            let left = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap();
+            assert!(
+                run.lines[left - 2]
+                    .starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
+            );
+            assert_eq!(run.lines[left - 1], expected);
+            assert!(run.lines[left].contains(&format!(" reads={reads} kept=6;")));
+            let forbidden = if reads == 13 {
+                "BISMUTH KERNEL FILE partition="
+            } else {
+                "BISMUTH KERNEL FILE ERROR:"
+            };
+            assert!(run.absent_prefixes.contains(&forbidden));
+        }
+    }
     #[test]
     fn a_quoted_string_in_an_expected_line_matches_only_printable_text_up_to_its_length() {
         let expected = "M model=[str:8] END";

@@ -48,6 +48,8 @@ mod serial;
 mod space;
 mod storage;
 mod takeover;
+#[cfg(feature = "nvme-test-file")]
+mod test_file;
 mod timing;
 mod vectors;
 

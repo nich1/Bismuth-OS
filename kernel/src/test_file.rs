@@ -1,0 +1,373 @@
+//! Read one short file from the generated QEMU test volume only.
+//! This is a fixed FAT12 subset, not a parser for arbitrary media.
+//! The caller supplies copies of individual sectors, never device memory.
+
+#![forbid(unsafe_code)]
+
+use bismuth_gpt::Guid;
+
+use crate::acpi::Line;
+
+// The unique partition ID, not the data type shared by two GPT entries.
+const ID: Guid = Guid::from_fields(
+    0xF0E1_D2C3,
+    0xB4A5,
+    0x4697,
+    [0x88, 0x79, 0x6A, 0x5B, 0x4C, 0x3D, 0x2E, 0x1F],
+);
+const FIRST: u64 = 576;
+const SECTORS: u64 = 960;
+const FAT_SECTORS: u64 = 3;
+const ROOT: u64 = 1 + 2 * FAT_SECTORS;
+const DATA: u64 = ROOT + 1;
+const MAX_TEXT: usize = 64;
+
+type Sector = [u8; 512];
+
+/// A refusal of the test volume, or failure of the sector reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Partition,
+    Volume,
+    Missing,
+    Entry,
+    Chain,
+    Text,
+    Read,
+}
+
+impl Error {
+    /// A refusal never echoes bytes from the disk.
+    pub fn line(self) -> Line {
+        let mut line = Line::new("BISMUTH KERNEL FILE ERROR: ");
+        line.push(match self {
+            Self::Partition => "expected one test data partition",
+            Self::Volume => "unsupported test volume",
+            Self::Missing => "HELLO.TXT not found",
+            Self::Entry => "invalid HELLO.TXT entry",
+            Self::Chain => "expected one cluster for HELLO.TXT",
+            Self::Text => "invalid HELLO.TXT text",
+            Self::Read => "test disk read failed",
+        });
+        line
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+// FAT specification, "Boot Sector and BPB". Fix the geometry before
+// using the sector constants above. TotSec16 is the only size in use.
+fn volume(b: &Sector) -> bool {
+    word(b, 11) == 512
+        && b[13] == 1
+        && word(b, 14) == 1
+        && b[16] == 2
+        && word(b, 17) == 16
+        && u64::from(word(b, 19)) == SECTORS
+        && b[21] == 0xf8
+        && u64::from(word(b, 22)) == FAT_SECTORS
+        && b[28..32] == (FIRST as u32).to_le_bytes()
+        && b[32..36] == [0; 4]
+        && b[510..] == [0x55, 0xaa]
+}
+
+// FAT short directory entries. A zero first byte ends the directory,
+// even if bytes resembling another live entry follow it.
+fn find(root: &Sector) -> Result<(u64, usize), Error> {
+    let mut found = None;
+    for entry in root.chunks_exact(32) {
+        if entry[0] == 0 {
+            break;
+        }
+        if entry[0] == 0xe5 || &entry[..11] != b"HELLO   TXT" {
+            continue;
+        }
+        let cluster = u64::from(word(entry, 26));
+        let length = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]) as usize;
+        if found.is_some()
+            || entry[11] != 0x20
+            || word(entry, 20) != 0
+            || !(2..2 + SECTORS - DATA).contains(&cluster)
+            || !(1..=MAX_TEXT).contains(&length)
+        {
+            return Err(Error::Entry);
+        }
+        found = Some((cluster, length));
+    }
+    found.ok_or(Error::Missing)
+}
+
+// FAT12 packs two entries into three bytes. Read both bytes of the
+// selected entry even when they straddle a sector boundary.
+fn fat_entry(
+    start: u64,
+    cluster: u64,
+    sector: &mut Sector,
+    get: &mut impl FnMut(u64, &mut Sector) -> Result<(), Error>,
+) -> Result<u16, Error> {
+    let offset = cluster + cluster / 2;
+    let block = offset / 512;
+    let at = (offset % 512) as usize;
+    get(start + block, sector)?;
+    let low = sector[at];
+    let high = if at == 511 {
+        get(start + block + 1, sector)?;
+        sector[0]
+    } else {
+        sector[at + 1]
+    };
+    let packed = u16::from_le_bytes([low, high]);
+    Ok(if cluster.is_multiple_of(2) {
+        packed & 0xfff
+    } else {
+        packed >> 4
+    })
+}
+
+/// Select by GPT identifier and check the entire extent before the first
+/// read. Locations below are partition-relative until the call to read.
+pub fn hello(
+    entries: impl Iterator<Item = (u32, Guid, u64, u64)>,
+    blocks: u64,
+    mut read: impl FnMut(u64, &mut Sector) -> Result<(), Error>,
+) -> Result<Line, Error> {
+    let mut matching = entries.filter(|e| e.1 == ID);
+    let (index, _, first, last) = matching.next().ok_or(Error::Partition)?;
+    if matching.next().is_some() || first != FIRST || last != FIRST + SECTORS - 1 || last >= blocks
+    {
+        return Err(Error::Partition);
+    }
+    let mut get = |relative: u64, sector: &mut Sector| {
+        let address = first
+            .checked_add(relative)
+            .filter(|&a| a <= last)
+            .ok_or(Error::Partition)?;
+        read(address, sector)
+    };
+    let mut sector = [0; 512];
+    get(0, &mut sector)?;
+    if !volume(&sector) {
+        return Err(Error::Volume);
+    }
+    get(ROOT, &mut sector)?;
+    let (cluster, length) = find(&sector)?;
+    let first_end = fat_entry(1, cluster, &mut sector, &mut get)?;
+    let second_end = fat_entry(1 + FAT_SECTORS, cluster, &mut sector, &mut get)?;
+    if first_end < 0xff8 || first_end != second_end {
+        return Err(Error::Chain);
+    }
+    get(DATA + cluster - 2, &mut sector)?;
+    let bytes = &sector[..length];
+    if !bytes
+        .iter()
+        .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"')
+    {
+        return Err(Error::Text);
+    }
+    let mut line = Line::new("BISMUTH KERNEL FILE partition=");
+    line.push_decimal(index.into())
+        .push(" name=HELLO.TXT bytes=")
+        .push_decimal(length as u64)
+        .push(" text=\"")
+        .push(core::str::from_utf8(bytes).map_err(|_| Error::Text)?)
+        .push("\"");
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PART: (u32, Guid, u64, u64) = (1, ID, 576, 1535);
+
+    // Independent of the boot image writer. Make a cluster chain of
+    // length one and poison all the bytes beyond the declared text.
+    fn image(cluster: u16, slot: usize, text: &[u8]) -> Vec<Sector> {
+        let mut disk = vec![[0; 512]; 960];
+        let b = &mut disk[0];
+        b[11..24].copy_from_slice(&[0, 2, 1, 1, 0, 2, 16, 0, 192, 3, 248, 3, 0]);
+        b[28..32].copy_from_slice(&576u32.to_le_bytes());
+        b[510..].copy_from_slice(&[0x55, 0xaa]);
+        for copy in [1, 4] {
+            disk[copy][..3].copy_from_slice(&[0xf8, 0xff, 0xff]);
+            let at = usize::from(cluster) * 3 / 2;
+            let bytes = if cluster.is_multiple_of(2) {
+                [0xff, 0x0f]
+            } else {
+                [0xf0, 0xff]
+            };
+            for (i, byte) in bytes.into_iter().enumerate() {
+                disk[copy + (at + i) / 512][(at + i) % 512] = byte;
+            }
+        }
+        for entry in disk[7].chunks_exact_mut(32).take(slot) {
+            entry[0] = 0xe5;
+        }
+        let entry = &mut disk[7][slot * 32..][..32];
+        entry[..11].copy_from_slice(b"HELLO   TXT");
+        entry[11] = 0x20;
+        entry[26..28].copy_from_slice(&cluster.to_le_bytes());
+        entry[28..].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        let data = &mut disk[6 + usize::from(cluster)];
+        data.fill(0xff);
+        data[..text.len()].copy_from_slice(text);
+        disk
+    }
+
+    fn run(disk: &[Sector]) -> (Result<String, Error>, Vec<u64>) {
+        let mut reads = Vec::new();
+        let result = hello(
+            [(0, Guid::ZERO, 64, 575), PART].into_iter(),
+            2048,
+            |at, bytes| {
+                assert!((576..=1535).contains(&at));
+                reads.push(at);
+                *bytes = disk[at as usize - 576];
+                Ok(())
+            },
+        );
+        (result.map(|line| line.as_str().to_owned()), reads)
+    }
+
+    #[test]
+    fn directory_position_cluster_and_text_come_from_the_disk() {
+        for (cluster, slot, text, addresses) in [
+            (2, 0, "A", vec![576, 583, 577, 580, 584]),
+            (5, 4, "Other bytes", vec![576, 583, 577, 580, 587]),
+            (341, 8, "split", vec![576, 583, 577, 578, 580, 581, 923]),
+            (953, 15, "last", vec![576, 583, 579, 582, 1535]),
+        ] {
+            let (line, reads) = run(&image(cluster, slot, text.as_bytes()));
+            assert_eq!(
+                line.unwrap(),
+                format!(
+                    "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes={} text=\"{text}\"",
+                    text.len()
+                )
+            );
+            assert_eq!(reads, addresses);
+        }
+        let (line, _) = run(&image(8, 2, &[b'!'; 64]));
+        assert!(line.unwrap().ends_with(&format!("\"{}\"", "!".repeat(64))));
+    }
+
+    #[test]
+    fn no_sector_is_requested_on_a_wrong_or_ambiguous_extent() {
+        for (entries, blocks) in [
+            (vec![], 2048),
+            (vec![PART, PART], 2048),
+            (vec![(1, Guid::ZERO, 576, 1535)], 2048),
+            (vec![(1, ID, 575, 1535)], 2048),
+            (vec![(1, ID, 576, 1534)], 2048),
+            (vec![(1, ID, u64::MAX, 0)], u64::MAX),
+            (vec![PART], 1535),
+        ] {
+            assert_eq!(
+                hello(entries.into_iter(), blocks, |_, _| panic!(
+                    "unexpected read"
+                ))
+                .err(),
+                Some(Error::Partition)
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_volume_fields_stop_after_the_boot_sector() {
+        for at in [
+            11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 28, 31, 32, 35, 510, 511,
+        ] {
+            let mut disk = image(5, 0, b"x");
+            disk[0][at] ^= 1;
+            assert_eq!(run(&disk), (Err(Error::Volume), vec![576]), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn directory_end_deletions_and_duplicates_are_respected() {
+        let mut disk = image(5, 1, b"x");
+        disk[7][0] = 0;
+        assert_eq!(run(&disk), (Err(Error::Missing), vec![576, 583]));
+        assert_eq!(
+            Error::Missing.line().as_str(),
+            "BISMUTH KERNEL FILE ERROR: HELLO.TXT not found"
+        );
+        disk[7].copy_within(32..64, 0);
+        assert_eq!(run(&disk).0, Err(Error::Entry));
+        disk[7][0] = b'X';
+        disk[7][32] = 0xe5;
+        assert_eq!(run(&disk).0, Err(Error::Missing));
+    }
+
+    #[test]
+    fn only_the_regular_short_file_in_one_data_cluster_is_accepted() {
+        for (at, value) in [
+            (11, 0x10),
+            (11, 8),
+            (11, 15),
+            (20, 1),
+            (21, 1),
+            (26, 0),
+            (26, 1),
+            (27, 4),
+            (28, 0),
+            (28, 65),
+            (31, 1),
+        ] {
+            let mut disk = image(5, 0, b"x");
+            disk[7][at] = value;
+            assert_eq!(run(&disk), (Err(Error::Entry), vec![576, 583]));
+        }
+        let mut outside = image(953, 0, b"x");
+        outside[7][26..28].copy_from_slice(&954u16.to_le_bytes());
+        assert_eq!(run(&outside).0, Err(Error::Entry));
+        for bad in [b'\n', b'"', 0x7f, 0xff] {
+            assert_eq!(run(&image(5, 0, &[bad])).0, Err(Error::Text));
+        }
+    }
+
+    #[test]
+    fn both_fat_entries_must_agree_on_end_of_chain_before_reading_data() {
+        for (first, second, valid) in [
+            (0xff8, 0xff8, true),
+            (0xff7, 0xff7, false),
+            (0xfff, 0xff8, false),
+            (0, 0, false),
+            (7, 7, false),
+            (0xfff, 7, false),
+            (7, 0xfff, false),
+        ] {
+            let mut disk = image(2, 0, b"x");
+            for (n, value) in [(1, first as u16), (4, second as u16)] {
+                disk[n][3..5].copy_from_slice(&value.to_le_bytes());
+            }
+            let (result, reads) = run(&disk);
+            if valid {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result, Err(Error::Chain));
+                assert_eq!(reads, [576, 583, 577, 580]);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_reads_stop_immediately() {
+        let disk = image(5, 0, b"x");
+        for fail in 0..5 {
+            let mut calls = 0;
+            let result = hello([PART].into_iter(), 1536, |at, bytes| {
+                calls += 1;
+                if calls == fail + 1 {
+                    return Err(Error::Read);
+                }
+                *bytes = disk[at as usize - 576];
+                Ok(())
+            });
+            assert_eq!(result.err(), Some(Error::Read));
+            assert_eq!(calls, fail + 1);
+        }
+    }
+}
