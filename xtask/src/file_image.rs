@@ -53,7 +53,15 @@ fn image(file: Option<(usize, u16, &[u8])>) -> Vec<u8> {
     disk
 }
 
-pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 4]> {
+/// Keep the file and both entry arrays intact. Only the low bit of one
+/// header's CRC-32 field (UEFI 2.10, table 5.5) differs from nvme-file.
+fn damaged_header(lba: u64) -> Vec<u8> {
+    let mut disk = image(Some((0, 5, b"Hello from Bismuth!")));
+    disk[(lba * gpt_image::BLOCK_BYTES) as usize + 16] ^= 1;
+    disk
+}
+
+pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
     let case = |name: &'static str,
                 contents: fn() -> Vec<u8>,
                 line: &str,
@@ -101,6 +109,19 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 4]> {
         };
         Ok(run)
     };
+    // One valid header still lets the GPT reader list the partitions.
+    // Stop there, after block zero, two headers and one array (four reads).
+    let refused = |name, contents, copy: &str, health: &str| -> Result<Scenario> {
+        let mut run = case(name, contents, "ERROR: unsupported test volume", 7)?;
+        let table = line_starting(&run, "BISMUTH KERNEL GPT ")?;
+        run.lines[table] = format!(
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy={copy} mbr=protective disk={} entries={} used={} {health}",
+            gpt_image::DISK.text(),
+            gpt_image::ENTRIES,
+            gpt_image::PARTITIONS.len()
+        );
+        Ok(run)
+    };
     Ok([
         case(
             "nvme-file",
@@ -125,6 +146,18 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 4]> {
             || image(Some((0, 5, b"Hello from Bismuth!"))),
             "ERROR: test disk read failed",
             15,
+        )?,
+        refused(
+            "nvme-file-bad-primary",
+            || damaged_header(1),
+            "backup",
+            "primary=header-checksum backup=ok",
+        )?,
+        refused(
+            "nvme-file-bad-backup",
+            || damaged_header(gpt_image::BLOCKS - 1),
+            "primary",
+            "primary=ok backup=header-checksum",
         )?,
     ])
 }
