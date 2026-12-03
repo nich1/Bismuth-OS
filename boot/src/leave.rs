@@ -396,6 +396,13 @@ mod tests {
     }
 
     #[test]
+    fn a_map_that_exactly_fills_the_buffer_ends_boot_services() {
+        let (result, made) = run(script(&[read(SUCCESS, CAPACITY, 19)], &[SUCCESS]));
+        assert_eq!(result, Ok(map(CAPACITY)));
+        assert_eq!(made, calls(&[Call::Exit(19)]));
+    }
+
+    #[test]
     fn a_stale_key_reads_the_map_again_into_the_same_buffer() {
         let maps = [read(SUCCESS, NEEDED, 7), read(SUCCESS, NEEDED + STRIDE, 8)];
         let (result, made) = run(script(&maps, &[INVALID_PARAMETER, SUCCESS]));
