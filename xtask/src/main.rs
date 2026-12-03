@@ -1610,6 +1610,16 @@ fn check_kernel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type ReproBuild = Box<dyn Fn(&Path, &[&str]) -> Result<PathBuf>>;
+
+#[cfg(test)]
+thread_local! {
+    // Take the private roots and their builder together, before any cleanup.
+    static REPRO_INPUTS: std::cell::Cell<Option<(PathBuf, PathBuf, ReproBuild)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds the normal kernel in this repository and in a copy of it in a
 /// folder of the system's temporary folder, and fails unless the linker's,
 /// the full and the lean kernel files are the same bytes in both. Returns a
@@ -1617,6 +1627,10 @@ fn check_kernel() -> Result<()> {
 fn check_reproducible() -> Result<String> {
     let here = root();
     let there = env::temp_dir().join(format!("bismuth-reproducible-{}", std::process::id()));
+    #[cfg(test)]
+    let (here, there, build_kernel_in) = REPRO_INPUTS
+        .take()
+        .unwrap_or_else(|| (here, there, Box::new(build_kernel_in)));
     if there.exists() {
         fs::remove_dir_all(&there)
             .map_err(|error| format!("could not clear {}: {error}", there.display()))?;
@@ -5243,6 +5257,99 @@ mod tests {
             error,
             "section 2 and the sections moved before it take more bytes than follow the loaded contents"
         );
+    }
+
+    #[test]
+    fn reproducible_rule_checks_all_three_outputs_and_cleans_up() {
+        use super::{REPRO_INPUTS, check_reproducible, full_kernel, lean_kernel, linked_kernel};
+        use std::{fs, rc::Rc};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for case in [
+            "equal",
+            "linker's",
+            "full",
+            "lean",
+            "failed build",
+            "missing",
+        ] {
+            let parent = std::env::temp_dir().join(format!(
+                "bismuth-repro-rule-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&parent).unwrap();
+            let fixture = Fixture(parent);
+            let here = fixture.0.join("source");
+            let there = fixture.0.join("copy");
+            fs::create_dir(&here).unwrap();
+            fs::write(here.join("marker"), case).unwrap();
+
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorded = Rc::clone(&calls);
+            let source = here.clone();
+            let copy = there.clone();
+            let build = move |root: &Path, features: &[&str]| {
+                assert!(features.is_empty());
+                assert!(root == source || root == copy);
+                recorded.borrow_mut().push(root.to_owned());
+                assert_eq!(fs::read_to_string(root.join("marker")).unwrap(), case);
+                if root == copy && case == "failed build" {
+                    return Err("second build failed".into());
+                }
+                fs::create_dir_all(linked_kernel(root).parent().unwrap()).unwrap();
+                for (name, path, bytes) in [
+                    ("linker's", linked_kernel(root), "linked"),
+                    ("full", full_kernel(root), "full"),
+                    ("lean", lean_kernel(root), "abc"),
+                ] {
+                    if root == copy && case == "missing" && name == "full" {
+                        continue;
+                    }
+                    let mut output = bytes.as_bytes().to_vec();
+                    if root == copy && case == name {
+                        output[0] ^= 1;
+                    }
+                    fs::write(path, output).unwrap();
+                }
+                Ok(lean_kernel(root))
+            };
+            REPRO_INPUTS.set(Some((here.clone(), there.clone(), Box::new(build))));
+            let result = check_reproducible();
+            assert_eq!(*calls.borrow(), [here, there.clone()]);
+            assert!(!there.exists(), "copy left after {case}");
+            match case {
+                "equal" => assert_eq!(result, Ok(
+                    "the same kernel files from another folder (linker's 6 bytes, full 4 bytes, lean 3 bytes)".into()
+                )),
+                "failed build" => assert_eq!(result, Err("second build failed".into())),
+                "missing" => {
+                    let error = result.unwrap_err();
+                    assert!(error.starts_with(&format!("could not read {}: ", full_kernel(&there).display())), "{error}");
+                }
+                name => {
+                    let size = match name {
+                        "linker's" => 6,
+                        "full" => 4,
+                        "lean" => 3,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(result, Err(format!(
+                        "the {name} kernel file differs when built in {}: {size} bytes here, {size} there",
+                        there.display()
+                    )));
+                }
+            }
+        }
     }
 
     #[test]
