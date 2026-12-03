@@ -255,9 +255,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 left.bytes,
                 left.map.descriptor_size,
                 segments.chain(own),
-                map,
-                acpi_root,
-                display,
+                (!cfg!(feature = "legacy-handoff")).then_some((map, acpi_root, display)),
                 left.space,
                 placed.handoff,
             );
