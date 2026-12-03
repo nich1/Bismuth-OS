@@ -105,6 +105,20 @@ fn is_ident_char(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
+// Rust Reference, Whitespace: tokens are separated by Pattern_White_Space.
+fn rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+// Approximate identifier continuations without a Unicode identifier table.
+// Keep combining marks with their word, but never absorb Rust whitespace.
+fn continues_word(c: char) -> bool {
+    is_ident_char(c) || (!c.is_ascii() && !rust_whitespace(c))
+}
+
 /// Splits Rust source into tokens, dropping whitespace and comments.
 fn tokens(source: &str) -> Result<Vec<Token>> {
     let chars: Vec<char> = source.chars().collect();
@@ -112,11 +126,7 @@ fn tokens(source: &str) -> Result<Vec<Token>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(c) = at(i) {
-        // Rust Reference, Whitespace: tokens are separated by Pattern_White_Space.
-        if matches!(
-            c,
-            '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
-        ) {
+        if rust_whitespace(c) {
             i += 1;
         } else if c == '/' && at(i + 1) == Some('/') {
             while at(i).is_some_and(|c| c != '\n') {
@@ -139,19 +149,20 @@ fn tokens(source: &str) -> Result<Vec<Token>> {
                 // name such as `'r#unsafe`. Since Rust 2021 a `#` straight
                 // after a lifetime can only be that raw form.
                 i += 1;
-                while at(i).is_some_and(is_ident_char) {
+                while at(i).is_some_and(continues_word) {
                     i += 1;
                 }
                 if at(i) == Some('#') {
                     i += 1;
-                    while at(i).is_some_and(is_ident_char) {
+                    while at(i).is_some_and(continues_word) {
                         i += 1;
                     }
                 }
             }
         } else if is_ident_char(c) {
             let start = i;
-            while at(i).is_some_and(is_ident_char) {
+            i += 1;
+            while at(i).is_some_and(continues_word) {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
@@ -173,7 +184,7 @@ fn tokens(source: &str) -> Result<Vec<Token>> {
                         // keyword. Valid Rust has no other form here.
                         let name_start = i + hashes;
                         i = name_start;
-                        while at(i).is_some_and(is_ident_char) {
+                        while at(i).is_some_and(continues_word) {
                             i += 1;
                         }
                         let name: String = chars[name_start..i].iter().collect();
@@ -487,6 +498,36 @@ mod tests {
         let source = "m!(unsafe safe fn a); m!(unsafe extern crate b);\n\
                       m!(unsafe extern safe fn c);";
         assert_eq!(counts(source), (0, 0));
+    }
+
+    #[test]
+    fn combining_marks_keep_unsafe_inside_an_identifier() {
+        for name in ["xunsafe", "x\u{301}unsafe", "r#x\u{301}unsafe"] {
+            let program =
+                format!("#![forbid(unsafe_code)]\nfn {name}() {{}}\nfn main() {{ {name}(); }}");
+            assert_eq!(
+                count_unsafe(&program).unwrap(),
+                UnsafeCounts::default(),
+                "{name:?}"
+            );
+            let with_attribute =
+                format!("fn {name}() {{}} #[unsafe(no_mangle)] fn real() {{ {name}(); }}");
+            assert_eq!(
+                count_unsafe(&with_attribute).unwrap(),
+                UnsafeCounts {
+                    attributes: 1,
+                    ..UnsafeCounts::default()
+                },
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn combining_marks_stay_in_ordinary_and_raw_lifetime_names() {
+        for name in ["'x\u{301}unsafe", "'r#x\u{301}unsafe"] {
+            assert!(tokens(name).unwrap().is_empty(), "{name:?}");
+        }
     }
 
     #[test]
