@@ -150,6 +150,61 @@ fn test_modules_and_tests_are_skipped() {
 }
 
 #[test]
+fn rust_whitespace_preserves_test_exclusions() {
+    for space in "\u{85}\u{200e}\u{200f}\u{2028}\u{2029}\t\n\u{b}\u{c}\r ".chars() {
+        for attribute in [
+            format!("#[cfg({space}test)]"),
+            format!("#[{space}cfg{space}(test{space})]"),
+            format!("#[cfg(all{space}(unix, all({space}test{space})))]"),
+            format!("#[{space}test{space}]"),
+        ] {
+            let text = format!(
+                "{attribute} fn hidden() {{ assert!(true); }}\n\
+                 fn café() -> bool {{ /* true /* false */ */ let _ = r#\"true\"#; false{space}}}"
+            );
+            let candidates = changes(&text).unwrap();
+            assert_eq!(candidates.len(), 1, "{text:?}");
+            let change = &candidates[0];
+            assert_eq!(change.kind, Kind::Bool);
+            assert_eq!(change.start, text.rfind("false").unwrap());
+            assert_eq!(&text[change.start..change.end], "false");
+            assert_eq!(change.replacement, "true");
+        }
+    }
+}
+
+#[test]
+fn rust_whitespace_separates_tokens_without_splitting_names() {
+    let text = "café\u{85}r#été\u{200e}'α\u{200f}123u8\u{2028}0x1\u{2029}1.\u{85}true";
+    let parts: Vec<_> = tokens(text)
+        .unwrap()
+        .into_iter()
+        .map(|token| (token.kind, &text[token.start..token.end]))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (Tok::Ident, "café"),
+            (Tok::Ident, "r#été"),
+            (Tok::Lifetime, "'α"),
+            (Tok::Int, "123u8"),
+            (Tok::Int, "0x1"),
+            (Tok::Float, "1."),
+            (Tok::Ident, "true"),
+        ]
+    );
+    assert_eq!(tokens("1.max(2)").unwrap()[0].kind, Tok::Int);
+    assert_eq!(tokens("r#\u{85}name").unwrap()[0].end, 1);
+    assert_eq!(tokens("'α").unwrap()[0].end, "'α".len());
+    // Non-breaking space is not Rust whitespace.
+    assert!(!tokens("\u{a0}").unwrap().is_empty());
+    assert_eq!(
+        kinds_in("macro_rules!\u{85}m { () => { true } } fn live() -> bool { false }"),
+        ["bool"]
+    );
+}
+
+#[test]
 fn a_cfg_that_requires_test_is_test_code() {
     // `test` alone, or among the conditions of `all`, at any depth of `all`.
     for attribute in [
@@ -1051,6 +1106,44 @@ fn path_modules_behind_test_modules_in_backslashes_and_raw_strings_are_found() {
         ]
     );
     assert_eq!(compiled.len(), 10, "{compiled:?}");
+}
+
+#[test]
+fn a_file_reached_through_test_code_first_is_still_the_packages_own() {
+    let scratch = Scratch(scratch_folder("test-code-first"));
+    let root = scratch.0.clone();
+    compiled_in_workspace(&root);
+    // `screen.rs` declared outside the tests after a test-only module that
+    // declares it too: the files are read last declared first, so it is
+    // reached through the test-only module before it is reached as one of
+    // xtask's own, and must be listed all the same.
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("written");
+    write(
+        "xtask/src/main.rs",
+        concat!(
+            "#[path = \"../../kernel/src/screen.rs\"]\nmod kernel_screen;\n",
+            "#[cfg(test)]\nmod helpers;\n",
+            "fn main() {}\n",
+        ),
+    );
+    write(
+        "xtask/src/helpers.rs",
+        "#[path = \"../../kernel/src/screen.rs\"]\nmod screen_under_test;\n",
+    );
+    let packages = workspace_packages(&root).expect("reads");
+    let xtask = packages.iter().find(|p| p.name == "xtask").expect("xtask");
+    let (files, compiled) = package_files(&root, xtask).expect("lists");
+    assert_eq!(files, ["kernel/src/screen.rs", "xtask/src/main.rs"]);
+    assert_eq!(
+        compiled
+            .iter()
+            .map(|c| (c.module.as_str(), c.declared_in.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("kernel_screen", "xtask/src/main.rs"),
+            ("screen_under_test", "xtask/src/helpers.rs")
+        ]
+    );
 }
 
 #[test]
@@ -2083,17 +2176,15 @@ fn a_copy_that_stops_building_unchanged_stops_the_run() {
 
 // The lock.
 
-/// A process id that no process has now: that of a program that ran and
-/// ended.
-fn ended_process() -> u32 {
-    let mut child = std::process::Command::new(std::env::current_exe().expect("this program"))
+/// A short-lived child. After waiting, the caller keeps it alive so its
+/// Windows process handle prevents PID reuse during the lookup.
+fn short_lived_child() -> std::process::Child {
+    std::process::Command::new(std::env::current_exe().expect("this program"))
         .args(["--exact", "no-such-test"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("started");
-    child.wait().expect("ended");
-    child.id()
+        .expect("started")
 }
 
 /// This test program's file name.
@@ -2182,7 +2273,9 @@ fn a_lock_left_by_a_killed_run_is_taken_over_and_its_test_program_stopped() {
     }
     let child = child.expect("the helper started its child");
     stops.0.push(child);
-    let dead = ended_process();
+    let mut ended = short_lived_child();
+    ended.wait().expect("ended");
+    let dead = ended.id();
     std::fs::write(
         &path,
         format!(
@@ -2256,5 +2349,112 @@ fn a_running_program_is_matched_by_its_name() {
         .expect("can tell")
         .expect("this process runs");
     assert!(process::same_program(&this_file_name(), &me), "{me}");
-    assert_eq!(process::running(ended_process()), Ok(None));
+    let mut ended = short_lived_child();
+    ended.wait().expect("ended");
+    assert_eq!(process::running(ended.id()), Ok(None));
+}
+
+#[test]
+fn explicit_tests_allow_test_only_helpers_but_keep_selection_checks() {
+    let root = crate::root();
+    let visible = crate::map_rows::repository_files(&root).expect("lists");
+    let mut options = Options {
+        file: Some(root.join("xtask/src/skills.rs").display().to_string()),
+        test: Some(process::words("--package xtask skills::")),
+        ..Options::default()
+    };
+    for package in [None, Some("xtask".to_string())] {
+        options.package = package;
+        let selected = target(&root, &options, &visible).expect("explicit helper selected");
+        assert_eq!(selected.files, ["xtask/src/skills.rs"]);
+        assert_eq!(selected.tests, process::words("--package xtask skills::"));
+        assert_eq!(selected.why, "given with --test");
+    }
+    options.package = Some("bismuth-timers".into());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("is not in the package")
+    );
+    options.package = Some("missing".into());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("no package")
+    );
+    options.package = None;
+    assert!(
+        target(&root, &options, &[])
+            .unwrap_err()
+            .contains("not a file git sees")
+    );
+    options.file = Some(root.join("docs/map.md").display().to_string());
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("not a Rust file")
+    );
+    options.file = Some(root.join("xtask/src/skills.rs").display().to_string());
+    options.test = None;
+    assert!(
+        target(&root, &options, &visible)
+            .unwrap_err()
+            .contains("not reached from")
+    );
+    options.file = None;
+    options.package = Some("xtask".into());
+    options.test = Some(process::words("--package xtask skills::"));
+    let selected = target(&root, &options, &visible).expect("package selected");
+    assert!(!selected.files.contains(&"xtask/src/skills.rs".into()));
+    assert!(!selected.files.contains(&"xtask/src/mutate/tests.rs".into()));
+}
+
+#[test]
+fn explicit_test_only_helpers_run_in_the_copy_without_mutating_tests() {
+    for helper in ["helper.rs", "tests.rs"] {
+        let scratch = Scratch(scratch_folder(&format!("explicit-helper-{helper}")));
+        let root = &scratch.0;
+        std::fs::create_dir_all(root.join("fixture/src")).expect("made");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"fixture\"]\nresolver = \"2\"\n",
+        )
+        .expect("written");
+        std::fs::write(
+            root.join("fixture/Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("written");
+        std::fs::write(
+            root.join("fixture/src/lib.rs"),
+            format!("#[cfg(test)]\n#[path = \"{helper}\"]\nmod helper;\n"),
+        )
+        .expect("written");
+        let file = format!("fixture/src/{helper}");
+        std::fs::write(root.join(&file), "fn below(a: u8, b: u8) -> bool { a < b }\n#[test]\nfn strict() { assert!(!below(2, 2)); assert!(below(1, 2)); }\n").expect("written");
+        let visible = mirror::all_files(root).expect("lists");
+        let before = snapshot(root);
+        let options = Options {
+            file: Some(root.join(&file).display().to_string()),
+            test: Some(process::words("--package fixture helper::")),
+            ..Options::default()
+        };
+        let selected = target(root, &options, &visible).expect("explicit helper selected");
+        let (mutations, _) = super::chosen(root, &options, &selected).expect("scans");
+        assert_eq!(
+            mutations.len(),
+            1,
+            "only the helper's comparison, never its test"
+        );
+        assert_eq!(mutations[0].line, 1);
+        let (_copy, place) = copy_place(&format!("explicit-helper-copy-{helper}"));
+        let results =
+            plan_and_run(root, &options, &selected, visible, &place, &mut |_| {}).expect("runs");
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].1,
+            Verdict::Noticed(Some("helper::strict".into()))
+        );
+        assert_eq!(snapshot(root), before, "caller's source tree is unchanged");
+    }
 }

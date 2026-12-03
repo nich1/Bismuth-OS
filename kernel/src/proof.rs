@@ -661,6 +661,21 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_directory_reports_its_first_covered_block() {
+        // Blocks 131 and 132 in gigabyte 1 start in bitmap word 2 at bit 3.
+        let first = GIB + 131 * LARGE_PAGE_SIZE;
+        let reach = first + 2 * LARGE_PAGE_SIZE;
+        let bytes = structure(reach, &[(0, 0x800, 1), (first, 1024, 1)]);
+        let handoff = Handoff::read(&bytes).unwrap();
+        let mut memory = walked();
+        set(0x2000, 1, 0)(&mut memory);
+        assert_eq!(
+            check_map(&handoff, BASE, reach, 0x1000, entry_of(&memory)),
+            Err(ProofError::Missing(0xFFFF_8000_5060_0000))
+        );
+    }
+
+    #[test]
     fn an_extra_block_is_refused_inside_the_reach_or_past_it() {
         // Reserved memory, a device, and nothing at all.
         for index in [4, 6, 100] {
@@ -671,18 +686,22 @@ mod tests {
                 "{physical:#x}"
             );
         }
-        // At the reach, the last entry of the reach's directory, and a
-        // directory past it.
+        // At the reach and the last entry of the reach's directory.
         for (index, physical) in [(2, REACH), (511, 2 * GIB - 2 * MIB)] {
             assert_eq!(
                 walk_changed(set(0x4000, index, page(physical))),
                 Err(ProofError::PastReach(BASE + physical))
             );
         }
-        assert_eq!(
-            walk_changed(set(0x2000, 5, 0x3000 | 0b11)),
-            Err(ProofError::PastReach(BASE + 5 * GIB))
-        );
+        // A directory past the reach, including the final pointer slot.
+        // Each walk starts fresh so the earlier slot cannot hide the last.
+        for index in [5, 511] {
+            assert_eq!(
+                walk_changed(set(0x2000, index, 0x3000 | 0b11)),
+                Err(ProofError::PastReach(BASE + index as u64 * GIB)),
+                "directory-pointer slot {index}"
+            );
+        }
     }
 
     #[test]

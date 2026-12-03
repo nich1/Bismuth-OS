@@ -520,6 +520,11 @@ pub enum TimerError {
         /// The interval timer's.
         pit: u64,
     },
+    /// The HPET comparison's combined bracket, in nanoseconds, is too
+    /// wide to establish agreement.
+    ClockBracketWide(u64),
+    /// The HPET comparison's lower tick bound exceeds its upper bound.
+    ClockBracketReversed { low: u64, high: u64 },
     /// A counted wait ended at its bound, this many turns, before its
     /// reference time was up.
     SpinLimit(u64),
@@ -948,11 +953,13 @@ pub const ASKED_HZ: u64 = 100;
 pub const TICKS: u64 = 10;
 
 /// The periodic initial count for `asked` Hz on a timer that counts `rate`
-/// Hz: `rate / asked`, rounded to the nearest, from 1 to 2^32 - 1.
+/// Hz: `rate / asked`, rounded to the nearest with halves up, from 1 to
+/// 2^32 - 1. A zero request uses 1 Hz.
 pub fn periodic_count(rate: u64, asked: u64) -> Result<u32, TimerError> {
-    let count = Rate::hz(rate)
-        .and_then(|rate| rate.to_ticks(1_000_000_000 / asked.max(1), Rounding::Nearest))
-        .map_err(|_| TimerError::Rate(rate))?;
+    let asked = asked.max(1);
+    // Compare the remainder with half the divisor without doubling it.
+    // If the quotient is u64::MAX the divisor is 1 and the remainder is 0.
+    let count = rate / asked + u64::from(rate % asked >= asked.div_ceil(2));
     match u32::try_from(count) {
         Ok(count) if count > 0 => Ok(count),
         _ => Err(TimerError::Rate(rate)),
@@ -975,12 +982,12 @@ pub const LEAST_PERCENT: u64 = 70;
 /// exactly, and the least [`LEAST_PERCENT`] allows; refused if it does not
 /// fit in 64 bits.
 pub fn elapsed_bounds(ticks: u64, asked: u64) -> Result<(u64, u64), TimerError> {
-    let exact = ticks
-        .checked_mul(1_000_000_000)
-        .ok_or(TimerError::TickCount(ticks))?
-        / asked.max(1);
-    // At most `exact`, so neither step can overflow.
-    let least = exact / 100 * LEAST_PERCENT;
+    let exact = Rate::hz(asked.max(1))
+        .and_then(|rate| rate.to_nanoseconds(ticks, Rounding::Down))
+        .map_err(|_| TimerError::TickCount(ticks))?;
+    // Scale the whole hundreds and their remainder separately so the
+    // product fits even when `exact` is u64::MAX.
+    let least = exact / 100 * LEAST_PERCENT + exact % 100 * LEAST_PERCENT / 100;
     Ok((exact, least))
 }
 
@@ -1064,17 +1071,11 @@ pub const CHECK_NS: u64 = 10_000_000;
 /// (`docs/kernel.md`, "Calibrating the timer"). A period misstated by a
 /// factor of two is 100% out.
 pub const CLOCK_TOLERANCE_PERCENT: u64 = 1;
-/// How many times the comparison is made before the two are said to
-/// disagree: a host that stalls the guest for longer than the interval
-/// timer's 16-bit count lasts (54.9 ms) between two of its readings makes
-/// it lose a turn, which one attempt alone cannot tell from a wrong clock.
-/// A clock up to about 1% wrong is accepted by design. A clock more wrong
-/// than that can still pass: nothing limits how wide the bracket may be,
-/// so a host stall inside it widens the tolerance by the stall's length
-/// (a clock 2% wrong passes with a 100 µs stall at the wrong moment, one
-/// twice wrong with a 4.9 ms stall). That was not seen in 60 attempts in
-/// QEMU. Limiting the bracket's width, as the calibration does with
-/// [`WIDEST_BRACKET_NS`], is left for later.
+/// How many times the comparison is made before its last error is
+/// returned: a host stall can widen a bracket or lose a turn of the
+/// interval timer's 16-bit count (54.9 ms between readings). Each attempt
+/// must have a bracket no wider than [`WIDEST_BRACKET_NS`]. This limits
+/// uncertainty, not clock error to strictly 1%.
 pub const CHECK_ATTEMPTS: u64 = 3;
 
 /// The HPET's and the interval timer's times over the same stretch, in
@@ -1096,7 +1097,9 @@ pub struct ClockCheck {
 /// the interval timer's time lies within the HPET's bracket widened by
 /// [`CLOCK_TOLERANCE_PERCENT`] either way, so a delay between the
 /// readings widens the bracket rather than making a disagreement. The
-/// result gives the middle of the bracket as the HPET's time.
+/// result gives the middle of the bracket as the HPET's time. Reversed
+/// bounds, conversions that do not fit and a combined bracket wider than
+/// [`WIDEST_BRACKET_NS`] are refused before checking agreement.
 pub fn check_clocks(
     hpet: Rate,
     low: u64,
@@ -1104,11 +1107,20 @@ pub fn check_clocks(
     pit_ticks: u64,
     attempt: u64,
 ) -> Result<ClockCheck, TimerError> {
-    let ns =
-        |rate: Rate, ticks: u64, rounding| rate.to_nanoseconds(ticks, rounding).unwrap_or(u64::MAX);
-    let least = ns(hpet, low, Rounding::Down);
-    let most = ns(hpet, high, Rounding::Up);
-    let pit = ns(bismuth_timers::pit::RATE, pit_ticks, Rounding::Nearest);
+    let width = high
+        .checked_sub(low)
+        .ok_or(TimerError::ClockBracketReversed { low, high })?;
+    let ns = |rate: Rate, ticks: u64, rounding| {
+        rate.to_nanoseconds(ticks, rounding)
+            .map_err(|_| TimerError::TickCount(ticks))
+    };
+    let bracket = ns(hpet, width, Rounding::Up)?;
+    if bracket > WIDEST_BRACKET_NS {
+        return Err(TimerError::ClockBracketWide(bracket));
+    }
+    let least = ns(hpet, low, Rounding::Down)?;
+    let most = ns(hpet, high, Rounding::Up)?;
+    let pit = ns(bismuth_timers::pit::RATE, pit_ticks, Rounding::Nearest)?;
     let middle = least / 2 + most / 2;
     let percent = u128::from(CLOCK_TOLERANCE_PERCENT);
     let agree = u128::from(pit) * 100 >= u128::from(least) * (100 - percent)
@@ -1481,6 +1493,20 @@ pub fn push_timer_reason(line: &mut Line, error: TimerError) {
                 .push("ns pit=")
                 .push_decimal(pit)
                 .push("ns over the same stretch");
+        }
+        TimerError::ClockBracketWide(width) => {
+            line.push("the HPET comparison is inconclusive: bracket=")
+                .push_decimal(width)
+                .push("ns exceeds ")
+                .push_decimal(WIDEST_BRACKET_NS)
+                .push("ns");
+        }
+        TimerError::ClockBracketReversed { low, high } => {
+            line.push("the HPET comparison bounds are reversed: low=")
+                .push_decimal(low)
+                .push(" high=")
+                .push_decimal(high)
+                .push(" ticks");
         }
         TimerError::TickCount(ticks) => {
             line.push("no time for ")
@@ -2021,6 +2047,29 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_never_polls_past_its_turn_budget() {
+        let mut tally = Tally::new(Counter::Up64, 0);
+        let mut reads = 0;
+        let mut polls = 0;
+        let result = wait(
+            &mut tally,
+            1000,
+            7,
+            || {
+                reads += 1;
+                reads
+            },
+            || {
+                polls += 1;
+                (polls == 8).then_some(())
+            },
+            || {},
+        );
+        assert_eq!(result, Err(TimerError::SpinLimit(7)));
+        assert_eq!((reads, polls), (7, 7));
+    }
+
+    #[test]
     fn the_ticks_counted_are_those_the_waits_saw() {
         let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
         // Every read of the counter finds one more tick: a count read again
@@ -2107,6 +2156,49 @@ mod tests {
     }
 
     #[test]
+    fn the_second_wait_reports_a_backwards_clock_before_reading_another_tick() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        let mut clock = [10, 20, 35, 31].into_iter();
+        let mut ticks = [0, 1, 2].into_iter();
+        let mut pauses = 0;
+        let result = count_ticks(
+            hpet,
+            Counter::Up64,
+            || clock.next().expect("extra clock read"),
+            || ticks.next().expect("extra tick read"),
+            || pauses += 1,
+        );
+        assert_eq!(result, Err(TimerError::Backwards { from: 35, to: 31 }));
+        // The first tick was seen at 20. Only the turn at 35 paused.
+        assert_eq!((clock.len(), ticks.len(), pauses), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_second_wait_reports_a_stopped_clock_before_reading_another_tick() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        let (mut reads, mut polls, mut pauses) = (0, 0, 0);
+        let result = count_ticks(
+            hpet,
+            Counter::Up64,
+            || {
+                reads += 1;
+                reads.min(2)
+            },
+            || {
+                polls += 1;
+                u64::from(polls > 1)
+            },
+            || pauses += 1,
+        );
+        assert_eq!(result, Err(TimerError::StoppedWaiting(STALL_READS)));
+        // Initial samples, then the first tick. The last unchanged reading
+        // ends the second wait before it polls the ticks or pauses again.
+        assert_eq!(reads, 2 + STALL_READS);
+        assert_eq!(polls, 2 + STALL_READS - 1);
+        assert_eq!(pauses, STALL_READS - 1);
+    }
+
+    #[test]
     fn the_hpet_and_the_interval_timer_must_agree() {
         let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
         // 10 ms of the HPET bracketing 11,932 interval-timer ticks
@@ -2146,10 +2238,67 @@ mod tests {
                 "{ns}"
             );
         }
-        // A wide bracket, from a delay between readings, is not a
-        // disagreement.
-        assert!(check_clocks(hpet, 900_000, 1_200_000, ticks_for(11_000_000), 2).is_ok());
+        // A multi-millisecond bracket cannot establish agreement.
+        assert!(check_clocks(hpet, 900_000, 1_200_000, ticks_for(11_000_000), 2).is_err());
         assert_eq!(CHECK_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn clock_comparison_bounds_and_rounding() {
+        let hpet = Rate::hz(100_000_000).expect("rate");
+        assert!(check_clocks(hpet, 995_000, 1_005_000, 11_932, 3).is_ok());
+        assert_eq!(
+            check_clocks(hpet, 995_000, 1_005_001, 11_932, 1),
+            Err(TimerError::ClockBracketWide(100_010))
+        );
+        // 3 GHz: a width of 300001 ticks is 100000 1/3 ns.
+        let fractional = Rate::hz(3_000_000_000).expect("rate");
+        assert!(check_clocks(fractional, 29_850_001, 30_150_001, 11_932, 1).is_ok());
+        assert_eq!(
+            check_clocks(fractional, 29_850_001, 30_150_002, 11_932, 1),
+            Err(TimerError::ClockBracketWide(100_001))
+        );
+    }
+
+    #[test]
+    fn clock_comparison_rejects_reversed_bounds() {
+        let hpet = Rate::hz(100_000_000).expect("rate");
+        assert_eq!(
+            check_clocks(hpet, 1_000_010, 999_990, 11_932, 1),
+            Err(TimerError::ClockBracketReversed {
+                low: 1_000_010,
+                high: 999_990
+            })
+        );
+    }
+
+    #[test]
+    fn clock_comparison_rejects_conversion_overflow() {
+        let slow = Rate::hz(1).expect("rate");
+        // Width, low endpoint, high endpoint, and PIT independently.
+        for (low, high, pit, failed) in [
+            (0, u64::MAX, 11_932, u64::MAX),
+            (u64::MAX, u64::MAX, 11_932, u64::MAX),
+        ] {
+            assert_eq!(
+                check_clocks(slow, low, high, pit, 1),
+                Err(TimerError::TickCount(failed))
+            );
+        }
+        let two_ns = Rate::hz(500_000_000).expect("rate");
+        assert_eq!(
+            check_clocks(two_ns, u64::MAX / 2 + 1, u64::MAX / 2 + 2, 11_932, 1),
+            Err(TimerError::TickCount(u64::MAX / 2 + 1))
+        );
+        assert_eq!(
+            check_clocks(two_ns, u64::MAX / 2, u64::MAX / 2 + 1, 11_932, 1),
+            Err(TimerError::TickCount(u64::MAX / 2 + 1))
+        );
+        let hpet = Rate::hz(100_000_000).expect("rate");
+        assert_eq!(
+            check_clocks(hpet, 1_000_000, 1_000_000, u64::MAX, 1),
+            Err(TimerError::TickCount(u64::MAX))
+        );
     }
 
     #[test]
@@ -2391,10 +2540,63 @@ mod tests {
 
     #[test]
     fn the_periodic_count_is_the_rate_over_the_rate_asked() {
+        // The requested period at 60 Hz is not a whole number of nanoseconds.
+        // The three rates straddle a half count (62,499,990 / 60).
+        assert_eq!(periodic_count(62_499_990, 60), Ok(1_041_667));
+        assert_eq!(periodic_count(62_499_989, 60), Ok(1_041_666));
+        assert_eq!(periodic_count(62_499_991, 60), Ok(1_041_667));
+        assert_eq!(periodic_count(62_499_990, 100), Ok(625_000));
+        // The two sides of half a count for the largest (odd) divisor.
+        assert_eq!(
+            periodic_count(u64::MAX / 2, u64::MAX),
+            Err(TimerError::Rate(u64::MAX / 2))
+        );
+        assert_eq!(periodic_count(u64::MAX / 2 + 1, u64::MAX), Ok(1));
+        assert_eq!(periodic_count(u64::MAX, u64::MAX), Ok(1));
+        assert_eq!(periodic_count(0, 100), Err(TimerError::Rate(0)));
+        assert_eq!(periodic_count(25, 0), Ok(25)); // A zero request means 1 Hz.
+        let last = u64::from(u32::MAX) * 2;
+        assert_eq!(periodic_count(last - 1, 2), Ok(u32::MAX));
+        assert_eq!(periodic_count(last, 2), Ok(u32::MAX));
+        assert_eq!(periodic_count(last + 1, 2), Err(TimerError::Rate(last + 1)));
         assert_eq!(periodic_count(62_500_000, 100), Ok(625_000));
         assert_eq!(periodic_count(1_000_000_150, 100), Ok(10_000_002));
         assert_eq!(periodic_count(49, 100), Err(TimerError::Rate(49)));
         assert_eq!(periodic_count(1 << 40, 100), Err(TimerError::Rate(1 << 40)));
+    }
+
+    #[test]
+    fn elapsed_bounds_keep_the_percentage_of_partial_hundreds() {
+        assert_eq!(elapsed_bounds(1, 20_000_000), Ok((50, 35)));
+        assert_eq!(elapsed_bounds(99, 1_000_000_000), Ok((99, 69)));
+        assert!(check_elapsed(1, 20_000_000, 34).is_err());
+        assert_eq!(check_elapsed(1, 20_000_000, 35), Ok(()));
+        // Floor fractional nanoseconds, then floor the percentage of that time.
+        assert_eq!(elapsed_bounds(1, 30_000_000), Ok((33, 23)));
+        assert_eq!(elapsed_bounds(1, 3), Ok((333_333_333, 233_333_333)));
+        assert_eq!(elapsed_bounds(0, 0), Ok((0, 0)));
+        assert_eq!(elapsed_bounds(1, 0), Ok((1_000_000_000, 700_000_000)));
+    }
+
+    #[test]
+    fn elapsed_bounds_refuse_only_an_overflowing_result() {
+        assert_eq!(
+            elapsed_bounds(u64::MAX, u64::MAX),
+            Ok((1_000_000_000, 700_000_000))
+        );
+        assert_eq!(
+            elapsed_bounds(u64::MAX, 1_000_000_000),
+            Ok((u64::MAX, 12_912_720_851_596_686_130))
+        );
+        let last = u64::MAX / 2;
+        assert_eq!(
+            elapsed_bounds(last, 500_000_000),
+            Ok((u64::MAX - 1, 12_912_720_851_596_686_129))
+        );
+        assert_eq!(
+            elapsed_bounds(last + 1, 500_000_000),
+            Err(TimerError::TickCount(last + 1))
+        );
     }
 
     #[test]
@@ -2588,8 +2790,22 @@ mod tests {
             interrupt_error_line(InterruptError::ReturnPathTick).as_str(),
             "BISMUTH KERNEL INTERRUPTS ERROR: a timer tick did not return as it must"
         );
+        assert_eq!(
+            timer_error_line(TimerError::ClockBracketWide(100_001)).as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the HPET comparison is inconclusive: bracket=100001ns exceeds 100000ns"
+        );
+        assert_eq!(
+            timer_error_line(TimerError::ClockBracketReversed { low: 12, high: 10 }).as_str(),
+            "BISMUTH KERNEL TIMER ERROR: the HPET comparison bounds are reversed: low=12 high=10 ticks"
+        );
         // The longest timer lines fit too.
         for error in [
+            TimerError::ClockBracketWide(u64::MAX),
+            TimerError::ClockBracketReversed {
+                low: u64::MAX,
+                high: u64::MAX,
+            },
+            TimerError::TickCount(u64::MAX),
             TimerError::Backwards {
                 from: u64::MAX,
                 to: u64::MAX,

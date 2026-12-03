@@ -217,13 +217,30 @@ are, how a pixel holds a colour (the pixel format: red-green-blue or
 blue-green-red bytes, bit masks, or no frame buffer at all), how many
 pixels a line takes in memory, and where the *frame buffer* is: the
 memory whose bytes are the pixels on the screen. Just before it leaves
-the firmware, while boot services still run, the boot stage asks for the
-protocol with `LocateProtocol` (section 7.3), which gives the first
-instance the firmware has on any handle, reads the protocol's mode
-structure and copies out the mode's 36 bytes of information and the frame
-buffer's address and size (`boot/src/uefi/graphics.rs`). It does not
-change the mode, and it checks nothing about its layout: what is recorded
-is decided in `boot/src/display.rs`, which has no firmware code, and the
+the firmware, while boot services still run, the boot stage first asks
+for the protocol on the firmware's console-output handle: its reference
+to the active text-output device (`ConsoleOutHandle`, section 4.3).
+It uses `OpenProtocol` (section 7.3.9). If the handle is absent, that
+service is missing, the lookup fails or the returned interface is null,
+it falls back to `LocateProtocol` (section 7.3.16), which gives the first
+instance the firmware has on any handle. If both lookups fail, the
+reported status is the fallback's, when it supplies one.
+
+UEFI requires the console handle to support text output, but does not
+require a Graphics Output Protocol on that same handle. This preference
+uses one directly exposed there; it does not follow device paths to find
+another graphics device associated with the console. The fallback can
+therefore select a display other than the firmware's text console.
+
+The boot stage reads the selected protocol's mode structure and copies
+out the mode's 36 bytes of information and the frame buffer's address
+and size (`boot/src/uefi/graphics.rs`). The firmware keeps those
+structures while boot services run; copying them lets the kernel use
+the information after those services end. A selected protocol with no
+usable mode does not cause a second lookup on another display. The boot
+stage does not change the mode, and it checks nothing about its layout:
+what is recorded is decided in `boot/src/display.rs`, which has no
+firmware code, and the
 kernel checks the mode (`docs/kernel.md`, "The screen"). It records
 nothing, which is not a failure, when there is no protocol, no mode
 structure, mode information missing or shorter than 36 bytes, or a mode
@@ -253,8 +270,9 @@ in the machine's memory, it reports mode 1 of 3: 800 by 600, format 1,
 bytes, enough for the largest of the three modes, 1024 by 768; the kernel
 refuses that frame buffer (`docs/kernel.md`, "The screen").
 
-The firmware's text console, which until now wrote on the same screen,
-leaves it as it is; the kernel clears it when it takes it over.
+The firmware leaves its text console's screen as it is. The kernel clears
+the selected display when it takes it over; on QEMU's standard VGA device
+this is the same screen.
 
 ### Leaving the firmware
 
@@ -347,8 +365,9 @@ build with the `damage-handoff` feature also damages the structure's
 marker once it is written, the one with `damage-physical-map` moves
 the map's base 4 KiB off 2 MiB, and the one with `move-physical-map`
 moves it by 512 GiB, under top-level entry 257, for the boot test. The
-ones with `drop-acpi-root`, `move-acpi-root` and `unlisted-acpi-root`
-record no root pointer, one at 2 GiB or one at 640 KiB instead of the
+ones with `drop-acpi-root`, `move-acpi-root`, `unlisted-acpi-root` and
+`ram-acpi-root` record no root pointer, one at 2 GiB, one at 640 KiB,
+or one at 4 KiB in mapped usable RAM instead of the
 firmware's, and the one with `damage-madt` flips one bit of the
 firmware's MADT (the low bit of its OEM revision, byte 24) while boot
 services run, finding it with the ACPI reader through the identity
@@ -357,11 +376,18 @@ points the table of tables' first entry at 640 KiB, which the memory map
 does not list, and sets its checksum again, so that the kernel must skip
 that table and carry on. The one with `damage-mcfg` flips the same bit of
 the firmware's MCFG, so that the kernel must skip it and do without the
-PCI buses; the one with `damage-madt-copy` writes a copy of the MADT,
+PCI buses; the one with `damage-hpet` flips it in the firmware's HPET
+table, so that the kernel must skip it and fall back to the interval
+timer; the one with `damage-madt-copy` writes a copy of the MADT,
 that bit flipped, over the table the table of tables lists first (QEMU's
 FACP, which the kernel does not read, and longer than the MADT), so that
 a damaged MADT is listed before the good one and the kernel must skip
-the first and read the second.
+the first and read the second. The one with `unreadable-tables` writes a
+new table of tables over that same first table: the XSDT's header, nine
+entries naming 640 KiB, then the XSDT's other entries, its length and
+checksum set again, and points the root pointer's XSDT address at it,
+setting its extended checksum again, so that the kernel must skip more
+tables than it gives lines to.
 
 ### How the kernel is entered
 
@@ -480,12 +506,13 @@ its own segment, task state segment and interrupt tables
 address, makes the window into bytes (`kernel/src/handoff.rs`) and reads
 the structure with the `handoff` library's reader. If either fails it
 prints `BISMUTH KERNEL HANDOFF ERROR:` and what is wrong (for example
-`the marker is wrong`) and stops the same way; otherwise it prints
-`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`: the
-number of regions, the reader's sum of usable pages, and the sum of the
-pages of the kernel's own kind. A structure of version 1.0, which has no
-physical map, is refused with `BISMUTH KERNEL HANDOFF ERROR: version 1.0
-has no physical map`. Then it checks the map of physical memory from its
+`the marker is wrong`) and stops the same way. After reading the structure,
+the kernel looks for the physical map. Version 1.0 has none, so the kernel
+prints `BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map`
+and stops. With valid map fields it prints
+`BISMUTH KERNEL MEMORY regions=<n> usable=<pages> kernel=<pages>`, giving
+the number of regions, the reader's sum of usable pages, and the sum of the
+pages of the kernel's own kind. Then it checks the map of physical memory from its
 own side (`docs/kernel.md`, "The map of physical memory"). The rest of
 the list it does not check: a broken mapping or a missing `NXE` makes it
 fault instead, and the boot stage's own checks come first.
@@ -761,9 +788,11 @@ address range: its first byte goes at `0xFFFF_FFFF_8000_0000`. Its ELF file
 is a *fixed-address executable*, so loading it needs no fixing up of
 addresses. The settings that do this are in `.cargo/config.toml`. The kernel
 has one loadable segment per kind of permission: one read-only, one read and
-execute (the code), and one read and write for data it changes (today
-only eight bytes, brought in by the Rust core library). Each segment starts on a page
-of its own, so each can be given its own permissions.
+execute (the code), and one read and write for data it changes. The boot
+stage copies the writable segment's initial values from the file and leaves
+the rest of the segment zeroed. The kernel uses some of that memory for its
+interrupt table and emergency stacks. Each segment starts on a page of its
+own, so each can be given its own permissions.
 
 **The reader** is the `elf` library (`bismuth-elf`). Given the bytes of a
 file, it checks the header and the segment table and returns the entry point
@@ -810,14 +839,18 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    structure's marker after writing it, a third with `damage-physical-map`,
    which moves the physical map's base in it off 2 MiB, a fourth with
    `move-physical-map`, which moves the base by 512 GiB to where nothing
-   is mapped, four more with `drop-acpi-root`, `move-acpi-root`,
-   `unlisted-acpi-root` and `damage-madt` (kept in target/boot-no-acpi,
-   target/boot-moved-acpi, target/boot-unlisted-acpi and
+   is mapped, five more with `drop-acpi-root`, `move-acpi-root`,
+   `unlisted-acpi-root`, `ram-acpi-root` and `damage-madt` (kept in
+   target/boot-no-acpi, target/boot-moved-acpi, target/boot-unlisted-acpi,
+   target/boot-ram-acpi and
    target/boot-damaged-madt), one with `move-listed-table` (kept in
    target/boot-moved-table), one with `damage-mcfg` (kept in
    target/boot-damaged-mcfg), one with `damage-madt-copy` (kept in
-   target/boot-damaged-madt-copy), one more
-   kernel file for each of the kernel's `fault-*` features, which
+   target/boot-damaged-madt-copy), one with `damage-hpet` (kept in
+   target/boot-damaged-hpet), one with `unreadable-tables` (kept in
+   target/boot-unreadable-tables), and one with `legacy-handoff`, which
+   writes a version 1.0 hand-off (kept in target/boot-legacy). It builds
+   one more kernel file for each of the kernel's `fault-*` features, which
    make one fault each once the kernel's timer line, its walk of the PCI
    buses, its NVMe line and its screen line are printed, on the kernel's own address
    table,
@@ -881,7 +914,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are fifty-three scenarios: the forty-one rows of the table below,
+There are fifty-seven scenarios: the forty-five rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -927,12 +960,16 @@ otherwise, from 1 to 64 tables listed, every one read (six, five without
 the HPET), and from 1 to 24576 bytes of stack used by the reading
 (`docs/kernel.md`, "The ACPI tables"),
 then `BISMUTH KERNEL FRAMES covered=... held=... usable=... free=...
-in-use=... bitmap=...` with from the fewest usable pages to every page
-below the reach covered, from 0 to 256 pages held back below 1 MiB, as
-usable exactly the `FIRMWARE LEFT` line's usable pages less those held
-back, the free pages named, from 3 to 6 pages in use (74 to 114 with
-5 GiB: what the copy of the regions and the bitmap can take) and the
-block at any address, then `BISMUTH KERNEL ADDRESS SPACE root=...
+in-use=... bitmap=...`. The covered count ranges from the fewest usable
+pages to every page below the reach. The kernel holds back all usable
+pages below 1 MiB. The test accepts 1 to 256 held pages. A MiB holds
+256 pages of 4 KiB each. The serial output gives no independent count
+of usable pages below 1 MiB, so a partial holdback can pass if the
+reported totals agree. The usable count must equal the `FIRMWARE LEFT`
+line's usable pages less those held back. The test records the free pages
+and expects 3 to 6 pages in use (74 to 114 with 5 GiB) for the region
+copy and bitmap. That block must start at or above 1 MiB.
+Then `BISMUTH KERNEL ADDRESS SPACE root=...
 dropped=... checked=35 frames=1` with the kernel's own top-level table at
 any address and from 1 to 256 of the boot stage's lower-half entries
 dropped (2 seen; the exact count depends on the firmware build) and none
@@ -1022,8 +1059,8 @@ frames, in use one more for the walk's.
 | An empty file | `BISMUTH KERNEL FILE ERROR: file is empty` | 35 |
 | A file whose signature is damaged | `BISMUTH KERNEL FILE ERROR: ELF reader: BadSignature` | 35 |
 | A file cut off in the middle of the segment table | `BISMUTH KERNEL FILE ERROR: ELF reader: ProgramHeadersOutsideFile` | 35 |
-| The kernel moved to a low address | `BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000` | 35 |
-| The second segment moved onto the first one's page | `BISMUTH KERNEL PLACE ERROR: segments 0 and 1 share a page` | 35 |
+| The kernel moved to a low address with every loadable segment still aligned | `BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000` | 35 |
+| A nonempty loadable segment's header copied over another loadable header, so both describe the same pages | `BISMUTH KERNEL PLACE ERROR: segments 0 and 1 share a page` for the linked kernel, with the participating loadable segment numbers in file order | 35 |
 | The last segment grown to 64 MiB | `BISMUTH KERNEL PLACE ERROR: ... pages, more than the limit of 16384` | 35 |
 | The last segment grown by two pages the file does not fill | Started, with the pages and sum the test lays out from this file, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
 | The entry point moved to the start of the read-only segment | `BISMUTH KERNEL PLACE ERROR: entry point not in an executable segment` | 35 |
@@ -1031,6 +1068,7 @@ frames, in use one more for the walk's.
 | The real kernel file, on a processor without no-execute pages (QEMU's `-cpu qemu64,-nx`) | The `FILE OK` and `COPIED` lines, then `BISMUTH KERNEL MAP ERROR: the processor cannot mark pages no-execute` | 35 |
 | The kernel file built to panic once it has read the hand-off | Started up to the `MEMORY` line, then `BISMUTH KERNEL PANIC`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to damage the hand-off structure's marker | Started up to the `JUMP` line and the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the marker is wrong`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, with the `legacy-handoff` boot stage writing a version 1.0 header and its real regions | Through `BISMUTH KERNEL TABLES OK`, then `BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map`, before memory, map proof, ACPI or frame reporting, without a fault or kernel success line | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base off 2 MiB | Started up to the kernel's tables line, then `BISMUTH KERNEL HANDOFF ERROR: the physical map's fields are bad`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to move the physical map's base by 512 GiB, under top-level entry 257 | Started up to the `MEMORY` line, then `BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff808000000000`, then the kernel's `FAULT` line `vector=14 #PF error=0x0` with RIP in its code, RSP on its stack and CR2 under entry 257, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, with 5 GiB (`-m 5G`: 2 GiB from 0 and 3 GiB from 4 GiB) | Started, with from 1200000 to 1310720 usable pages, `reach=7168MiB blocks=2560 tables=6`, and a page written above 4 GiB, the ACPI line, then `BISMUTH KERNEL OK` | 65 |
@@ -1038,6 +1076,7 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to point the table of tables' first entry at 640 KiB, `listed-table-skipped` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the table at 0xa0000 is in memory the map does not cover`, the ACPI line with one table fewer read and `skipped=1`, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MCFG, `mcfg-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 3: the MCFG at [hex] fails its checksum` (QEMU's XSDT lists it fourth), the ACPI line with one table fewer read and `skipped=1`; then, in place of the walk's lines, `BISMUTH KERNEL PCI NO MCFG: the MCFG at [hex] fails its checksum` and `BISMUTH KERNEL PCI WALK entries=0 buses=0 functions=0 skipped=0 hosts=0 frames=0 in-use=...` with in use the `LEAK TEST` line's; the NVMe none line; the screen line with the frame buffer where bus 0's MiB would have been, at `0xffff808000003000`; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, started by the boot stage built to write a copy of the firmware's MADT with one bit flipped over the FACP, the table the XSDT lists first, `madt-copy-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at [hex] fails its checksum`, the ACPI line with one table fewer read and `skipped=1` and what QEMU's good MADT, listed after it, gives, and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to write a table of tables naming 640 KiB nine times and then QEMU's other five tables over the FACP and point the root pointer at it, `skip-lines-limited` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry <n>: the table at 0xa0000 is in memory the map does not cover` for each of entries 0 to 7, then `BISMUTH KERNEL ACPI SKIPPED 1 more`, never the line for entry 8, the ACPI line with nine tables fewer read than listed and `skipped=9` (`listed=14 read=5` seen), and the rest of a normal boot, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a USB controller (`-device qemu-xhci,addr=0x4`) and an NVMe controller over a 1 MiB image with a partition table (`-device nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=...,addr=0x5`, the image written by `xtask/src/gpt_image.rs`) added, `pci-devices` | Started, then the walk's lines with seven functions: the machine's five and `0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]` (xHCI) and `0000:00:05.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]` (NVMe), as QEMU's monitor lists them, `buses=1 functions=7 skipped=0 hosts=0 frames=0`; then, in place of the none line, `BISMUTH KERNEL NVME 0000:00:05.0 bar0=m64:[hex] size=0x4000 version=1.4.0 entries=2048 contiguous=1 stride=4 timeout=7500ms pages=4096-65536 enabled=1 ready=1 fatal=0 frames=0 in-use=...`: the first address register sized at 16 KiB, as the monitor gives it, the registers as the capture stored with the NVMe library has them, no table frame and in use the walk's; then `BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=...us was-master=1 master=0 command=0x3`: found enabled and ready, CC written, disabled and not ready after, no fatal status, the wait from 1 to 7,500,000 us (up to the controller's CAP.TO, which the kernel enforces itself, so a loaded host cannot fail it, and at least the one microsecond a moving clock gives, so a clock that does not move fails it; 60 to 120 us measured across runs), bus mastering found on and left off, the command register then reading I/O and memory decoding only; then `BISMUTH KERNEL NVME ENABLE 0000:00:05.0 msi=[none|0] msix=[none|0] asq=[hex] acq=[hex] data=[hex] aqa=0xff003f command=0x407 cc=0x460001 ready=1 fatal=0 waited=...us in-use=...`: the interrupt messages off, the kernel's three frames given as the admin queues and the buffer, 64 and 256 entries, bus mastering and Interrupt Disable on, CC enabled with 64- and 16-byte entries and 4 KiB pages, ready without fatal status within the same 1 to 7,500,000 us, three frames more in use; then `BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[str:40] serial="bismuth0" firmware=[str:8] namespaces=[1..=4294967295] max-transfer=524288 waited=...us left=enabled`: the model and the firmware revision as any printable string of their fields, since they are QEMU's defaults and differ by version (under 11.1.0 `"QEMU NVMe Ctrl"` and `"11.1.0"`), the serial and `mdts=7` given on its command line, at least one namespace (256 under 11.1.0), MDTS 7 of 4 KiB pages, the completion within 1 to 7,500,000 us, and the controller left enabled; then its first read of the disk (`docs/kernel.md`, "The first read"): `BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 id=... blocks=2048 capacity=... block=512` (the identifier any but the two reserved, the capacity 1 to 2048, both QEMU's own), `BISMUTH KERNEL NVME IO 0000:00:05.0 granted=...,... sq=[hex] cq=[hex] data=[hex] entries=64,256 in-use=...` (the queues granted 1 to 65,535 each, three frames more in use), `BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 primary=ok backup=ok`, one `BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=... type=... first=... last=... name="..."` line for each of the image's three partitions, exactly as the image has them, and `BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=11 kept=6; left enabled with its admin queues and I/O queue pair 1, nothing outstanding`; then the screen line with the frame buffer 16 KiB further on, at `0xffff808000107000`, the same two frames, the driver's six frames in use besides; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on `pci-devices`'s machine with the image's primary header's checksum wrong, its drive read-only (QEMU's firmware otherwise writes the primary back from the backup before the kernel runs), `nvme-gpt-backup` | `pci-devices`'s lines, but for the table: `BISMUTH KERNEL GPT 0000:00:05.0 copy=backup mbr=protective disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 primary=header-checksum backup=ok`, the same three partitions, and `reads=7` on the `LEFT` line (block 0, block 1, the backup's header and array) | 65 |
 | The real kernel file, on `pci-devices`'s machine with a blank 1 MiB image, read-only, `nvme-no-table` | `pci-devices`'s lines, but for the table: `BISMUTH KERNEL GPT 0000:00:05.0 none: block 0 is blank`, no partition line, and `reads=1` on the `LEFT` line | 65 |
@@ -1048,13 +1087,15 @@ frames, in use one more for the walk's.
 | The real kernel file, started by the boot stage built to give a root pointer at 2 GiB | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 reaches past the map of physical memory`, and never `BISMUTH KERNEL OK` | 67 |
 | The same, with 5 GiB | Started as with 5 GiB above, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x80000000 is in a 2 MiB block the map leaves out`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to give a root pointer at 640 KiB, in the legacy hole the memory map does not list but block 0 holds memory | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0xa0000 is in memory the map does not cover`, and never `BISMUTH KERNEL OK` | 67 |
+| The real kernel file, started by the boot stage built to give a root pointer at 4 KiB in mapped usable RAM, `acpi-root-in-usable-ram` | Started, then `BISMUTH KERNEL ACPI ERROR: the root pointer at 0x1000 is not in ACPI memory`, and never `BISMUTH KERNEL OK` | 67 |
 | The real kernel file, started by the boot stage built to flip one bit of the firmware's MADT | Started, then `BISMUTH KERNEL ACPI ERROR: the MADT at [hex] fails its checksum` (QEMU's is at 0xf778000; the only MADT listed, so the line names it and no count), and never `BISMUTH KERNEL OK`. The kernel prints the MADT's skip line just before, which this scenario does not look for | 67 |
 | The real kernel file, on a machine with no display device (`-vga none`) | Started, with `BISMUTH DISPLAY none: no graphics output protocol, status 0x800000000000000e` in place of the display line, no line for the display adapter (`0000:00:01.0`) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN none: the hand-off gives no display` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine whose only display is QEMU's `ramfb` device (`-vga none -device ramfb`) | Started, with `BISMUTH DISPLAY mode=... of ... width=800 height=600 format=1 per-line=800 masks=0x0,0x0,0x0,0x0 base=... size=3145728` in place of the display line, no line for the display adapter (`0000:00:01.0`, which `-vga none` leaves out; `ramfb` is not a PCI device) and `functions=4` on the walk's line, and `BISMUTH KERNEL SCREEN ERROR: the range shares a 2 MiB block the map maps at ...` in place of the screen line, then `BISMUTH KERNEL OK` | 65 |
 | The kernel file built with `wait-at-end` | As the real kernel file; after `BISMUTH KERNEL OK` the test captures the screen, which must be the kernel's lines as the `display` library's reading console renders them, pixel for pixel, and ends QEMU (`docs/testing.md`, "The screen") | 0 |
-| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth 200 characters long, so that it wraps) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
+| The kernel file built with `screen-scroll`, and so `wait-at-end`, `screen-scroll` | As the real kernel file, with forty lines `BISMUTH KERNEL SCROLL line=<n> ` and letters (`screen::scroll_line`; every fifth wraps, seven at 200 characters and the fortieth at 545 so it crosses the 512-byte line buffer) just before `BISMUTH KERNEL OK`: with the boot's own lines they scroll the 50 rows of cells many times. Then the test captures the screen and compares it as for the one above | 0 |
 | The kernel file built with `wait-at-end` and `fault-invalid-opcode` | As the `fault-invalid-opcode` scenario below; after its `FAULT` line the test captures the screen, which must show that line too | 0 |
 | The real kernel file, on a machine without an HPET (`-machine hpet=off`) | Started, as the real kernel's boot, but `BISMUTH KERNEL CLOCK pit channel=2 checked=0` and `clock=pit` on the timer line, the same ranges, and the screen a page sooner (`at=0xffff808000102000`, no HPET page before it, the same two table frames), then `BISMUTH KERNEL OK` | 65 |
+| The real kernel file, started by the boot stage built to flip one bit of the firmware's HPET table, `hpet-refused` | Started, then `BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum` (QEMU's XSDT lists it third), the ACPI line with one table fewer read and `skipped=1`; then, after the `IOAPIC` line, `BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails its checksum`, and from there the lines of the machine without an HPET above: the interval timer's `CLOCK` and `TIMER` lines and the screen a page sooner, though QEMU's HPET is there, since the kernel maps no HPET it refused; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, on a machine with neither an HPET nor an interval timer (`-machine hpet=off,pit=off`) | Started, up to the `IOAPIC` line, then `BISMUTH KERNEL TIMER ERROR: the reference clock did not move in 100000 reads` (about 3.4 s in all), and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to leave its timer's entry masked for the ticks | Started, up to the `CLOCK` line, then `BISMUTH KERNEL TIMER ERROR: no tick within 2000000 us`, after 2 s of the HPET (about 5.3 s in all), and never `BISMUTH KERNEL OK` | 67 |
 | The kernel file built to cut every usable region to 4 pages before it plans its frame tracker | Started, the ACPI line, then `BISMUTH KERNEL FRAMES ERROR: no usable range holds the copy of the regions and the bitmap, pages: ...` with from 3 to 6 pages (5 seen), and never `BISMUTH KERNEL OK` | 67 |
@@ -1082,10 +1123,11 @@ machine, a 256 MiB boot to the kernel's end took 3.2 s, the same boot
 without a display device 2.6 s, and the 5 GiB one 5.4 s. They were not
 timed on the code host's machines.
 
-The `qemu-exit`, `damage-handoff`, `damage-physical-map`,
+The `qemu-exit`, `legacy-handoff`, `damage-handoff`, `damage-physical-map`,
 `move-physical-map`, `drop-acpi-root`, `move-acpi-root`,
-`unlisted-acpi-root`, `damage-madt`, `move-listed-table`,
-`damage-mcfg`, `damage-madt-copy`, `panic-at-entry`, `fault-*`,
+`unlisted-acpi-root`, `ram-acpi-root`, `damage-madt`, `move-listed-table`,
+`damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,
+`panic-at-entry`, `fault-*`,
 `frames-no-room`, `nvme-stale-frames`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
@@ -1112,14 +1154,16 @@ structure.
 The structures in `boot/src/uefi.rs` and the files beside it follow the UEFI
 specification (version 2.10), declared by hand, and their comments name the
 sections: 2.3.4 for the identity mapping on x64, 4.3 for the system table
-(and its boot services pointer, read again after the exit in the test
-build, and its configuration table fields), 4.4 for the boot services
+(and its console-output handle, its boot services pointer, read again
+after the exit in the test build, and its configuration table fields),
+4.4 for the boot services
 table, 4.6 for the configuration table's entries and 4.6.1.1 for the two
 ACPI GUIDs, whose byte order in memory is appendix A's, 7.2 for memory and page allocation and
 for `GetMemoryMap`, the memory descriptor and its attribute bits
 (`EFI_MEMORY_SP`), 7.3 for looking up a
-protocol (`OpenProtocol`, and `LocateProtocol`, entry 37 of the boot
-services table), 7.4 for `ExitBootServices`, 9.1 for the Loaded Image
+protocol (`OpenProtocol`, section 7.3.9, and `LocateProtocol`, section 7.3.16,
+entry 37 of the boot services table), 7.4 for `ExitBootServices`, 9.1 for
+the Loaded Image
 Protocol, 12.4 for text output, 12.9 for the Graphics Output Protocol
 (its GUID, the protocol structure, its mode structure
 `EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE` and the mode information
@@ -1132,14 +1176,17 @@ boot services, and the reading and count of the map's descriptors, are in
 
 The ELF layouts in `elf/src/lib.rs` follow the System V ABI's ELF
 specification (chapters 4 and 5) and its x86-64 supplement, as the comments
-there cite. The `damage-madt` and `damage-mcfg` builds' one write to the
-MADT or the MCFG, and the `damage-madt-copy` build's copy of the MADT and
+there cite. The `damage-madt`, `damage-mcfg` and `damage-hpet` builds'
+one write to the MADT, the MCFG or the HPET table, and the
+`damage-madt-copy` build's copy of the MADT and
 its one write to it, rely on the ACPI reader, whose layouts follow ACPI
 6.5, chapter 5, and on the header's length being at byte 4 and its OEM
 revision at byte 24 (section 5.2.6); the
 `move-listed-table` build's writes on the checksum at byte 9 of the same
 header and on the entries from byte 36 of the RSDT and XSDT, 4 and 8
-bytes each (sections 5.2.7 and 5.2.8).
+bytes each (sections 5.2.7 and 5.2.8); the `unreadable-tables` build's
+on those and on the root pointer's length at byte 20, XSDT address at
+byte 24 and extended checksum at byte 32 (section 5.2.5.3).
 
 The address table layouts in `paging/src/lib.rs` follow the Intel 64 and
 IA-32 Architectures Software Developer's Manual, volume 3A, chapter 4

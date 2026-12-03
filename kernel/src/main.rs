@@ -335,14 +335,15 @@ fn prove_map(
     // SAFETY: the tables are only given to `translate` from the top-level
     // table in CR3, which asks for that table and the ones its entries lead
     // to, all tables the processor uses: the boot stage's own and the
-    // firmware's lower ones, in loader and boot-services memory, which the
-    // map covers. That holds if the hand-off's base is where the map is,
-    // which the first lookup checks: with another base the reads land
+    // firmware's lower ones, in kernel, loader and boot-services memory.
+    // The regions are the hand-off's. The guard proves eligibility, not
+    // that the claimed map base really maps those pages: the first lookup
+    // itself uses that map. With another base the reads can land
     // elsewhere in the kernel's half, where the boot stage's tables hold
     // only memory (the map, the kernel's own pages) and what the
     // firmware's top-level table had there (none under 257 in QEMU), and an
     // address with nothing mapped faults into the kernel's own report.
-    let mut tables = unsafe { physical::Tables::new(physical) };
+    let mut tables = unsafe { physical::Tables::new(physical, read.regions()) };
     let own = physical.address(root, 4096).map_err(outside)?;
     let found = bismuth_paging::translate(&mut tables, root, own);
     if let Some(outside) = tables.outside {
@@ -358,8 +359,8 @@ fn prove_map(
             // SAFETY: the walk reads `root`, the top-level table in CR3,
             // just shown to be the one read through the map, and the tables
             // its map entry leads to: the boot stage's, which the
-            // processor uses, in loader memory the map covers.
-            unsafe { physical.read_entry(table, index) }.ok()
+            // processor uses, in kernel memory the map covers.
+            unsafe { physical.read_entry(read.regions(), table, index) }.ok()
         },
     )?;
     let code = kernel_main as extern "sysv64" fn(u64, u64, u64) -> ! as usize as u64;
@@ -420,32 +421,9 @@ impl acpi::Memory for AcpiMemory<'_> {
 /// whose tokens it keeps for good, lent from its static.
 struct Memory {
     tracker: frames::Frames<'static>,
-    tables: TablesLoan,
+    tables: &'static mut frames::TableFrames,
     regions: frames::Copied<'static>,
     plan: frames::Plan,
-}
-
-/// The record of table frames as [`Memory`] holds it: the loan from its
-/// static, in a field that is not itself a reference, so that the steps
-/// that lend tables borrow it (`&mut memory.tables`) as they did when the
-/// record was a value inside `Memory`. The screen's step
-/// (`mirror::map`) borrows it so too, and was left as it is while another
-/// change rewrote that file; that change is in, so the field can now be
-/// the plain reference and those borrows `memory.tables`, a later change.
-struct TablesLoan(&'static mut frames::TableFrames);
-
-impl core::ops::Deref for TablesLoan {
-    type Target = frames::TableFrames;
-
-    fn deref(&self) -> &frames::TableFrames {
-        self.0
-    }
-}
-
-impl core::ops::DerefMut for TablesLoan {
-    fn deref_mut(&mut self) -> &mut frames::TableFrames {
-        self.0
-    }
 }
 
 /// The start of the line printed when the kernel cannot track its memory.
@@ -602,8 +580,8 @@ fn switch(
     let old = cpu::cr3() & cpu::CR3_ADDRESS;
     let kept = space::kept(physical.base(), old, |index| {
         // SAFETY: `old` is the top-level table in CR3, which the proof of
-        // the map showed is read through the map.
-        unsafe { physical.read_entry(old, index) }.ok()
+        // the map showed is read through the map; the regions are its copy.
+        unsafe { physical.read_entry(memory.regions.regions(), old, index) }.ok()
     })?;
     let (gdt, idt) = cpu::descriptor_bases();
     let (tss, interrupt_stacks) = takeover::fault_path();
@@ -618,7 +596,7 @@ fn switch(
         block: memory.plan.block,
     });
     space::check_needed(&points)?;
-    let before = lookups(physical, old, &points)?;
+    let before = lookups(physical, memory.regions.regions(), old, &points)?;
     space::check_before(&points, &before)?;
     // SAFETY: the regions are the kernel's copy and the map was proved.
     // Used to take the kernel's top-level table, whose token the record of
@@ -627,7 +605,7 @@ fn switch(
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };
@@ -656,12 +634,12 @@ fn switch(
     if cr3 != root {
         return Err(SpaceError::NotInCr3(cr3));
     }
-    let after = lookups(physical, root, &points)?;
+    let after = lookups(physical, memory.regions.regions(), root, &points)?;
     space::check_after(&points, &before, &after)?;
     space::check_root(&kept, root, |index| {
         // SAFETY: `root` is the top-level table in CR3 now, in usable
-        // memory the map covers.
-        unsafe { physical.read_entry(root, index) }.ok()
+        // memory the map covers; the regions are the kernel's copy.
+        unsafe { physical.read_entry(memory.regions.regions(), root, index) }.ok()
     })?;
     Ok(space::Switched {
         root,
@@ -674,14 +652,15 @@ fn switch(
 /// Looks every point up under `root`, the top-level table in CR3.
 fn lookups(
     physical: &physical::Physical,
+    regions: impl Iterator<Item = bismuth_handoff::Region> + Clone,
     root: u64,
     points: &[space::Point; space::POINTS],
 ) -> Result<[space::Found; space::POINTS], space::SpaceError> {
     // SAFETY: only for `translate` from `root`, the top-level table in CR3:
     // the boot stage's before the switch, the kernel's after, whose tables
     // below are the boot stage's and the firmware's, all in memory the map
-    // covers, proved.
-    let mut tables = unsafe { physical::Tables::new(physical) };
+    // covers, proved. The regions are the kernel's copy.
+    let mut tables = unsafe { physical::Tables::new(physical, regions) };
     let mut found = [None; space::POINTS];
     for (slot, point) in found.iter_mut().zip(points) {
         *slot = bismuth_paging::translate(&mut tables, root, point.address);
@@ -767,7 +746,7 @@ fn map_checked(
         physical::OwnTables::new(
             physical,
             &mut memory.tracker,
-            &mut memory.tables,
+            memory.tables,
             memory.regions.regions(),
         )
     };
@@ -784,14 +763,14 @@ fn map_checked(
     let planned = *registers.planned();
     // SAFETY: only for `translate_caching` from `root`, the top-level table
     // in CR3, whose tables are the kernel's and the boot stage's, in
-    // memory the map covers.
-    let mut reader = unsafe { physical::Tables::new(physical) };
-    for offset in (0..planned.length).step_by(bismuth_handoff::PAGE_SIZE as usize) {
+    // memory the map covers. The regions are the kernel's copy.
+    let mut reader = unsafe { physical::Tables::new(physical, memory.regions.regions()) };
+    for offset in (0..planned.length()).step_by(bismuth_handoff::PAGE_SIZE as usize) {
         let found =
-            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start + offset);
+            bismuth_paging::translate_caching(&mut reader, root, planned.virtual_start() + offset);
         if reader.outside.is_some() {
             return Err(space::DeviceError::NotAsMapped(
-                planned.virtual_start + offset,
+                planned.virtual_start() + offset,
             ));
         }
         space::check_mapped(&planned, offset, found)?;
@@ -962,7 +941,7 @@ fn track_frames(
     let tracker = frames::build(setup, &plan, copied.regions(), bitmap)?;
     Ok(Memory {
         tracker,
-        tables: TablesLoan(tables),
+        tables,
         regions: copied,
         plan,
     })

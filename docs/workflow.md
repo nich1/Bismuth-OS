@@ -17,7 +17,8 @@ most of the typing is not done by a person.
 
 The implementer and verifier use the most capable model. The explainer and
 runner use smaller ones, because their work is cheaper to check. The role
-definitions are in `.claude/agents/`.
+definitions are in `.claude/agents/`; they are plain text and hold for any
+agent, whichever tool runs it (`AGENTS.md`, "Whatever tool you are").
 
 ## The path of one task
 

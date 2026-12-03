@@ -9,8 +9,8 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,19 @@ mod handoff;
 #[cfg(test)]
 #[path = "../../boot/src/display.rs"]
 mod display;
+// The console GOP tests supply their own firmware table. Other boot functions,
+// public re-exports and the boot-only qemu-exit feature are unused on the host.
+#[cfg(test)]
+use boot_report as report;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../boot/src/memory.rs"]
+mod memory;
+#[cfg(test)]
+#[allow(dead_code, unused_imports, unexpected_cfgs)]
+#[path = "../../boot/src/uefi.rs"]
+mod uefi;
+
 // The same for sizing, building and checking the map of physical memory.
 #[cfg(test)]
 #[path = "../../boot/src/physical.rs"]
@@ -64,6 +77,10 @@ mod kernel_fault;
 #[cfg(test)]
 #[path = "../../kernel/src/physical.rs"]
 mod kernel_physical;
+// The real DMA lender runs against owned host backing in physical tests.
+#[cfg(test)]
+#[path = "../../kernel/src/dma.rs"]
+mod kernel_dma;
 #[cfg(test)]
 #[path = "../../kernel/src/proof.rs"]
 mod kernel_proof;
@@ -81,6 +98,10 @@ mod kernel_frames;
 #[cfg(test)]
 #[path = "../../kernel/src/space.rs"]
 mod kernel_space;
+// And for device mapping failure retention, without lending host memory.
+#[cfg(test)]
+#[path = "../../kernel/src/device.rs"]
+mod kernel_device;
 // And for what it programs the interrupt controllers with, its calibration
 // of the timer and its lines.
 #[cfg(test)]
@@ -93,6 +114,10 @@ use kernel_acpi as acpi;
 // tests, since the boot test is not one.
 #[path = "../../kernel/src/screen.rs"]
 mod kernel_screen;
+// And the actual text routing and refusal gate, without screen setup.
+#[cfg(test)]
+#[path = "../../kernel/src/mirror.rs"]
+mod kernel_mirror;
 // And for its walk of the PCI buses, which finds the device area's rules
 // as `crate::space`.
 #[cfg(test)]
@@ -809,14 +834,9 @@ fn kernel_physical_line(machine: &Machine) -> String {
     let (least, most) = machine.frame;
     format!(
         "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-         frame=[{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
+         frame=[proof-frame:{least}..={most}] stack=[1..={PROOF_STACK_LIMIT}]"
     )
 }
-
-/// The most usable pages the kernel can hold back below 1 MiB: all of it.
-/// QEMU's firmware lists 160 (0 to 0xA0000) with one processor and 159
-/// with two, keeping a page for starting the second.
-const HELD_PAGES: u64 = 256;
 
 /// The frames the kernel's leak test allocates and frees
 /// (`kernel/src/frames.rs`).
@@ -826,18 +846,21 @@ const LEAK_FRAMES: u64 = 2048;
 /// covers from the first usable frame above 1 MiB to the end of the last,
 /// between the fewest usable pages and every page below the reach; it is
 /// given exactly the boot stage's usable pages less the ones it held back
-/// below 1 MiB, named on the same line; the block it put in usable memory
+/// below 1 MiB on this fixture. The block must start at or above 1 MiB, its size
 /// is in use, and the rest free. The free and in-use pages are named for
 /// the leak test's line.
 fn frames_line(machine: &Machine) -> String {
     let (least, _) = machine.usable;
     let most = machine.reach * 256;
     let (fewest, block) = machine.block;
+    // All these fixtures have usable low memory. Its exact size depends
+    // on the firmware, but at most one MiB of pages can be held back.
+    let max_held = 0x10_0000 / place::PAGE_SIZE;
     format!(
-        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held=[held:0..={HELD_PAGES}] \
+        "BISMUTH KERNEL FRAMES covered=[{least}..={most}] held=[held:1..={max_held}] \
          usable=[=usable-held] free=[free:{}..={most}] in-use=[inuse:{fewest}..={block}] \
-         bitmap=[hex]",
-        least - HELD_PAGES - block
+         bitmap=[hex>=100000]",
+        least - max_held - block
     )
 }
 
@@ -1368,18 +1391,15 @@ fn line_matches(expected: &str, printed: &str) -> bool {
 /// number less `n`, where `n` is a decimal number or the name of a number
 /// recorded on an earlier line or earlier on this one; `[hex]` matches `0x` and
 /// every lowercase hexadecimal digit that follows, so it cannot be
-/// followed directly by text that starts with such a digit; `[str:<n>]`
+/// followed directly by text that starts with such a digit. `[hex>=<min>]`
+/// also requires the address to fit in a u64 and meet the hexadecimal
+/// lower bound. `[str:<n>]`
 /// matches a double-quoted string of at most `n` printable ASCII bytes
 /// (20h to 7Eh) without a double quote inside; and `[<a>|<b>|...]` matches
 /// one of the texts given, the longest that fits tried first and no other
 /// tried after it.
 /// Everything else must be the same.
 fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool {
-    if let Some(start) = expected.strip_suffix(BIT) {
-        return printed
-            .strip_prefix(start)
-            .is_some_and(|rest| rest == "0" || rest == "1");
-    }
     let mut found = Vec::new();
     let (mut expected, mut printed) = (expected, printed);
     while let Some(open) = expected.find('[') {
@@ -1426,7 +1446,8 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         }
         // `[hex]`: `0x` and one or more lowercase hexadecimal digits, for
         // an address the test cannot know.
-        if bounds == "hex" {
+        let hex_min = bounds.strip_prefix("hex>=");
+        if bounds == "hex" || hex_min.is_some() {
             let Some(hex) = after.strip_prefix("0x") else {
                 return false;
             };
@@ -1436,6 +1457,17 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
                     .len();
             if digits == 0 {
                 return false;
+            }
+            if let Some(min) = hex_min {
+                let (Ok(value), Ok(min)) = (
+                    u64::from_str_radix(&hex[..digits], 16),
+                    u64::from_str_radix(min, 16),
+                ) else {
+                    return false;
+                };
+                if value < min {
+                    return false;
+                }
             }
             (expected, printed) = (rest, &hex[digits..]);
             continue;
@@ -1449,6 +1481,10 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
             // less `n`. `n` may also be a name recorded before, on an
             // earlier line or earlier on this one.
             let (name, plus, minus) = match name.split_once(['+', '-']) {
+                // A complete captured name, such as proof-frame, is a reference itself.
+                Some(_) if found.iter().chain(named.iter()).any(|(key, _)| key == name) => {
+                    (name, 0, 0)
+                }
                 Some((short, n)) => {
                     // This line's first, then the latest of earlier lines'.
                     let known = found
@@ -1492,7 +1528,13 @@ fn line_matches_named(expected: &str, printed: &str, named: &mut Named) -> bool 
         }
         (expected, printed) = (rest, &after[digits..]);
     }
-    let matched = printed == expected;
+    let matched = if let Some(start) = expected.strip_suffix(BIT) {
+        printed
+            .strip_prefix(start)
+            .is_some_and(|rest| rest == "0" || rest == "1")
+    } else {
+        printed == expected
+    };
     if matched {
         named.extend(found);
     }
@@ -1631,16 +1673,26 @@ fn set_u64(file: &mut [u8], at: usize, value: u64) {
     file[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(test)]
+thread_local! {
+    // One call consumes both private paths, even when a read fails.
+    static KERNEL_CHECK_PATHS: std::cell::Cell<Option<(PathBuf, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Runs the ELF reader on the kernel file [`build`] produced, and checks
 /// that the full kernel file it left next to the build loads the same pages.
 fn check_kernel() -> Result<()> {
     let read = |path: PathBuf| {
         fs::read(&path).map_err(|error| format!("could not read {}: {error}", path.display()))
     };
-    let lean = read(kernel_image())?;
+    let (lean_path, full_path) = (kernel_image(), full_kernel(&root()));
+    #[cfg(test)]
+    let (lean_path, full_path) = KERNEL_CHECK_PATHS.take().unwrap_or((lean_path, full_path));
+    let lean = read(lean_path)?;
     print!("kernel file check passed: {}", describe_kernel(&lean)?);
     // The build that put the lean file on the disk left the full one here.
-    let full = read(full_kernel(&root()))?;
+    let full = read(full_path)?;
     let parse = |bytes| {
         bismuth_elf::Elf::parse(bytes)
             .map_err(|error| format!("the ELF reader rejected the kernel: {error:?}"))
@@ -1658,6 +1710,16 @@ fn check_kernel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type ReproBuild = Box<dyn Fn(&Path, &[&str]) -> Result<PathBuf>>;
+
+#[cfg(test)]
+thread_local! {
+    // Take the private roots and their builder together, before any cleanup.
+    static REPRO_INPUTS: std::cell::Cell<Option<(PathBuf, PathBuf, ReproBuild)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds the normal kernel in this repository and in a copy of it in a
 /// folder of the system's temporary folder, and fails unless the linker's,
 /// the full and the lean kernel files are the same bytes in both. Returns a
@@ -1665,6 +1727,10 @@ fn check_kernel() -> Result<()> {
 fn check_reproducible() -> Result<String> {
     let here = root();
     let there = env::temp_dir().join(format!("bismuth-reproducible-{}", std::process::id()));
+    #[cfg(test)]
+    let (here, there, build_kernel_in) = REPRO_INPUTS
+        .take()
+        .unwrap_or_else(|| (here, there, Box::new(build_kernel_in)));
     if there.exists() {
         fs::remove_dir_all(&there)
             .map_err(|error| format!("could not clear {}: {error}", there.display()))?;
@@ -1761,11 +1827,26 @@ fn snapshot(update: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    // A single call takes both inputs before it can return or unwind.
+    static SNAPSHOT_INPUTS: std::cell::Cell<Option<(Result<String>, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn snapshot_inputs() -> Result<(String, PathBuf)> {
+    #[cfg(test)]
+    if let Some((report, path)) = SNAPSHOT_INPUTS.take() {
+        return Ok((report?, path));
+    }
+    Ok((footprint_report()?, root().join(footprint::STORED)))
+}
+
 /// Fails, showing the difference, if the footprint report does not match the
 /// stored one.
 fn check_snapshot() -> Result<()> {
-    let report = footprint_report()?;
-    let stored = fs::read_to_string(root().join(footprint::STORED)).map_err(|error| {
+    let (report, path) = snapshot_inputs()?;
+    let stored = fs::read_to_string(path).map_err(|error| {
         format!(
             "could not read {}: {error}. Run `cargo xtask snapshot --update` to create it",
             footprint::STORED
@@ -1803,6 +1884,8 @@ struct Scenario {
     lines: Vec<String>,
     /// Lines the serial output must not contain anywhere.
     absent: Vec<String>,
+    /// Serial line prefixes that must not appear, including lines with values.
+    absent_prefixes: &'static [&'static str],
     /// The exit code QEMU must end with.
     exit_code: i32,
     /// The processor model QEMU imitates (its `-cpu` argument), or `None`
@@ -1847,6 +1930,7 @@ impl Scenario {
             kernel: kernel.map(<[u8]>::to_vec),
             lines: vec![BOOT_MARKER.to_string(), line],
             absent: Vec::new(),
+            absent_prefixes: &[],
             exit_code,
             cpu: None,
             fault: None,
@@ -1912,23 +1996,42 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     // gABI ch. 4, "ELF Header": `e_entry` is the eight bytes at 24; ch. 5,
     // "Program Header": `p_vaddr` is at 16 and `p_memsz` at 40 in a header.
     let loads = load_headers(kernel)?;
-    let (Some(&first), Some(&second), Some(&last)) = (loads.first(), loads.get(1), loads.last())
-    else {
+    let &[first, .., last] = loads.as_slice() else {
         return Err("the kernel needs two loadable segments for the boot scenarios".into());
     };
-    // Moved by a whole number of pages, so the ELF reader's alignment check
-    // still passes.
-    let low = |address: u64| address.wrapping_sub(place::KERNEL_BASE) + 0x20_0000;
+    // Aim for 2 MiB, rounding the distance down to a multiple of every
+    // loadable segment's alignment, including those with no memory.
+    // The ELF reader checked each alignment above one is a power of two.
+    let alignment = elf.segments().fold(place::PAGE_SIZE, |largest, segment| {
+        largest.max(segment.align)
+    });
+    let distance = (place::KERNEL_BASE - 0x20_0000) & !(alignment - 1);
+    let low = |address: u64| address.wrapping_sub(distance);
     let mut linked_low = kernel.to_vec();
     set_u64(&mut linked_low, 24, low(get_u64(kernel, 24)));
     for &at in &loads {
         set_u64(&mut linked_low, at + 16, low(get_u64(kernel, at + 16)));
     }
-    // The second segment moved onto the first one's first page, at the
-    // same place in the page.
+    // Duplicate a whole nonempty PT_LOAD so its address, file extent and
+    // alignment still agree. Placement numbers every loadable header,
+    // including empty ones, but compares only segments that take pages.
+    let mut nonempty = elf
+        .segments()
+        .enumerate()
+        .filter_map(|(index, segment)| (segment.memory_size != 0).then_some(index));
+    let source_index = nonempty.next().ok_or("no segment takes a page")?;
+    // With only one populated segment, use a different loadable slot.
+    let target_index = nonempty
+        .next()
+        .unwrap_or(if source_index == 0 { 1 } else { 0 });
     let mut shared_page = kernel.to_vec();
-    let address = get_u64(kernel, first + 16) & !0xFFF | get_u64(kernel, second + 16) & 0xFFF;
-    set_u64(&mut shared_page, second + 16, address);
+    let source = loads[source_index];
+    shared_page.copy_within(source..source + 56, loads[target_index]);
+    let shared_reason = format!(
+        "segments {} and {} share a page",
+        source_index.min(target_index),
+        source_index.max(target_index)
+    );
     // The last segment grown to the whole limit on its own.
     let mut too_large = kernel.to_vec();
     set_u64(
@@ -1958,24 +2061,15 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         ),
         &SMALL,
     );
-    // The last segment moved onto the last page of the address range, at
-    // the same place in the page.
+    // Give the last segment one byte of zero-filled memory at the start
+    // of the last page. With no file bytes, offset zero and page alignment,
+    // its ELF header is valid whatever the original segment contained.
     let mut top_page = kernel.to_vec();
-    set_u64(
-        &mut top_page,
-        last + 16,
-        get_u64(kernel, last + 16) | !(place::PAGE_SIZE - 1),
-    );
-    // And cut to the bytes it has in the file (`p_filesz`, at 32), and to
-    // no more than the rest of that page short of its last byte, so its
-    // end is still an address, which the ELF reader requires: the kernel's
-    // writable segment is mostly zeros that take no file space, but where
-    // it starts in its page moves with the code before it, and its file
-    // bytes can reach the page's end.
-    let in_page = get_u64(kernel, last + 16) & (place::PAGE_SIZE - 1);
-    let kept_bytes = get_u64(kernel, last + 32).min(place::PAGE_SIZE - 1 - in_page);
-    set_u64(&mut top_page, last + 32, kept_bytes);
-    set_u64(&mut top_page, last + 40, kept_bytes);
+    set_u64(&mut top_page, last + 8, 0); // p_offset
+    set_u64(&mut top_page, last + 16, !(place::PAGE_SIZE - 1)); // p_vaddr
+    set_u64(&mut top_page, last + 32, 0); // p_filesz
+    set_u64(&mut top_page, last + 40, 1); // p_memsz
+    set_u64(&mut top_page, last + 48, place::PAGE_SIZE); // p_align
     // The real kernel on a processor without no-execute pages: the
     // `qemu64` model, QEMU's default for this machine, with the feature
     // (CPUID 80000001h, EDX bit 20) taken away.
@@ -2010,7 +2104,7 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
             &linked_low,
             "entry point below 0xffffffff80000000",
         ),
-        Scenario::place_error("shared-page", &shared_page, "segments 0 and 1 share a page"),
+        Scenario::place_error("shared-page", &shared_page, &shared_reason),
         Scenario::place_error(
             "too-large",
             &too_large,
@@ -2065,6 +2159,8 @@ struct FaultLine {
     /// Where the address in CR2 must be, for a page fault; `None` means the
     /// line must have no `cr2`.
     cr2: Option<Range<u64>>,
+    /// RIP and CR2 must both equal the earlier proof frame in the map.
+    proof_frame: bool,
 }
 
 /// How every fault report starts.
@@ -2073,7 +2169,22 @@ const FAULT_MARKER: &str = "BISMUTH KERNEL FAULT ";
 impl FaultLine {
     /// Says why the kernel's fault report `line` is not this one, or `None`
     /// if it is.
-    fn mismatch(&self, line: &str) -> Option<String> {
+    fn mismatch(&self, line: &str, named: &Named) -> Option<String> {
+        let target = if self.proof_frame {
+            let Some((_, frame)) = named.iter().rev().find(|(name, _)| name == "proof-frame")
+            else {
+                return Some("fault report needs the earlier proof frame".to_string());
+            };
+            let Some(address) = frame
+                .checked_mul(place::PAGE_SIZE)
+                .and_then(|physical| PHYSICAL_MAP.start.checked_add(physical))
+            else {
+                return Some("proof frame address overflows".to_string());
+            };
+            Some(address)
+        } else {
+            None
+        };
         let Some(rest) = line.strip_prefix(&self.start) else {
             return Some(format!("{line:?} does not start {:?}", self.start));
         };
@@ -2089,11 +2200,20 @@ impl FaultLine {
             let value = field
                 .strip_prefix(name)
                 .and_then(|field| field.strip_prefix("=0x"))
+                .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .and_then(|digits| u64::from_str_radix(digits, 16).ok());
             match (value, range) {
                 (None, _) => return Some(format!("{field:?} is not {name}=0x<hexadecimal>")),
                 (Some(value), Some(range)) if !range.contains(&value) => {
                     return Some(format!("{name}={value:#x} is outside {range:#x?}"));
+                }
+                (Some(value), _)
+                    if (name == "rip" || name == "cr2")
+                        && target.is_some_and(|target| value != target) =>
+                {
+                    return Some(format!(
+                        "{name}={value:#x} is not the proof frame address {target:#x?}"
+                    ));
                 }
                 _ => {}
             }
@@ -2133,6 +2253,8 @@ enum Place {
     Guard,
     /// The map of physical memory: its top-level entry's 512 GiB.
     Map,
+    /// The first missing block of the host's 5 GiB fixture, at physical 2 GiB.
+    Hole,
     /// The pages the page the kernel's proof writes to may be on the
     /// fault's machine, read as lower-half addresses.
     Lower,
@@ -2256,7 +2378,7 @@ const DELIBERATE_FAULTS: [DeliberateFault; 12] = [
         error: 0,
         rip: Place::Code,
         rsp: KERNEL_STACK,
-        cr2: Some(Place::Map),
+        cr2: Some(Place::Hole),
         machine: &LARGE,
     },
     // A read of the free page's physical address as a lower-half address,
@@ -2322,11 +2444,20 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             Place::Code => flags.execute,
             Place::ReadOnly => !flags.write && !flags.execute,
             Place::Writable => flags.write,
-            Place::Guard | Place::Map | Place::Lower | Place::Device | Place::Undefined => false,
+            Place::Guard
+            | Place::Map
+            | Place::Hole
+            | Place::Lower
+            | Place::Device
+            | Place::Undefined => false,
         };
         match place {
             Place::Guard => return Ok(place::STACK_GUARD..place::STACK_BOTTOM),
             Place::Map => return Ok(PHYSICAL_MAP),
+            // Host fixture expectation, independent of the kernel's hole search.
+            Place::Hole => {
+                return Ok(PHYSICAL_MAP.start + (2 << 30)..PHYSICAL_MAP.start + (2 << 30) + 1);
+            }
             Place::Lower => {
                 let (least, most) = fault.machine.frame;
                 return Ok(least * place::PAGE_SIZE..(most + 1) * place::PAGE_SIZE);
@@ -2373,6 +2504,7 @@ fn fault_scenario(fault: &DeliberateFault, kernel: &[u8]) -> Result<Scenario> {
             .transpose()?,
         rsp: fault.rsp.clone(),
         cr2: fault.cr2.map(range).transpose()?,
+        proof_frame: fault.rip == Place::Map,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     Ok(scenario)
@@ -2413,6 +2545,24 @@ fn damaged_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
     Ok(scenario)
 }
 
+/// A readable version 1.0 hand-off has regions but no physical map.
+fn legacy_handoff_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let mut scenario = damaged_handoff_scenario(kernel, boot)?;
+    scenario.name = "legacy-handoff";
+    if let Some(last) = scenario.lines.last_mut() {
+        *last = "BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map".to_string();
+    }
+    scenario.absent_prefixes = &[
+        "BISMUTH KERNEL MEMORY ",
+        "BISMUTH KERNEL CHECKING PHYSICAL MAP ",
+        "BISMUTH KERNEL PHYSICAL MAP ",
+        "BISMUTH KERNEL ACPI ",
+        "BISMUTH KERNEL FRAMES ",
+        FAULT_MARKER,
+    ];
+    Ok(scenario)
+}
+
 /// The real kernel file `kernel`, started by the boot image `boot`, built
 /// with the boot stage's `move-physical-map` feature, which moves the
 /// physical map's base in the hand-off structure by 512 GiB, under
@@ -2435,6 +2585,7 @@ fn moved_map_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
         rip: Some(kernel_code(kernel)?),
         rsp: KERNEL_STACK,
         cr2: Some(PHYSICAL_MAP.end..PHYSICAL_MAP.end + (PHYSICAL_MAP.end - PHYSICAL_MAP.start)),
+        proof_frame: false,
     });
     scenario.absent.push(KERNEL_MARKER.to_string());
     scenario.boot = Some(boot);
@@ -2464,13 +2615,15 @@ fn acpi_error_scenario(
 /// boot image built with it: no root pointer; one at 2 GiB, past the
 /// map's reach with 256 MiB and in the 2 GiB below 4 GiB that hold no
 /// memory with 5 GiB; one at 640 KiB, which the memory map does not list
-/// though its 2 MiB block holds memory; and the firmware's MADT with one
+/// though its 2 MiB block holds memory; one at 4 KiB in mapped usable
+/// RAM outside ACPI memory; and the firmware's MADT with one
 /// byte flipped, whose address the test cannot know.
 fn acpi_error_scenarios(
     kernel: &[u8],
     none: PathBuf,
     moved: PathBuf,
     unlisted: PathBuf,
+    ram: PathBuf,
     damaged: PathBuf,
 ) -> Result<Vec<Scenario>> {
     Ok(vec![
@@ -2500,6 +2653,13 @@ fn acpi_error_scenarios(
             kernel,
             unlisted,
             "the root pointer at 0xa0000 is in memory the map does not cover",
+            &SMALL,
+        )?,
+        acpi_error_scenario(
+            "acpi-root-in-usable-ram",
+            kernel,
+            ram,
+            "the root pointer at 0x1000 is not in ACPI memory",
             &SMALL,
         )?,
         acpi_error_scenario(
@@ -2595,6 +2755,46 @@ fn madt_copy_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> 
         "BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at [hex] fails its checksum",
     )
 }
+
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `unreadable-tables`, whose table of tables names 640 KiB nine
+/// times and then QEMU's tables but its FACP: the kernel prints a skip line
+/// for each of the first eight, entries 0 to 7, none for the ninth, then
+/// one line with the count of the rest, and ends normally.
+fn skip_lines_limited_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    let skip = |entry: u64| {
+        format!(
+            "BISMUTH KERNEL ACPI SKIPPED entry {entry}: the table at 0xa0000 is in memory the map \
+             does not cover"
+        )
+    };
+    let mut scenario = one_skip_scenario("skip-lines-limited", kernel, boot, &skip(0))?;
+    let at = line_starting(&scenario, "BISMUTH KERNEL ACPI SKIPPED ")?;
+    scenario
+        .lines
+        .splice(at + 1..at + 1, (1..SKIP_LINES).map(skip));
+    scenario.lines.insert(
+        at + SKIP_LINES as usize,
+        format!(
+            "BISMUTH KERNEL ACPI SKIPPED {} more",
+            UNREADABLE_TABLES - SKIP_LINES
+        ),
+    );
+    let acpi = at + SKIP_LINES as usize + 1;
+    scenario.lines[acpi] = scenario.lines[acpi].replace(
+        "read=[=acpi_tables-1] skipped=1",
+        &format!("read=[=acpi_tables-{UNREADABLE_TABLES}] skipped={UNREADABLE_TABLES}"),
+    );
+    scenario.absent.push(skip(SKIP_LINES));
+    Ok(scenario)
+}
+
+/// How many skipped tables the kernel gives a line of their own
+/// (`acpi::SKIPS_SHOWN`, which a unit test holds this to), and how many
+/// the `unreadable-tables` boot image makes it skip (`boot/src/main.rs`,
+/// `unreadable_tables`).
+const SKIP_LINES: u64 = 8;
+const UNREADABLE_TABLES: u64 = 9;
 
 /// The real kernel file `kernel` on a machine with two processors and room
 /// for four (`-smp 2,maxcpus=4`): QEMU's MADT lists the two missing ones
@@ -2738,6 +2938,30 @@ fn no_hpet_scenario(kernel: &[u8]) -> Result<Scenario> {
     // No HPET page in the device area, so the screen comes a page sooner.
     with_walk(&mut scenario, &DEFAULT_FUNCTIONS, 1, 0, false)?;
     scenario.machine = Some(NO_HPET);
+    Ok(scenario)
+}
+
+/// The real kernel file `kernel` started by the boot image `boot`, built
+/// with `damage-hpet`, whose HPET table fails its checksum: the kernel
+/// skips it (QEMU's XSDT lists it third, entry 2), finds no other, says it
+/// falls back to the interval timer and why, measures its timer against
+/// that as on a machine without an HPET, and ends normally, its screen a
+/// page sooner, since the HPET is not mapped.
+fn hpet_refused_scenario(kernel: &[u8], boot: PathBuf) -> Result<Scenario> {
+    const REASON: &str = "the HPET table at [hex] fails its checksum";
+    let mut scenario = one_skip_scenario(
+        "hpet-refused",
+        kernel,
+        boot,
+        &format!("BISMUTH KERNEL ACPI SKIPPED entry 2: {REASON}"),
+    )?;
+    let at = line_starting(&scenario, "BISMUTH KERNEL CLOCK ")?;
+    let mut lines = vec![format!(
+        "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: {REASON}"
+    )];
+    lines.extend(timer_lines(Reference::Pit)[3..].iter().cloned());
+    scenario.lines.splice(at..at + 2, lines);
+    with_walk(&mut scenario, &DEFAULT_FUNCTIONS, 1, 0, false)?;
     Ok(scenario)
 }
 
@@ -3057,10 +3281,13 @@ fn no_room_scenario(cut: &[u8]) -> Result<Scenario> {
 const NO_ACPI_BOOT: &str = "target/boot-no-acpi/BOOTX64.EFI";
 const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
 const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
+const RAM_ACPI_BOOT: &str = "target/boot-ram-acpi/BOOTX64.EFI";
 const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
 const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
 const DAMAGED_MCFG_BOOT: &str = "target/boot-damaged-mcfg/BOOTX64.EFI";
 const DAMAGED_MADT_COPY_BOOT: &str = "target/boot-damaged-madt-copy/BOOTX64.EFI";
+const DAMAGED_HPET_BOOT: &str = "target/boot-damaged-hpet/BOOTX64.EFI";
+const UNREADABLE_TABLES_BOOT: &str = "target/boot-unreadable-tables/BOOTX64.EFI";
 
 /// The addresses of `kernel`'s one executable segment.
 fn kernel_code(kernel: &[u8]) -> Result<Range<u64>> {
@@ -3086,6 +3313,7 @@ const DAMAGED_MAP_BOOT: &str = "target/boot-damaged-map/BOOTX64.EFI";
 /// Where the boot image built with `damage-handoff` is kept for its
 /// scenario.
 const DAMAGED_BOOT: &str = "target/boot-damaged/BOOTX64.EFI";
+const LEGACY_BOOT: &str = "target/boot-legacy/BOOTX64.EFI";
 
 /// The processor model for the scenario without no-execute pages.
 const NO_EXECUTE_CPU: &str = "qemu64,-nx";
@@ -3100,9 +3328,34 @@ const NO_EXECUTE_CPU: &str = "qemu64,-nx";
 /// the number it runs ([`check_scenario_counts`]). Once every scenario has
 /// passed, it compares their stack figures with `snapshots/stack.txt`, or
 /// with `update` stores them there.
+///
+/// A panic stops the QEMU process running, if any (see [`CHILDREN`]).
 fn test(update: bool) -> Result<()> {
+    stop_children_on_panic();
+    boot_scenarios(update)
+}
+
+// Only the isolated test helper replaces the expensive boot workload.
+#[cfg(test)]
+type BootWorkload = fn(bool) -> Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static BOOT_WORKLOAD: std::cell::Cell<Option<BootWorkload>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Builds and boots the boot scenarios, as [`test`] says, without a panic
+/// hook of its own: `check` runs it with its own.
+fn boot_scenarios(update: bool) -> Result<()> {
+    #[cfg(test)]
+    if let Some(workload) = BOOT_WORKLOAD.get() {
+        return workload(update);
+    }
     let damaged = root().join(DAMAGED_BOOT);
     copy_file(&build_boot(&["qemu-exit", "damage-handoff"])?, &damaged)?;
+    let legacy = root().join(LEGACY_BOOT);
+    copy_file(&build_boot(&["qemu-exit", "legacy-handoff"])?, &legacy)?;
     let damaged_map = root().join(DAMAGED_MAP_BOOT);
     copy_file(
         &build_boot(&["qemu-exit", "damage-physical-map"])?,
@@ -3118,6 +3371,7 @@ fn test(update: bool) -> Result<()> {
         ("drop-acpi-root", NO_ACPI_BOOT),
         ("move-acpi-root", MOVED_ACPI_BOOT),
         ("unlisted-acpi-root", UNLISTED_ACPI_BOOT),
+        ("ram-acpi-root", RAM_ACPI_BOOT),
         ("damage-madt", DAMAGED_MADT_BOOT),
     ] {
         let path = root().join(path);
@@ -3136,6 +3390,13 @@ fn test(update: bool) -> Result<()> {
         &build_boot(&["qemu-exit", "damage-madt-copy"])?,
         &damaged_madt_copy,
     )?;
+    let damaged_hpet = root().join(DAMAGED_HPET_BOOT);
+    copy_file(&build_boot(&["qemu-exit", "damage-hpet"])?, &damaged_hpet)?;
+    let unreadable = root().join(UNREADABLE_TABLES_BOOT);
+    copy_file(
+        &build_boot(&["qemu-exit", "unreadable-tables"])?,
+        &unreadable,
+    )?;
     build(true)?;
     let kernel = fs::read(kernel_image())
         .map_err(|error| format!("could not read the kernel file: {error}"))?;
@@ -3145,6 +3406,7 @@ fn test(update: bool) -> Result<()> {
     let mut all = scenarios(&kernel)?;
     all.push(panic_scenario(&panicking)?);
     all.push(damaged_handoff_scenario(&kernel, damaged)?);
+    all.push(legacy_handoff_scenario(&kernel, legacy)?);
     all.push(damaged_map_scenario(&kernel, damaged_map)?);
     all.push(moved_map_scenario(&kernel, moved_map)?);
     all.push(with_frames(
@@ -3164,7 +3426,9 @@ fn test(update: bool) -> Result<()> {
     all.push(listed_table_skipped_scenario(&kernel, moved_table)?);
     all.push(mcfg_refused_scenario(&kernel, damaged_mcfg)?);
     all.push(madt_copy_refused_scenario(&kernel, damaged_madt_copy)?);
+    all.push(skip_lines_limited_scenario(&kernel, unreadable)?);
     all.push(no_hpet_scenario(&kernel)?);
+    all.push(hpet_refused_scenario(&kernel, damaged_hpet)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
     let (backup, blank) = table_scenarios(&kernel)?;
@@ -3201,10 +3465,10 @@ fn test(update: bool) -> Result<()> {
     let masked = fs::read(&masked)
         .map_err(|error| format!("could not read the timer-masked kernel file: {error}"))?;
     all.push(timer_masked_scenario(&masked)?);
-    let [none, moved, unlisted, damaged] = <[PathBuf; 4]>::try_from(acpi_boots)
-        .map_err(|_| "four ACPI boot images were built".to_string())?;
+    let [none, moved, unlisted, ram, damaged] = <[PathBuf; 5]>::try_from(acpi_boots)
+        .map_err(|_| "five ACPI boot images were built".to_string())?;
     all.extend(acpi_error_scenarios(
-        &kernel, none, moved, unlisted, damaged,
+        &kernel, none, moved, unlisted, ram, damaged,
     )?);
     for fault in &DELIBERATE_FAULTS {
         let file = build_kernel(&["qemu-exit", fault.feature])?;
@@ -3342,12 +3606,10 @@ fn screen_failure(scenario: &Scenario, serial: &str, picture: Result<Vec<u8>>) -
         .map(|reason| format!("the screen is not the kernel's lines: {reason}"))
 }
 
-/// The kernel's text `text`, from its first line on, as its screen shows
-/// it: what it printed before its `SCREEN` line kept and replayed as the
-/// kernel keeps and replays it (`screen::Early`: the first
-/// [`kernel_screen::EARLY_BYTES`] bytes, whole characters only, and a
-/// newline if that cut a line), then the rest as printed. Without a
-/// `SCREEN` line, the text as printed.
+/// The kernel's text as the screen shows it. Before the `SCREEN` line,
+/// the kernel offers each completed line or full line-buffer chunk to its
+/// early buffer. It replays the whole characters that fit, ending a cut
+/// row with a newline. From the screen line on, it draws what is printed.
 fn as_drawn(text: &str) -> String {
     let at = if text.starts_with(SCREEN_LINE) {
         Some(0)
@@ -3358,7 +3620,8 @@ fn as_drawn(text: &str) -> String {
         return text.to_string();
     };
     let mut early = kernel_screen::Early::new();
-    early.push(&text[..at]);
+    let mut line = kernel_screen::Line::new();
+    line.push(&text[..at], &mut |piece| early.push(piece));
     let mut drawn = String::new();
     early.replay(&mut |piece| drawn.push_str(piece));
     drawn.push_str(&text[at..]);
@@ -3427,17 +3690,39 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             scenario.exit_code
         ));
     }
-    if let Err(reason) = seen_lines(&scenario.lines, serial) {
+    // A run-map target must come from proof completed before the fault.
+    let evidence = if scenario
+        .fault
+        .as_ref()
+        .is_some_and(|fault| fault.proof_frame)
+    {
+        let end = serial
+            .split_inclusive('\n')
+            .take_while(|line| !line.starts_with(FAULT_MARKER))
+            .map(str::len)
+            .sum();
+        &serial[..end]
+    } else {
+        serial
+    };
+    let mut named = Named::new();
+    if let Err(reason) = seen_lines_named(&scenario.lines, evidence, &mut named) {
         return Some(reason);
     }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
-    if let Some(line) = all.find(|line| scenario.absent.iter().any(|absent| absent == line)) {
+    if let Some(line) = all.find(|line| {
+        scenario.absent.iter().any(|absent| absent == line)
+            || scenario
+                .absent_prefixes
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+    }) {
         return Some(format!("serial output contained {line:?}"));
     }
     let fault = scenario.fault.as_ref()?;
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
     match all.find(|line| line.starts_with(FAULT_MARKER)) {
-        Some(line) => fault.mismatch(line),
+        Some(line) => fault.mismatch(line, &named),
         None => Some(format!(
             "serial output did not contain a {FAULT_MARKER:?}line"
         )),
@@ -3451,11 +3736,19 @@ fn seen_lines<'s>(
     expected: &[String],
     serial: &'s str,
 ) -> std::result::Result<Vec<&'s str>, String> {
+    seen_lines_named(expected, serial, &mut Named::new())
+}
+
+/// Matches the expected lines while keeping their evidence for fault checks.
+fn seen_lines_named<'s>(
+    expected: &[String],
+    serial: &'s str,
+    named: &mut Named,
+) -> std::result::Result<Vec<&'s str>, String> {
     let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
-    let mut named = Named::new();
     let mut seen = Vec::new();
     for line in expected {
-        match printed.find(|printed| line_matches_named(line, printed, &mut named)) {
+        match printed.find(|printed| line_matches_named(line, printed, named)) {
             Some(found) => seen.push(found),
             None => return Err(format!("serial output did not contain {line:?} in order")),
         }
@@ -3495,40 +3788,60 @@ fn boot(
     machine: Option<&str>,
     devices: &[String],
 ) -> Result<Booted> {
-    let mut qemu = qemu_command(disk, memory)?;
-    qemu.args(devices);
-    if let Some(cpu) = cpu {
-        qemu.args(["-cpu", cpu]);
-    }
-    if let Some(processors) = processors {
-        qemu.args(["-smp", processors]);
-    }
-    if no_display {
-        qemu.args(["-vga", "none"]);
-    }
-    if ramfb {
-        qemu.args(["-vga", "none", "-device", "ramfb"]);
-    }
-    let listener = match capture {
-        Some(_) => {
-            let listener = screen::Listener::new()?;
-            qemu.args(listener.qemu_args()?);
-            Some(listener)
+    let prepare = || -> Result<_> {
+        let mut qemu = qemu_command(disk, memory)?;
+        qemu.args(devices);
+        if let Some(cpu) = cpu {
+            qemu.args(["-cpu", cpu]);
         }
-        None => None,
+        if let Some(processors) = processors {
+            qemu.args(["-smp", processors]);
+        }
+        if no_display {
+            qemu.args(["-vga", "none"]);
+        }
+        if ramfb {
+            qemu.args(["-vga", "none", "-device", "ramfb"]);
+        }
+        let listener = match capture {
+            Some(_) => {
+                let listener = screen::Listener::new()?;
+                qemu.args(listener.qemu_args()?);
+                Some(listener)
+            }
+            None => None,
+        };
+        if let Some(machine) = machine {
+            qemu.args(["-machine", machine]);
+        }
+        qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
+            .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
+        Ok((qemu, listener))
     };
-    if let Some(machine) = machine {
-        qemu.args(["-machine", machine]);
-    }
-    qemu.args(["-serial", "stdio", "-display", "none", "-no-reboot"])
-        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped());
+    #[cfg(not(test))]
+    let (mut qemu, listener) = prepare()?;
+    #[cfg(test)]
+    let (mut qemu, listener) = check_tests::BOOT_COMMAND_OVERRIDE.with(|replacement| {
+        match replacement.borrow_mut().take() {
+            Some(command) => Ok((command, None)),
+            None => prepare(),
+        }
+    })?;
+    qemu.stdin(Stdio::null()).stdout(Stdio::piped());
 
-    let mut child = qemu
-        .spawn()
+    let (id, stdout) = CHILDREN
+        .spawn(&mut qemu)
         .map_err(|error| format!("could not start QEMU: {error}"))?;
-    let mut stdout = child.stdout.take().expect("stdout was piped");
+    #[cfg(test)]
+    check_tests::BOOT_REGISTERED_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow_mut().take() {
+            observer(id);
+        }
+    });
+    let Some(mut stdout) = stdout else {
+        CHILDREN.stop(id);
+        return Err("QEMU was started without its output piped".into());
+    };
     let captured = Arc::new(Mutex::new(Vec::new()));
     let reader = {
         let captured = Arc::clone(&captured);
@@ -3555,8 +3868,7 @@ fn boot(
         Some(listener) => match listener.accept(Duration::from_secs(30)) {
             Ok(monitor) => Some(monitor),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                CHILDREN.stop(id);
                 return Err(error);
             }
         },
@@ -3582,18 +3894,19 @@ fn boot(
             picture = Some(open.settled_screendump(&root(), path, Duration::from_millis(300), 20));
             open.quit();
         }
-        match child.try_wait() {
+        match CHILDREN.try_wait(id) {
             Ok(Some(status)) => break status.code(),
             // The firmware's handler stops the processor for good after
             // its report, so waiting longer would only reach the limit.
             Ok(None) if Instant::now() >= deadline || faulted() => {
-                // Killing can only fail if QEMU has just exited by itself.
-                let _ = child.kill();
-                let _ = child.wait();
+                CHILDREN.stop(id);
                 break None;
             }
             Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("could not wait for QEMU: {error}")),
+            Err(error) => {
+                CHILDREN.stop(id);
+                return Err(format!("could not wait for QEMU: {error}"));
+            }
         }
     };
     let _ = reader.join();
@@ -3612,7 +3925,7 @@ fn boot(
 }
 
 /// How a step of `check` that did not pass ended.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Stop {
     /// The step ran and failed, for this reason.
     Failed(String),
@@ -3620,20 +3933,205 @@ enum Stop {
     QemuMissing(String),
 }
 
-/// One step of `check`: its name, and what it runs.
-type Step<'a> = (&'static str, Action<'a>);
+/// What a step of `check` returns: a note for its summary line, empty for
+/// none, or how it stopped.
+type Outcome = std::result::Result<String, Stop>;
 
-/// What a step of `check` runs. On success it gives a note for the step's
-/// summary line, empty for none.
-enum Action<'a> {
+/// One step of `check`: its name, and what it runs.
+type Step = (&'static str, Action);
+
+/// What a step of `check` runs, as data a test can compare.
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
     /// `cargo` with these arguments, from the repository root; no note.
     Cargo(Vec<&'static str>),
-    /// Code of its own.
-    Run(Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a>),
+    /// One of `check`'s own rules, run as [`run_rule`] says.
+    Own(Rule),
+}
+
+/// The rules `check` runs with code of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rule {
+    /// The feature map names what exists ([`check_map`]).
+    Map,
+    /// The footprint report matches the stored one ([`check_snapshot`]).
+    Footprint,
+    /// The kernel file passes the ELF reader and the placement rules, and
+    /// its full and lean files load the same pages ([`check_kernel`]).
+    KernelFile,
+    /// The kernel built in a copy of the repository has the same bytes
+    /// ([`check_reproducible`]).
+    ReproducibleKernelFile,
+    /// The boot scenarios pass in QEMU ([`boot_scenarios`]), if QEMU is
+    /// installed ([`look_for_qemu`]).
+    BootTest,
+}
+
+/// The functions [`run_rule`] calls, one per part of a [`Rule`], so that a
+/// test can put others in their place.
+#[derive(Clone, Copy)]
+struct Rules {
+    map: fn() -> Result<usize>,
+    footprint: fn() -> Result<()>,
+    kernel_file: fn() -> Result<()>,
+    reproducible_kernel_file: fn() -> Result<String>,
+    look_for_qemu: fn() -> Result<PathBuf>,
+    boot_test: fn(bool) -> Result<()>,
+}
+
+/// The functions `check` runs its own rules with.
+const RULES: Rules = Rules {
+    map: check_map,
+    footprint: check_snapshot,
+    kernel_file: check_kernel,
+    reproducible_kernel_file: check_reproducible,
+    look_for_qemu,
+    boot_test: boot_scenarios,
+};
+
+/// Runs `rule` with the functions in `rules`.
+fn run_rule(rule: Rule, rules: &Rules) -> Outcome {
+    match rule {
+        Rule::Map => (rules.map)()
+            .map(|count| format!("{count} paths"))
+            .map_err(Stop::Failed),
+        Rule::Footprint => passed((rules.footprint)()),
+        Rule::KernelFile => passed((rules.kernel_file)()),
+        Rule::ReproducibleKernelFile => (rules.reproducible_kernel_file)().map_err(Stop::Failed),
+        Rule::BootTest => match (rules.look_for_qemu)() {
+            // Compare the stack figures, never store them.
+            Ok(_) => passed((rules.boot_test)(false)),
+            Err(looked) => Err(Stop::QemuMissing(looked)),
+        },
+    }
+}
+
+/// A step ready to run: its name, and the code that runs it.
+type Runnable<'a> = (&'static str, Box<dyn FnOnce() -> Outcome + 'a>);
+
+/// The step `name`, which runs `action`, ready to run with `rules`.
+fn runnable(name: &'static str, action: Action, rules: Rules) -> Runnable<'static> {
+    #[cfg(test)]
+    if let Some(run) = check_tests::intercept_runnable(name, &action, rules) {
+        return run;
+    }
+    let run: Box<dyn FnOnce() -> Outcome> = match action {
+        Action::Cargo(args) => Box::new(move || {
+            let what = format!("cargo {}", args.join(" "));
+            passed(run_checked(cargo().args(&args), &what))
+        }),
+        Action::Own(rule) => Box::new(move || run_rule(rule, &rules)),
+    };
+    (name, run)
 }
 
 /// The step `check` is running, for the panic hook it installs.
 static CURRENT_STEP: Mutex<&str> = Mutex::new("");
+
+/// The child processes [`boot`] has started and not yet seen end. With
+/// `panic = "abort"`, nothing is dropped on a panic, so without this a QEMU
+/// process would outlive xtask, still running a boot nobody waits for; the
+/// panic hooks of `test` and `check` stop these.
+static CHILDREN: Children = Children::new();
+
+/// Child processes kept where a panic hook can stop them.
+struct Children(Mutex<Vec<Child>>);
+
+impl Children {
+    const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// The list, even if a thread panicked while holding it.
+    fn list(&self) -> MutexGuard<'_, Vec<Child>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts `command` and keeps the child until it is seen to end or is
+    /// stopped. Returns its process id and its output, if piped.
+    fn spawn(&self, command: &mut Command) -> std::io::Result<(u32, Option<ChildStdout>)> {
+        let mut child = command.spawn()?;
+        let stdout = child.stdout.take();
+        let id = child.id();
+        self.list().push(child);
+        Ok((id, stdout))
+    }
+
+    /// How the child `id` ended, or `None` while it runs. A child that has
+    /// ended is no longer kept.
+    fn try_wait(&self, id: u32) -> std::io::Result<Option<ExitStatus>> {
+        let mut list = self.list();
+        let at = list
+            .iter()
+            .position(|child| child.id() == id)
+            .ok_or_else(|| std::io::Error::other(format!("process {id} is not kept")))?;
+        let status = list[at].try_wait()?;
+        if status.is_some() {
+            // Already waited for, by `try_wait`.
+            list.retain(|child| child.id() != id);
+        }
+        Ok(status)
+    }
+
+    /// Stops the child `id`, if it is kept, and waits for it to end.
+    fn stop(&self, id: u32) {
+        let mut list = self.list();
+        if let Some(at) = list.iter().position(|child| child.id() == id) {
+            let _ = stop_child(list.remove(at));
+        }
+    }
+
+    /// Stops every child kept and waits for each to end, returning their
+    /// ids and how each ended. For a panic hook: if the panicking thread
+    /// holds the list, it stops none rather than wait for itself forever.
+    fn stop_all(&self) -> Vec<(u32, std::io::Result<ExitStatus>)> {
+        let mut list = match self.0.try_lock() {
+            Ok(list) => list,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Vec::new(),
+        };
+        list.drain(..)
+            .map(|child| (child.id(), stop_child(child)))
+            .collect()
+    }
+}
+
+/// Stops `child` and waits for it to end. Killing can only fail if it has
+/// just ended by itself, which the wait then reports.
+fn stop_child(mut child: Child) -> std::io::Result<ExitStatus> {
+    let _ = child.kill();
+    child.wait()
+}
+
+/// Installs a panic hook that, after the usual report, stops the children
+/// in [`CHILDREN`], for a command that boots QEMU.
+fn stop_children_on_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        CHILDREN.stop_all();
+    }));
+}
+
+/// What `check`'s panic hook does but print and exit, for a panic with
+/// `payload` while `current` names the step running: stops the `children`,
+/// then returns the lines that end the check.
+fn check_panic(
+    current: &Mutex<&str>,
+    children: &Children,
+    payload: &(dyn std::any::Any + Send),
+) -> Vec<String> {
+    let stopped = children.stop_all();
+    #[cfg(test)]
+    check_tests::PANIC_CLEANUP_OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer(&stopped);
+        }
+    });
+    drop(stopped);
+    let name = current.lock().map(|name| *name).unwrap_or("");
+    failure_lines(name, &format!("panicked: {}", panic_text(payload)))
+}
 
 /// The lines that end a check failed at step `name` for `reason`: every
 /// line of the reason starts `check: <name>: `, the first also `FAILED: `,
@@ -3673,19 +4171,17 @@ const CHECK_NOT_RUN_EXIT: u8 = 3;
 /// step that panics has failed. A step that finds QEMU missing is a failure
 /// if `require_qemu`; otherwise the rest still run, and unless one fails,
 /// the last line says what did not run.
-fn run_steps<'a>(steps: Vec<Step<'a>>, require_qemu: bool, report: &mut dyn FnMut(&str)) -> u8 {
+fn run_steps<'a>(
+    steps: Vec<Runnable<'a>>,
+    require_qemu: bool,
+    current: &Mutex<&'static str>,
+    report: &mut dyn FnMut(&str),
+) -> u8 {
     let mut not_run = None;
-    for (name, action) in steps {
-        if let Ok(mut current) = CURRENT_STEP.lock() {
+    for (name, step) in steps {
+        if let Ok(mut current) = current.lock() {
             *current = name;
         }
-        let step: Box<dyn FnOnce() -> std::result::Result<String, Stop> + 'a> = match action {
-            Action::Cargo(args) => {
-                let what = format!("cargo {}", args.join(" "));
-                Box::new(move || passed(run_checked(cargo().args(&args), &what)))
-            }
-            Action::Run(step) => step,
-        };
         // Caught here where panics unwind, as in the unit tests; the xtask
         // program aborts on a panic, and `check`'s panic hook reports it.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)).unwrap_or_else(
@@ -3727,21 +4223,30 @@ fn run_steps<'a>(steps: Vec<Step<'a>>, require_qemu: bool, report: &mut dyn FnMu
     }
 }
 
-/// Turns a step's plain result into a [`Step`] result with no note.
-fn passed(result: Result<()>) -> std::result::Result<String, Stop> {
+/// Turns a step's plain result into an [`Outcome`] with no note.
+fn passed(result: Result<()>) -> Outcome {
     result.map(|()| String::new()).map_err(Stop::Failed)
 }
 
 /// A step that runs `cargo` with `args`.
-fn cargo_step<'a>(name: &'static str, args: Vec<&'static str>) -> Step<'a> {
+fn cargo_step(name: &'static str, args: Vec<&'static str>) -> Step {
     (name, Action::Cargo(args))
 }
 
-/// Whether `BISMUTH_REQUIRE_QEMU`, with the value `value` or unset, asks
-/// for a missing QEMU to fail the check: any value but empty and `0` does,
+/// Whether `BISMUTH_REQUIRE_QEMU`, read with `variable` (which gives an
+/// environment variable's value, or `None` if it is unset), asks for a
+/// missing QEMU to fail the check: any value but empty and `0` does,
 /// `false` among them.
-fn qemu_required(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && value != "0")
+fn qemu_required(variable: impl FnOnce(&str) -> Option<String>) -> bool {
+    variable("BISMUTH_REQUIRE_QEMU").is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+#[cfg(test)]
+thread_local! {
+    // A subprocess can replace the work without bypassing check's environment,
+    // panic hook, reporting or exit path. Other test threads keep the real steps.
+    static CHECK_STEPS_OVERRIDE: std::cell::RefCell<Option<Vec<Runnable<'static>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Runs every check the pull request pipeline runs, printing a line per step
@@ -3754,22 +4259,29 @@ fn check() -> Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
-        let name = CURRENT_STEP.lock().map(|name| *name).unwrap_or("");
-        let reason = format!("panicked: {}", panic_text(info.payload()));
-        for line in failure_lines(name, &reason) {
+        for line in check_panic(&CURRENT_STEP, &CHILDREN, info.payload()) {
             println!("{line}");
         }
         std::process::exit(1);
     }));
-    let require_qemu = qemu_required(env::var("BISMUTH_REQUIRE_QEMU").ok().as_deref());
-    match run_steps(check_steps(), require_qemu, &mut |line| println!("{line}")) {
+    let require_qemu = qemu_required(|name| env::var(name).ok());
+    let steps = check_steps()
+        .into_iter()
+        .map(|(name, action)| runnable(name, action, RULES))
+        .collect();
+    #[cfg(test)]
+    let steps =
+        CHECK_STEPS_OVERRIDE.with(|replacement| replacement.borrow_mut().take().unwrap_or(steps));
+    match run_steps(steps, require_qemu, &CURRENT_STEP, &mut |line| {
+        println!("{line}")
+    }) {
         0 => Ok(()),
         code => std::process::exit(code.into()),
     }
 }
 
 /// The steps of `check`, in the order they run.
-fn check_steps() -> Vec<Step<'static>> {
+fn check_steps() -> Vec<Step> {
     let lints = |package, rest: &[&'static str]| {
         let mut args = vec!["clippy", "--package", package];
         args.extend(rest);
@@ -3777,14 +4289,7 @@ fn check_steps() -> Vec<Step<'static>> {
         args
     };
     vec![
-        (
-            "map",
-            Action::Run(Box::new(|| {
-                check_map()
-                    .map(|count| format!("{count} paths"))
-                    .map_err(Stop::Failed)
-            })),
-        ),
+        ("map", Action::Own(Rule::Map)),
         cargo_step("format", vec!["fmt", "--all", "--check"]),
         cargo_step("unit tests (xtask)", vec!["test", "--package", "xtask"]),
         cargo_step("lints (xtask)", lints("xtask", &["--all-targets"])),
@@ -3879,25 +4384,13 @@ fn check_steps() -> Vec<Step<'static>> {
                 &["--target", UEFI_TARGET, "--features", "qemu-exit"],
             ),
         ),
-        (
-            "footprint",
-            Action::Run(Box::new(|| passed(check_snapshot()))),
-        ),
-        (
-            "kernel file",
-            Action::Run(Box::new(|| passed(check_kernel()))),
-        ),
+        ("footprint", Action::Own(Rule::Footprint)),
+        ("kernel file", Action::Own(Rule::KernelFile)),
         (
             "reproducible kernel file",
-            Action::Run(Box::new(|| check_reproducible().map_err(Stop::Failed))),
+            Action::Own(Rule::ReproducibleKernelFile),
         ),
-        (
-            "boot test",
-            Action::Run(Box::new(|| match look_for_qemu() {
-                Ok(_) => passed(test(false)),
-                Err(looked) => Err(Stop::QemuMissing(looked)),
-            })),
-        ),
+        ("boot test", Action::Own(Rule::BootTest)),
     ]
 }
 
@@ -4075,19 +4568,29 @@ fn check_map() -> Result<usize> {
     let root = root();
     let text = fs::read_to_string(root.join(MAP_FILE))
         .map_err(|error| format!("could not read {MAP_FILE}: {error}"))?;
-    let paths = paths_in_markdown(&text);
-    let missing: Vec<&str> = paths
-        .iter()
-        .copied()
-        .filter(|path| !root.join(path).exists())
-        .collect();
+    let files = map_rows::repository_files(&root)?;
+    map_problems(&text, |path| root.join(path).exists(), &files)
+}
+
+/// [`check_map`] on the map `text`, where `exists` says whether a path
+/// exists and `files` are the repository's files. Any code span naming a
+/// path that does not exist fails; only one in a table row counts as a row
+/// for a file.
+fn map_problems(text: &str, exists: impl Fn(&str) -> bool, files: &[String]) -> Result<usize> {
+    let paths = paths_in_markdown(text);
+    let mut missing = Vec::new();
+    for path in &paths {
+        if !exists(path) && !missing.contains(path) {
+            missing.push(*path);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "{MAP_FILE} names paths that do not exist: {}",
             missing.join(", ")
         ));
     }
-    let unnamed = map_rows::unnamed(&map_rows::repository_files(&root)?, &paths);
+    let unnamed = map_rows::unnamed(files, &paths_in_table_rows(text));
     if unnamed.is_empty() {
         Ok(paths.len())
     } else {
@@ -4105,20 +4608,73 @@ fn check_map() -> Result<usize> {
 /// Commands such as `cargo xtask test` and plain names such as `efi_main` are
 /// therefore ignored. Fenced code blocks are skipped.
 fn paths_in_markdown(text: &str) -> Vec<&str> {
+    code_span_paths(text, |_| true)
+}
+
+/// The paths [`paths_in_markdown`] finds in the table rows of `text`: the
+/// lines that start with `|`.
+fn paths_in_table_rows(text: &str) -> Vec<&str> {
+    code_span_paths(text, |line| line.trim_start().starts_with('|'))
+}
+
+/// The paths [`paths_in_markdown`] finds in the lines of `text` that `keep`
+/// accepts.
+fn code_span_paths(text: &str, keep: impl Fn(&str) -> bool) -> Vec<&str> {
     let mut paths = Vec::new();
-    let mut in_fence = false;
+    let mut fence = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
+        let trimmed = line.trim_start();
+        if let Some((marker, length)) = fence {
+            let end = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if end >= length && trimmed[end..].trim().is_empty() {
+                fence = None;
+            }
             continue;
         }
-        if in_fence {
+        if let Some(marker @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let length = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if length >= 3 {
+                fence = Some((marker, length));
+                continue;
+            }
+        }
+        if !keep(line) {
             continue;
         }
-        // Splitting on backticks puts the code spans at the odd positions.
-        for span in line.split('`').skip(1).step_by(2) {
-            if span.contains('/') && !span.contains(char::is_whitespace) {
-                paths.push(span.trim_end_matches('/'));
+        // CommonMark 0.31.2 section 6.1: delimiters are maximal backtick
+        // runs of equal length. Only this same-line matching rule is used;
+        // content stays raw, with no Markdown normalization or escaping.
+        let mut runs = Vec::new();
+        let mut bytes = line.bytes().enumerate().peekable();
+        while let Some((start, byte)) = bytes.next() {
+            if byte == b'`' {
+                let mut length = 1;
+                while bytes.peek().is_some_and(|&(_, byte)| byte == b'`') {
+                    bytes.next();
+                    length += 1;
+                }
+                runs.push((start, length));
+            }
+        }
+        // Index the next equal run once, so unmatched openers do not
+        // repeatedly scan the rest of the line. All slice boundaries are
+        // at ASCII backticks, hence also at UTF-8 character boundaries.
+        let mut next = vec![None; runs.len()];
+        let mut last = std::collections::HashMap::new();
+        for (index, &(_, length)) in runs.iter().enumerate().rev() {
+            next[index] = last.insert(length, index);
+        }
+        let mut index = 0;
+        while index < runs.len() {
+            if let Some(close) = next[index] {
+                let (start, length) = runs[index];
+                let span = &line[start + length..runs[close].0];
+                if span.contains('/') && !span.contains(char::is_whitespace) {
+                    paths.push(span.trim_end_matches('/'));
+                }
+                index = close + 1;
+            } else {
+                index += 1;
             }
         }
     }
@@ -4134,11 +4690,11 @@ mod tests {
     use super::{DEFAULT_FUNCTIONS, NO_NVME, pci_scenarios};
     use super::{
         DELIBERATE_FAULTS, FAULT_MARKER, FaultLine, KERNEL_MARKER, KERNEL_SUCCESS_EXIT, LARGE,
-        NO_SCREEN, QEMU_SUCCESS_EXIT, Result, Scenario, Step, Stop, acpi_error_scenarios,
+        NO_SCREEN, QEMU_SUCCESS_EXIT, Result, Runnable, Scenario, Stop, acpi_error_scenarios,
         boot_failure, copied_line, damaged_handoff_scenario, damaged_map_scenario, describe_kernel,
-        fault_scenario, get_u64, locate_qemu, moved_map_scenario, no_display_scenario,
-        no_room_scenario, page_images, panic_scenario, paths_in_markdown, placed_line,
-        processors_scenario, ramfb_scenario, remap_config, run_steps, scenarios,
+        fault_scenario, get_u64, locate_qemu, map_problems, moved_map_scenario,
+        no_display_scenario, no_room_scenario, page_images, panic_scenario, paths_in_markdown,
+        placed_line, processors_scenario, ramfb_scenario, remap_config, run_steps, scenarios,
         screen_fault_scenario, screen_scenario, screen_scroll_scenario, set_u64, split_kernel,
         started_on, with_acpi, with_frames,
     };
@@ -4148,6 +4704,58 @@ mod tests {
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn footprint_rule_checks_the_report_and_propagates_input_errors() {
+        use super::{SNAPSHOT_INPUTS, check_snapshot};
+        use std::fs;
+
+        struct Stored(PathBuf);
+        impl Drop for Stored {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bismuth-footprint-rule-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::File::create_new(&path).unwrap();
+        let stored = Stored(path);
+        fs::write(&stored.0, "kernel file bytes: 100\r\n").unwrap();
+
+        let check = |report| {
+            SNAPSHOT_INPUTS.set(Some((report, stored.0.clone())));
+            check_snapshot()
+        };
+        assert_eq!(check(Ok("kernel file bytes: 100\n".into())), Ok(()));
+        let changed = check(Ok("kernel file bytes: 101\n".into())).unwrap_err();
+        assert!(
+            changed.starts_with(
+                "the footprint differs from snapshots/footprint.txt (- stored, + now):\n\
+                 - kernel file bytes: 100\n+ kernel file bytes: 101\n"
+            ),
+            "{changed}"
+        );
+        fs::remove_file(&stored.0).unwrap();
+        let missing = check(Ok("kernel file bytes: 100\n".into())).unwrap_err();
+        assert!(
+            missing.starts_with("could not read snapshots/footprint.txt:"),
+            "{missing}"
+        );
+        assert!(
+            missing.ends_with("Run `cargo xtask snapshot --update` to create it"),
+            "{missing}"
+        );
+        assert_eq!(
+            check(Err("measurement failed".into())),
+            Err("measurement failed".into())
+        );
+    }
 
     fn missing() -> Scenario {
         Scenario::error("missing", None, "file not found")
@@ -4215,6 +4823,51 @@ mod tests {
     }
 
     #[test]
+    fn trailing_bit_checks_preceding_fields_and_their_captures() {
+        let mut scenario = Scenario::new("bit", None, "LINE a=[hex] n=[n:1..=2] bit=?".into(), 33);
+        scenario.lines.push("NEXT n=[=n]".into());
+        for (line, next, passes) in [
+            ("LINE a=0xa n=1 bit=0", 1, true),
+            ("LINE a=0x10 n=2 bit=1", 2, true),
+            ("LINE a=0xa n=2 bit=0", 1, false),
+            ("LINE a=0xa n=3 bit=1", 3, false),
+            ("LINE a=0xA n=1 bit=0", 1, false),
+            ("other LINE a=0xa n=1 bit=0", 1, false),
+            ("LINE a=0xa n=1 bit=10", 1, false),
+            ("LINE a=0xa n=1 bit=1 more", 1, false),
+        ] {
+            let serial = format!("BISMUTH BOOT OK\n{line}\nNEXT n={next}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(33), &serial).is_none(),
+                passes,
+                "{serial}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bit_rejects_printed_placeholders() {
+        let scenario = Scenario::new("bit", None, "LINE a=[hex] n=[n:1..=2] bit=?".into(), 33);
+        let serial = "BISMUTH BOOT OK\nLINE a=[hex] n=[n:1..=2] bit=0\n";
+        assert!(boot_failure(&scenario, Some(33), serial).is_some());
+    }
+
+    #[test]
+    fn trailing_bit_failure_discards_captures_from_that_line() {
+        let mut scenario = Scenario::new("bit", None, "LINE n=[n:1..=2] bit=?".into(), 33);
+        scenario.lines.push("NEXT n=[=n]".into());
+        for (next, passes) in [(1, false), (2, true)] {
+            let serial =
+                format!("BISMUTH BOOT OK\nLINE n=1 bit=2\nLINE n=2 bit=1\nNEXT n={next}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(33), &serial).is_none(),
+                passes,
+                "{serial}"
+            );
+        }
+    }
+
+    #[test]
     fn a_range_in_an_expected_line_matches_only_a_number_inside_it() {
         let expected = "LEFT n=[1..=512] pages=[40000..=60000]";
         for (printed, passes) in [
@@ -4238,6 +4891,69 @@ mod tests {
         // A line without a range must be the same.
         assert!(super::line_matches("plain", "plain"));
         assert!(!super::line_matches("plain", "plainer"));
+    }
+
+    #[test]
+    fn shared_page_refuses_two_segments_with_an_empty_load_between_them() {
+        let mut kernel = three_segment_kernel();
+        // Enter the first segment. The middle PT_LOAD takes no memory.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        assert_shared_page_refusal(&kernel, 0, 2);
+    }
+
+    #[test]
+    fn shared_page_refuses_a_pair_with_stricter_than_page_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The first starts on an odd 4 KiB page. The second, entered at
+        // byte 0x40, starts at file offset zero and is 8 KiB aligned.
+        set_u64(&mut kernel, 80, KERNEL_BASE + 0x1000);
+        set_u64(&mut kernel, 128, 0);
+        set_u64(&mut kernel, 136, KERNEL_BASE + 0x2000);
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x2040);
+        set_u64(&mut kernel, 168, 0x2000);
+        set_u64(&mut kernel, 192, KERNEL_BASE + 0x4000);
+        assert_shared_page_refusal(&kernel, 0, 1);
+    }
+
+    #[test]
+    fn shared_page_uses_an_empty_slot_when_only_one_segment_takes_pages() {
+        let mut kernel = two_segment_kernel();
+        // Only the second segment has memory and contains the entry.
+        set_u64(&mut kernel, 96, 0);
+        set_u64(&mut kernel, 104, 0);
+        assert_shared_page_refusal(&kernel, 0, 1);
+
+        let mut kernel = two_segment_kernel();
+        // Only the first segment has memory and contains the entry.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        assert_shared_page_refusal(&kernel, 0, 1);
+    }
+
+    fn assert_shared_page_refusal(kernel: &[u8], first: usize, second: usize) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let case = scenarios(kernel)
+            .expect("scenarios")
+            .into_iter()
+            .find(|case| case.name == "shared-page")
+            .expect("shared-page scenario");
+        let image = case.kernel.as_deref().expect("kernel file");
+        let elf = bismuth_elf::Elf::parse(image).expect("generated ELF parses");
+        assert_eq!(
+            bismuth_elf::place::place(&elf).unwrap_err(),
+            PlaceError::SharedPage { first, second }
+        );
+        assert_eq!(
+            case.lines.last().expect("placement error"),
+            &format!("BISMUTH KERNEL PLACE ERROR: segments {first} and {second} share a page")
+        );
+        assert_eq!(case.exit_code, 35);
     }
 
     #[test]
@@ -4475,6 +5191,62 @@ mod tests {
     }
 
     #[test]
+    fn kernel_rule_compares_both_files_and_reports_a_missing_full_file() {
+        use super::{KERNEL_CHECK_PATHS, check_kernel};
+        use std::fs;
+
+        struct Files(PathBuf);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("lean"));
+                let _ = fs::remove_file(self.0.join("full"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bismuth-kernel-rule-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let files = Files(dir);
+        let lean_path = files.0.join("lean");
+        let full_path = files.0.join("full");
+        let check = || {
+            KERNEL_CHECK_PATHS.set(Some((lean_path.clone(), full_path.clone())));
+            check_kernel()
+        };
+
+        let (mut full, lean) = split_kernel(&linked_kernel_file()).unwrap();
+        assert_ne!(full.len(), lean.len());
+        fs::write(&lean_path, &lean).unwrap();
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(check(), Ok(()));
+
+        // Change one byte of the loaded .text section, leaving both ELF
+        // layouts intact. A parse or placement error would prove nothing.
+        full[0x1000] ^= 1;
+        describe_kernel(&full).expect("the changed full file is still valid");
+        let images = |bytes: &[u8]| page_images(bytes, &bismuth_elf::Elf::parse(bytes).unwrap());
+        assert_ne!(images(&full), images(&lean));
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(
+            check(),
+            Err("the lean kernel file loads other pages than the full one".into())
+        );
+
+        fs::remove_file(&full_path).unwrap();
+        let error = check().unwrap_err();
+        assert!(
+            error.starts_with(&format!("could not read {}: ", full_path.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_full_and_lean_kernel_files_load_the_same_pages() {
         let linked = linked_kernel_file();
         let (full, lean) = split_kernel(&linked).expect("splits");
@@ -4520,6 +5292,31 @@ mod tests {
                 .windows(0x31)
                 .any(|run| run.iter().all(|&byte| byte == 0xDB))
         );
+    }
+
+    #[test]
+    fn a_lean_kernel_with_loaded_section_names_ends_at_the_section_headers() {
+        let mut linked = linked_kernel_file();
+        // The first segment has room for the names after the program headers.
+        let names = 0x300;
+        linked[names..names + LINKED_NAMES.len()].copy_from_slice(LINKED_NAMES);
+        let names_header = get_u64(&linked, 40) as usize + 3 * 64;
+        set_u64(&mut linked, names_header + 24, names as u64);
+
+        let (full, lean) = split_kernel(&linked).expect("splits");
+        let full_elf = bismuth_elf::Elf::parse(&full).expect("full reads");
+        let lean_elf = bismuth_elf::Elf::parse(&lean).expect("lean reads");
+        assert_eq!(page_images(&full, &full_elf), page_images(&lean, &lean_elf));
+        assert_eq!(section_at(&lean, 3), (3, names as u64));
+        assert_eq!(&lean[names..names + LINKED_NAMES.len()], LINKED_NAMES);
+
+        // Five headers follow the note at 0x2010. Only the full file has
+        // the debug payload after those headers.
+        let end = 0x2010 + 5 * 64;
+        assert_eq!(section_at(&full, 2), (1, end as u64));
+        assert_eq!(&full[end..], &[0xDB; 0x31]);
+        assert_eq!(section_at(&lean, 2), (8, end as u64));
+        assert_eq!(lean.len(), end);
     }
 
     #[test]
@@ -4611,6 +5408,99 @@ mod tests {
     }
 
     #[test]
+    fn reproducible_rule_checks_all_three_outputs_and_cleans_up() {
+        use super::{REPRO_INPUTS, check_reproducible, full_kernel, lean_kernel, linked_kernel};
+        use std::{fs, rc::Rc};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for case in [
+            "equal",
+            "linker's",
+            "full",
+            "lean",
+            "failed build",
+            "missing",
+        ] {
+            let parent = std::env::temp_dir().join(format!(
+                "bismuth-repro-rule-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&parent).unwrap();
+            let fixture = Fixture(parent);
+            let here = fixture.0.join("source");
+            let there = fixture.0.join("copy");
+            fs::create_dir(&here).unwrap();
+            fs::write(here.join("marker"), case).unwrap();
+
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorded = Rc::clone(&calls);
+            let source = here.clone();
+            let copy = there.clone();
+            let build = move |root: &Path, features: &[&str]| {
+                assert!(features.is_empty());
+                assert!(root == source || root == copy);
+                recorded.borrow_mut().push(root.to_owned());
+                assert_eq!(fs::read_to_string(root.join("marker")).unwrap(), case);
+                if root == copy && case == "failed build" {
+                    return Err("second build failed".into());
+                }
+                fs::create_dir_all(linked_kernel(root).parent().unwrap()).unwrap();
+                for (name, path, bytes) in [
+                    ("linker's", linked_kernel(root), "linked"),
+                    ("full", full_kernel(root), "full"),
+                    ("lean", lean_kernel(root), "abc"),
+                ] {
+                    if root == copy && case == "missing" && name == "full" {
+                        continue;
+                    }
+                    let mut output = bytes.as_bytes().to_vec();
+                    if root == copy && case == name {
+                        output[0] ^= 1;
+                    }
+                    fs::write(path, output).unwrap();
+                }
+                Ok(lean_kernel(root))
+            };
+            REPRO_INPUTS.set(Some((here.clone(), there.clone(), Box::new(build))));
+            let result = check_reproducible();
+            assert_eq!(*calls.borrow(), [here, there.clone()]);
+            assert!(!there.exists(), "copy left after {case}");
+            match case {
+                "equal" => assert_eq!(result, Ok(
+                    "the same kernel files from another folder (linker's 6 bytes, full 4 bytes, lean 3 bytes)".into()
+                )),
+                "failed build" => assert_eq!(result, Err("second build failed".into())),
+                "missing" => {
+                    let error = result.unwrap_err();
+                    assert!(error.starts_with(&format!("could not read {}: ", full_kernel(&there).display())), "{error}");
+                }
+                name => {
+                    let size = match name {
+                        "linker's" => 6,
+                        "full" => 4,
+                        "lean" => 3,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(result, Err(format!(
+                        "the {name} kernel file differs when built in {}: {size} bytes here, {size} there",
+                        there.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_remap_names_the_folder_as_a_toml_string() {
         assert_eq!(
             remap_config(Path::new(r#"C:\a "b"\c"#)).expect("formats"),
@@ -4680,6 +5570,38 @@ mod tests {
     }
 
     #[test]
+    fn the_legacy_handoff_refusal_stops_at_takeover() {
+        let kernel = two_segment_kernel();
+        let boot = PathBuf::from("legacy.efi");
+        let mut scenario = super::legacy_handoff_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(scenario.name, "legacy-handoff");
+        assert_eq!(scenario.boot, Some(boot));
+        assert_eq!(scenario.exit_code, 67);
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        assert_eq!(scenario.lines[..10], normal.lines[..10]);
+        let reason = "BISMUTH KERNEL HANDOFF ERROR: version 1.0 has no physical map";
+        assert_eq!(scenario.lines[9..], [super::TABLES_MARKER, reason]);
+        // Exercise the real absence checks with just the final two lines.
+        scenario.lines.drain(..9);
+        let stopped = format!("{}\n{reason}\n", super::TABLES_MARKER);
+        assert!(boot_failure(&scenario, Some(67), &stopped).is_none());
+        for extra in [
+            "BISMUTH KERNEL MEMORY regions=12",
+            "BISMUTH KERNEL CHECKING PHYSICAL MAP base=0xffff800000000000",
+            "BISMUTH KERNEL PHYSICAL MAP blocks=128",
+            "BISMUTH KERNEL ACPI processors=1",
+            "BISMUTH KERNEL FRAMES covered=64838",
+            "BISMUTH KERNEL FAULT vector=14",
+            "BISMUTH KERNEL OK",
+        ] {
+            assert!(
+                boot_failure(&scenario, Some(67), &format!("{stopped}{extra}\n")).is_some(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
     fn the_started_scenarios_expect_the_jump_then_the_kernels_line() {
         let kernel = two_segment_kernel();
         let all = scenarios(&kernel).expect("scenarios");
@@ -4719,7 +5641,7 @@ mod tests {
             assert_eq!(
                 scenario.lines[12],
                 "BISMUTH KERNEL PHYSICAL MAP blocks=[=blocks] tables=[=tables] reach=[=reach]MiB \
-                 frame=[1..=65535] stack=[1..=24576]"
+                 frame=[proof-frame:1..=65535] stack=[1..=24576]"
             );
             assert_eq!(
                 scenario.lines[13],
@@ -4727,13 +5649,13 @@ mod tests {
                  ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=[acpi_tables:1..=64] \
                  read=[=acpi_tables] skipped=0 stack=[1..=24576]"
             );
-            // The boot stage's usable pages less the 160 held back below
+            // The boot stage's usable pages less the count held back below
             // 1 MiB, and the free and in-use pages held to the leak test's.
             assert_eq!(
                 scenario.lines[14],
-                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:0..=256] \
+                "BISMUTH KERNEL FRAMES covered=[40000..=65536] held=[held:1..=256] \
                  usable=[=usable-held] free=[free:39738..=65536] in-use=[inuse:3..=6] \
-                 bitmap=[hex]"
+                 bitmap=[hex>=100000]"
             );
             // Then the switch, one frame, and the device mapping, three,
             // which the leak test, run after them, counts in use.
@@ -4825,15 +5747,15 @@ mod tests {
         ));
         assert!(large.lines[7].contains("usable=[usable:1200000..=1310720]"));
         assert!(
-            large.lines[12].ends_with("frame=[1048576..=1835007] stack=[1..=24576]"),
+            large.lines[12].ends_with("frame=[proof-frame:1048576..=1835007] stack=[1..=24576]"),
             "{}",
             large.lines[12]
         );
         assert_eq!(
             large.lines[14],
-            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:0..=256] \
+            "BISMUTH KERNEL FRAMES covered=[1200000..=1835008] held=[held:1..=256] \
              usable=[=usable-held] free=[free:1199630..=1835008] in-use=[inuse:74..=114] \
-             bitmap=[hex]"
+             bitmap=[hex>=100000]"
         );
         for at in [
             1, 2, 3, 5, 6, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
@@ -4841,7 +5763,7 @@ mod tests {
         ] {
             assert_eq!(large.lines[at], all[0].lines[at], "line {at}");
         }
-        // Two processors: the same lines but the count, and QEMU told so.
+        // Two processors: only the expected processor count changes.
         let processors = processors_scenario(&kernel).expect("scenario");
         assert_eq!(processors.processors, Some("2,maxcpus=4"));
         assert_eq!(processors.lines.len(), 33);
@@ -4851,6 +5773,46 @@ mod tests {
         );
         assert_eq!(processors.lines[..13], all[0].lines[..13]);
         assert_eq!(processors.lines[14..], all[0].lines[14..]);
+        // Captured FIRMWARE LEFT and FRAMES lines from each configuration.
+        for (scenario, left, frames) in [
+            (
+                &all[0],
+                "descriptors=103 usable=52378",
+                "covered=64838 held=160 usable=52218 free=52213 in-use=5",
+            ),
+            (
+                &processors,
+                "descriptors=105 usable=52321",
+                "covered=64790 held=159 usable=52162 free=52157 in-use=5",
+            ),
+            (
+                &large,
+                "descriptors=104 usable=1297558",
+                "covered=1834752 held=160 usable=1297398 free=1297285 in-use=113",
+            ),
+            // The hosted firmware leaves a different number of low pages usable.
+            (
+                &all[0],
+                "descriptors=130 usable=52866",
+                "covered=64887 held=159 usable=52707 free=52702 in-use=5",
+            ),
+            (
+                &processors,
+                "descriptors=124 usable=52808",
+                "covered=64839 held=158 usable=52650 free=52645 in-use=5",
+            ),
+            (
+                &large,
+                "descriptors=133 usable=1298046",
+                "covered=1834752 held=159 usable=1297887 free=1297774 in-use=113",
+            ),
+        ] {
+            let lines = [scenario.lines[7].clone(), scenario.lines[14].clone()];
+            let printed = format!(
+                "BISMUTH FIRMWARE LEFT {left} bs=0\nBISMUTH KERNEL FRAMES {frames} bitmap=0x0000000000100000\n"
+            );
+            assert!(super::seen_lines(&lines, &printed).is_ok(), "{printed}");
+        }
         assert!(all.iter().all(|s| s.processors.is_none()));
         // The kernel exits now, so nothing expects the boot stage's success.
         assert!(all.iter().all(|s| s.exit_code != QEMU_SUCCESS_EXIT));
@@ -5007,9 +5969,9 @@ mod tests {
     fn each_acpi_scenario_expects_its_own_error_after_the_proof() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
-        let boots = ["a.efi", "b.efi", "c.efi", "d.efi"].map(PathBuf::from);
-        let [a, b, c, d] = boots.clone();
-        let all = acpi_error_scenarios(&kernel, a, b, c, d).expect("scenarios");
+        let boots = ["a.efi", "b.efi", "c.efi", "d.efi", "e.efi"].map(PathBuf::from);
+        let [a, b, c, d, e] = boots.clone();
+        let all = acpi_error_scenarios(&kernel, a, b, c, d, e).expect("scenarios");
         let expected = [
             (
                 "no-acpi-root",
@@ -5036,9 +5998,15 @@ mod tests {
                 "the root pointer at 0xa0000 is in memory the map does not cover",
             ),
             (
-                "damaged-madt",
+                "acpi-root-in-usable-ram",
                 "256M",
                 3,
+                "the root pointer at 0x1000 is not in ACPI memory",
+            ),
+            (
+                "damaged-madt",
+                "256M",
+                4,
                 "the MADT at [hex] fails its checksum",
             ),
         ];
@@ -5061,7 +6029,7 @@ mod tests {
             }
         }
         // The damaged table's address is the firmware's; any is matched.
-        let line = &all[4].lines[13];
+        let line = &all[5].lines[13];
         assert!(super::line_matches(
             line,
             "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
@@ -5110,6 +6078,49 @@ mod tests {
             "BISMUTH KERNEL ACPI SKIPPED entry 0: the MADT at 0xf779000 fails its checksum"
         ));
         assert_eq!(copy.lines[14..], skipped.lines[14..]);
+    }
+
+    #[test]
+    fn the_limited_skip_lines_scenario_expects_eight_lines_then_the_count() {
+        assert_eq!(super::SKIP_LINES, super::kernel_acpi::SKIPS_SHOWN);
+        assert_eq!(super::SKIP_LINES, 8);
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let boot = PathBuf::from("unreadable-tables.efi");
+        let limited = super::skip_lines_limited_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (limited.name, limited.boot.clone(), limited.exit_code),
+            ("skip-lines-limited", Some(boot), 65)
+        );
+        assert_eq!(limited.lines[..13], normal.lines[..13]);
+        for entry in 0..8 {
+            assert_eq!(
+                limited.lines[13 + entry],
+                format!(
+                    "BISMUTH KERNEL ACPI SKIPPED entry {entry}: the table at 0xa0000 is in memory \
+                     the map does not cover"
+                )
+            );
+        }
+        assert_eq!(limited.lines[21], "BISMUTH KERNEL ACPI SKIPPED 1 more");
+        // QEMU's six tables but the FACP, after the nine.
+        let printed = "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+                       ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=14 read=5 skipped=9 \
+                       stack=16328";
+        assert!(super::line_matches(&limited.lines[22], printed));
+        assert!(!super::line_matches(
+            &limited.lines[22],
+            &printed.replace("read=5", "read=6")
+        ));
+        assert_eq!(limited.lines[23..], normal.lines[14..]);
+        // A ninth skip line fails it.
+        assert_eq!(
+            limited.absent,
+            [
+                "BISMUTH KERNEL ACPI SKIPPED entry 8: the table at 0xa0000 is in memory the map \
+              does not cover"
+            ]
+        );
     }
 
     #[test]
@@ -5172,6 +6183,58 @@ mod tests {
         // Every line but the skip, the ACPI line, the walk's and the
         // screen's is a normal boot's.
         assert_eq!(refused.lines.len(), normal.lines.len() + 1 - 5);
+    }
+
+    #[test]
+    fn the_refused_hpet_scenario_falls_back_to_the_interval_timer_and_says_why() {
+        let kernel = two_segment_kernel();
+        let normal = &scenarios(&kernel).expect("scenarios")[0];
+        let no_hpet = super::no_hpet_scenario(&kernel).expect("scenario");
+        let boot = PathBuf::from("damaged-hpet.efi");
+        let refused = super::hpet_refused_scenario(&kernel, boot.clone()).expect("scenario");
+        assert_eq!(
+            (refused.name, refused.boot.clone(), refused.exit_code),
+            ("hpet-refused", Some(boot), 65)
+        );
+        // On the machine as QEMU makes it, HPET and all.
+        assert_eq!(refused.machine, None);
+        assert_eq!(refused.lines[..13], normal.lines[..13]);
+        assert_eq!(
+            refused.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at [hex] fails its checksum"
+        );
+        assert!(super::line_matches(
+            &refused.lines[13],
+            "BISMUTH KERNEL ACPI SKIPPED entry 2: the HPET table at 0xf777000 fails its checksum"
+        ));
+        assert!(super::line_matches(
+            &refused.lines[14],
+            "BISMUTH KERNEL ACPI processors=1 more=0 lapic=0xfee00000 ioapics=1 \
+             ioapic=0xfec00000 overrides=5 pic=1 x2nmis=0 listed=6 read=5 skipped=1 \
+             stack=16328"
+        ));
+        // Then a normal boot's lines up to the I/O controller's, the
+        // fallback line with the same reason, and the interval timer's
+        // clock and timer lines, as without an HPET.
+        assert_eq!(refused.lines[15..22], normal.lines[14..21]);
+        assert_eq!(
+            refused.lines[22],
+            "BISMUTH KERNEL CLOCK FALLBACK to the interval timer: the HPET table at [hex] fails \
+             its checksum"
+        );
+        assert_eq!(refused.lines[23..25], no_hpet.lines[21..23]);
+        assert_eq!(
+            refused.lines[23],
+            "BISMUTH KERNEL CLOCK pit channel=2 checked=0"
+        );
+        // The rest as without an HPET: no HPET page, so the screen a page
+        // sooner.
+        assert_eq!(refused.lines[25..], no_hpet.lines[23..]);
+        assert_eq!(
+            refused.lines.last().map(String::as_str),
+            Some("BISMUTH KERNEL OK")
+        );
+        assert_eq!(refused.lines.len(), normal.lines.len() + 2);
     }
 
     #[test]
@@ -5579,8 +6642,13 @@ mod tests {
         assert_eq!(scrolling.lines[..count - 1], normal.lines[..count - 1]);
         assert_eq!(scrolling.lines.last(), normal.lines.last());
         assert!(scrolling.lines[count - 1].starts_with("BISMUTH KERNEL SCROLL line=1 bcd"));
-        assert!(scrolling.lines[count + 38].starts_with("BISMUTH KERNEL SCROLL line=40 "));
-        assert_eq!(scrolling.lines[count + 38].len(), 200);
+        let final_scroll = &scrolling.lines[count + 38];
+        assert!(final_scroll.starts_with("BISMUTH KERNEL SCROLL line=40 "));
+        assert_eq!(final_scroll.len(), 545);
+        assert_eq!(
+            final_scroll.get(512..),
+            Some("cdefghijklmnopqrstuvwxyzabcdefghi")
+        );
     }
 
     #[test]
@@ -5734,6 +6802,33 @@ mod tests {
     }
 
     #[test]
+    fn early_replay_uses_the_room_left_after_a_character_does_not_fit() {
+        use super::{
+            as_drawn,
+            kernel_screen::{EARLY_BYTES, LINE_BYTES},
+        };
+        let prefix = format!("{}\n", "a".repeat(EARLY_BYTES - 3));
+        let screen = "BISMUTH KERNEL SCREEN width=1280\n";
+        // Two bytes remain. The emoji does not fit, but the next line does.
+        assert_eq!(
+            as_drawn(&format!("{prefix}\u{1f600}\nX\n{screen}")),
+            format!("{prefix}X\n{screen}")
+        );
+        // A full line-buffer chunk also hands its bytes over before the
+        // newline. The same two bytes are available for the next chunk.
+        let chunk = format!("\u{1f600}{}", "b".repeat(LINE_BYTES - 4));
+        assert_eq!(
+            as_drawn(&format!("{prefix}{chunk}X\n{screen}")),
+            format!("{prefix}X\n{screen}")
+        );
+        // Two ASCII bytes fill the buffer; replay then ends the cut row.
+        assert_eq!(
+            as_drawn(&format!("{prefix}AB\nX\n{screen}")),
+            format!("{prefix}AB\n{screen}")
+        );
+    }
+
+    #[test]
     fn the_frames_lines_hold_the_kernels_counts_to_the_boot_stages() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
@@ -5754,6 +6849,54 @@ mod tests {
         };
         let passes = |frames: &str, leak: &str| seen(frames, space, device, leak);
         assert!(passes(frames, leak));
+        // Isolate the capacity check: keep a valid bitmap address and make
+        // every downstream count agree for each synthetic held count.
+        for (held, accepted) in [(0, false), (1, true), (256, true), (257, false)] {
+            let usable = 52607 - held;
+            let free = usable - 5;
+            let before = free - 4;
+            let during = before - 2048;
+            let frames = format!(
+                "BISMUTH KERNEL FRAMES covered=64838 held={held} usable={usable} free={free} \
+                 in-use=5 bitmap=0x0000000000100000"
+            );
+            let leak = format!(
+                "BISMUTH KERNEL LEAK TEST frames=2048 before={before} during={during} \
+                 after={before} in-use=9 recount={before}"
+            );
+            assert_eq!(passes(&frames, &leak), accepted, "{frames}");
+        }
+        // If the tracker took all low memory, the counts could still agree
+        // across every line, including the larger bitmap and its users.
+        let no_holdback = "BISMUTH KERNEL FRAMES covered=65094 held=0 usable=52607 free=52601 \
+                           in-use=6 bitmap=0x0000000000000000";
+        let no_holdback_leak = "BISMUTH KERNEL LEAK TEST frames=2048 before=52597 during=50549 \
+                                after=52597 in-use=10 recount=52597";
+        let matches_without_holdback = |frames: &str| {
+            seen(
+                frames,
+                &space.replace("0x105000", "0x6000"),
+                &device.replace("in-use=9", "in-use=10"),
+                no_holdback_leak,
+            )
+        };
+        assert!(
+            !matches_without_holdback(no_holdback),
+            "accepted no holdback"
+        );
+        // Isolate the held count by giving that same transcript a high bitmap.
+        assert!(!matches_without_holdback(
+            &no_holdback.replace("0x0000000000000000", "0x0000000000100000")
+        ));
+        // Conversely, keep the correct counts and move only the bitmap.
+        assert!(!passes(
+            &frames.replace("0x0000000000100000", "0x00000000000fffff"),
+            leak
+        ));
+        assert!(passes(
+            &frames.replace("0x0000000000100000", "0x0000000000101000"),
+            leak
+        ));
         // The switch's and the device mapping's frames not counted, or one
         // too many, and the lines in the wrong order.
         for (space, device) in [
@@ -5849,6 +6992,26 @@ mod tests {
     #[test]
     fn hex_in_an_expected_line_matches_only_a_hexadecimal_number() {
         let expected = "AT [hex] END";
+        let bounded = "AT [hex>=ff] END";
+        for (printed, passes) in [
+            ("AT 0xfe END", false),
+            ("AT 0xff END", true),
+            ("AT 0x100 END", true),
+            ("AT 0xffffffffffffffff END", true),
+            ("AT 0x10000000000000000 END", false),
+            ("AT 0x END", false),
+        ] {
+            assert_eq!(
+                super::line_matches_named(bounded, printed, &mut Vec::new()),
+                passes,
+                "{printed}"
+            );
+        }
+        assert!(!super::line_matches_named(
+            "AT [hex>=bogus] END",
+            "AT 0xff END",
+            &mut Vec::new()
+        ));
         for (printed, passes) in [
             ("AT 0x0 END", true),
             ("AT 0xf778000 END", true),
@@ -6121,6 +7284,41 @@ LEFT u=42
     }
 
     #[test]
+    fn an_exact_captured_name_takes_precedence_over_arithmetic() {
+        let capture = "FRAME n=[proof-frame:0..=99] proof=[proof:0..=99] delta=[frame:0..=99] end";
+        // The first line fails after the captures. Its 88 must not be available.
+        let serial =
+            "BISMUTH BOOT OK\nFRAME n=88 proof=7 delta=3 wrong\nFRAME n=42 proof=8 delta=3 end";
+        for (reference, echoed, passes) in [
+            ("proof-frame", 42, true),
+            ("proof-frame", 5, false),
+            ("proof-frame", 88, false),
+            ("unknown-key", 42, false),
+            ("proof-3", 5, true),
+            ("proof+frame", 11, true),
+        ] {
+            let mut scenario = Scenario::new("named", None, capture.to_string(), 65);
+            scenario.lines.push(format!("ECHO n=[={reference}]"));
+            let output = format!("{serial}\nECHO n={echoed}\n");
+            assert_eq!(
+                boot_failure(&scenario, Some(65), &output).is_none(),
+                passes,
+                "{reference} echoed as {echoed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_plus_can_be_referenced_on_the_same_line() {
+        let expected = "FRAME n=[step+1:0..=99] step=[step:0..=99] echo=[=step+1]";
+        let scenario = Scenario::new("named", None, expected.to_string(), 65);
+        for (echo, passes) in [(42, true), (9, false)] {
+            let output = format!("BISMUTH BOOT OK\nFRAME n=42 step=8 echo={echo}\n");
+            assert_eq!(boot_failure(&scenario, Some(65), &output).is_none(), passes);
+        }
+    }
+
+    #[test]
     fn a_named_number_plus_a_constant_must_be_exactly_that() {
         let mut named = vec![("t".to_string(), 3)];
         for (printed, passes) in [
@@ -6256,6 +7454,7 @@ LEFT u=42
         let writable = KERNEL_BASE + 0x2000..KERNEL_BASE + 0x5000;
         let guard = STACK_GUARD..STACK_BOTTOM;
         let map = 0xFFFF_8000_0000_0000..0xFFFF_8080_0000_0000;
+        let hole = 0xffff800080000000..0xffff800080000001;
         // The pages the proof's free page may be on with 256 MiB, as
         // lower-half addresses, and the device area's first page.
         let lower = 0x1000..0x1000_0000;
@@ -6303,7 +7502,7 @@ LEFT u=42
                 "fault-read-hole",
                 "vector=14 #PF error=0x0",
                 Some(&code),
-                Some(&map),
+                Some(&hole),
             ),
             (
                 "fault-read-lower",
@@ -6368,6 +7567,178 @@ LEFT u=42
         assert!(fault_scenario(fault, &two_segment_kernel()).is_err());
     }
 
+    fn physical_map_fault_fixture(feature: &str, frame: u64) -> (Scenario, String) {
+        let fault = DELIBERATE_FAULTS
+            .iter()
+            .find(|fault| fault.feature == feature)
+            .unwrap();
+        let mut scenario = fault_scenario(fault, &three_segment_kernel()).unwrap();
+        let proof = scenario
+            .lines
+            .iter()
+            .find(|line| line.starts_with("BISMUTH KERNEL PHYSICAL MAP "))
+            .unwrap();
+        // Keep the production frame bounds and capture, with the other proof
+        // fields fixed so this fixture needs only the earlier proof line.
+        scenario.lines = vec![
+            proof
+                .replace("[=blocks]", "128")
+                .replace("[=tables]", "2")
+                .replace("[=reach]", "256"),
+        ];
+        let serial = format!(
+            "BISMUTH KERNEL PHYSICAL MAP blocks=128 tables=2 reach=256MiB frame={frame} stack=1\n"
+        );
+        (scenario, serial)
+    }
+
+    fn physical_map_fault_report(scenario: &Scenario, rip: u64, cr2: u64) -> String {
+        format!(
+            "{} rip={rip:#x} rsp={:#x} cr2={cr2:#x}\n",
+            scenario.fault.as_ref().unwrap().start,
+            STACK_TOP - 0x100
+        )
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_the_exact_earlier_frame() {
+        for (frame, address) in [
+            (1, 0xffff800000001000),
+            (65093, 0xffff80000fe45000),
+            (65535, 0xffff80000ffff000),
+        ] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let check = |rip, cr2| {
+                boot_failure(
+                    &scenario,
+                    Some(67),
+                    &format!("{proof}{}", physical_map_fault_report(&scenario, rip, cr2)),
+                )
+            };
+            assert_eq!(check(address, address), None);
+            for wrong in [
+                address - 4096,
+                address - 1,
+                address + 1,
+                address + 4096,
+                0xffff800080000000,
+            ] {
+                assert!(
+                    check(wrong, wrong).is_some(),
+                    "accepted different page/byte {wrong:#x}"
+                );
+                assert!(
+                    check(wrong, address).is_some(),
+                    "accepted wrong RIP {wrong:#x}"
+                );
+                assert!(
+                    check(address, wrong).is_some(),
+                    "accepted wrong CR2 {wrong:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_evidence_stops_only_at_a_fault_line() {
+        let (scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        for ending in ["\n", "\r\n"] {
+            let chatter = format!("diagnostic quotes: {report}");
+            let serial = format!("{chatter}{proof}{report}").replace('\n', ending);
+            assert_eq!(boot_failure(&scenario, Some(67), &serial), None);
+            assert_eq!(
+                boot_failure(&scenario, Some(67), serial.trim_end_matches(['\r', '\n'])),
+                None
+            );
+            let late = format!("{chatter}{report}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &late).is_some());
+            let missing = format!("{chatter}{proof}").replace('\n', ending);
+            assert!(boot_failure(&scenario, Some(67), &missing).is_some());
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_run_requires_frame_evidence_and_checked_arithmetic() {
+        let (mut scenario, proof) = physical_map_fault_fixture("fault-run-map", 65093);
+        let report = physical_map_fault_report(&scenario, 0xffff80000fe45000, 0xffff80000fe45000);
+        assert!(
+            boot_failure(&scenario, Some(67), &format!("{report}{proof}")).is_some(),
+            "late evidence accepted"
+        );
+        for frame in [0, 65536] {
+            let (scenario, proof) = physical_map_fault_fixture("fault-run-map", frame);
+            let address = 0xffff800000000000 + frame * 4096;
+            let report = physical_map_fault_report(&scenario, address, address);
+            assert!(
+                boot_failure(&scenario, Some(67), &format!("{proof}{report}")).is_some(),
+                "out-of-bounds frame accepted"
+            );
+        }
+        scenario.lines.clear();
+        assert!(
+            boot_failure(&scenario, Some(67), &report).is_some(),
+            "missing proof frame accepted"
+        );
+        // Even a widened input bound must not permit arithmetic overflow.
+        scenario.lines = vec!["frame=[proof-frame:0..=18446744073709551615]".to_string()];
+        for frame in [u64::MAX, 1 << 52, 1 << 35] {
+            assert_eq!(
+                boot_failure(&scenario, Some(67), &format!("frame={frame}\n{report}")),
+                Some("proof frame address overflows".to_string()),
+                "overflow accepted for {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_map_fault_hole_requires_the_host_fixture_target() {
+        let (mut scenario, _) = physical_map_fault_fixture("fault-read-hole", 1048576);
+        scenario.lines.clear();
+        let check = |cr2| {
+            boot_failure(
+                &scenario,
+                Some(67),
+                &physical_map_fault_report(&scenario, KERNEL_BASE + 0x1800, cr2),
+            )
+        };
+        assert_eq!(check(0xffff800080000000), None);
+        for wrong in [
+            0xffff80007ffff000,
+            0xffff80007fffffff,
+            0xffff800080000001,
+            0xffff800080001000,
+            0xffff80000fe45000,
+        ] {
+            assert!(check(wrong).is_some(), "accepted wrong hole {wrong:#x}");
+        }
+    }
+
+    #[test]
+    fn fault_addresses_require_hexadecimal_digits_after_the_prefix() {
+        let fault = FaultLine {
+            start: "BISMUTH KERNEL FAULT vector=14 #PF error=0x3".to_string(),
+            rip: Some(0x1000..0x2000),
+            rsp: 0x8000..0x9000,
+            cr2: Some(0x3000..0x4000),
+            proof_frame: false,
+        };
+        let good = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x1AbC rsp=0x8Ff0 cr2=0x3aB1";
+        let named = Vec::new();
+        assert_eq!(fault.mismatch(good, &named), None);
+        for digits in ["1AbC", "8Ff0", "3aB1"] {
+            for bad in [
+                format!("+{digits}"),
+                format!("-{digits}"),
+                String::new(),
+                format!("{digits}g"),
+            ] {
+                let line = good.replace(digits, &bad);
+                assert!(fault.mismatch(&line, &named).is_some(), "accepted {line}");
+            }
+        }
+    }
+
     #[test]
     fn a_fault_report_must_match_in_every_field() {
         let fault = FaultLine {
@@ -6375,9 +7746,10 @@ LEFT u=42
             rip: Some(0x1000..0x2000),
             rsp: 0x8000..0x9000,
             cr2: Some(0x3000..0x4000),
+            proof_frame: false,
         };
         let good = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x1abc rsp=0x8ff0 cr2=0x3001";
-        assert_eq!(fault.mismatch(good), None);
+        assert_eq!(fault.mismatch(good, &vec![]), None);
         for (line, reason) in [
             (
                 "BISMUTH KERNEL FAULT vector=14 #PF error=0x2 rip=0x1abc rsp=0x8ff0 cr2=0x3001",
@@ -6416,7 +7788,7 @@ LEFT u=42
                 "is not rip=",
             ),
         ] {
-            let found = fault.mismatch(line).expect("mismatch");
+            let found = fault.mismatch(line, &vec![]).expect("mismatch");
             assert!(found.contains(reason), "{line}: {found}");
         }
         // A double fault's instruction is not checked, and it has no `cr2`.
@@ -6426,7 +7798,7 @@ LEFT u=42
             ..fault
         };
         let line = "BISMUTH KERNEL FAULT vector=14 #PF error=0x3 rip=0x0 rsp=0x8ff0";
-        assert_eq!(double.mismatch(line), None);
+        assert_eq!(double.mismatch(line, &vec![]), None);
     }
 
     #[test]
@@ -6474,12 +7846,105 @@ LEFT u=42
     }
 
     #[test]
+    fn linked_low_keeps_the_ordinary_two_mib_base() {
+        assert_low_linked_refusal(&two_segment_kernel(), 0x20_1040);
+    }
+
+    #[test]
+    fn linked_low_keeps_a_four_mib_segment_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The first segment begins at file offset zero and KERNEL_BASE,
+        // both divisible by 4 MiB. The file remains only 8 KiB long.
+        set_u64(&mut kernel, 112, 0x40_0000);
+        assert_low_linked_refusal(&kernel, 0x40_1040);
+    }
+
+    #[test]
+    fn linked_low_keeps_an_empty_segments_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The empty middle PT_LOAD still has an alignment the ELF reader
+        // checks. The third segment contains the entry.
+        set_u64(&mut kernel, 128, 0);
+        set_u64(&mut kernel, 136, KERNEL_BASE + 0x40_0000);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        set_u64(&mut kernel, 168, 0x40_0000);
+        set_u64(&mut kernel, 176, 0x5_0000_0001);
+        set_u64(&mut kernel, 192, KERNEL_BASE + 0x40_1000);
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40_1040);
+        assert_low_linked_refusal(&kernel, 0x80_1040);
+    }
+
+    fn assert_low_linked_refusal(kernel: &[u8], expected_entry: u64) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let case = scenarios(kernel)
+            .expect("scenarios")
+            .into_iter()
+            .find(|case| case.name == "linked-low")
+            .expect("linked-low scenario");
+        let low = bismuth_elf::Elf::parse(case.kernel.as_deref().expect("kernel file"))
+            .expect("relocated ELF parses");
+        assert_eq!(
+            bismuth_elf::place::place(&low).unwrap_err(),
+            PlaceError::EntryBelowBase
+        );
+        assert_eq!(low.entry(), expected_entry);
+        let distance = original.entry() - low.entry();
+        for (before, after) in original.segments().zip(low.segments()) {
+            assert_eq!(after.align, before.align);
+            assert_eq!(after.address.checked_add(distance), Some(before.address));
+        }
+        assert_eq!(
+            case.lines.last().expect("placement error"),
+            "BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000"
+        );
+        assert_eq!(case.exit_code, 35);
+    }
+
+    #[test]
     fn the_top_page_scenario_moves_the_last_segment_there() {
         // The code shortened to half a page, so that on the top page it
         // ends below 2^64, which the ELF reader requires.
         let mut kernel = two_segment_kernel();
         kernel[152..168].copy_from_slice(&[0, 8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
-        let all = scenarios(&kernel).expect("scenarios");
+        assert_top_page_refusal(&kernel);
+    }
+
+    #[test]
+    fn top_page_refuses_a_trailing_bss_segment() {
+        assert_top_page_refusal(&kernel_with_trailing_byte(0x1000, 0));
+    }
+
+    #[test]
+    fn top_page_refuses_a_segment_at_the_last_byte_of_a_page() {
+        assert_top_page_refusal(&kernel_with_trailing_byte(0x1fff, 1));
+    }
+
+    #[test]
+    fn top_page_preserves_valid_alignment_for_a_segment_aligned_to_two_pages() {
+        let mut kernel = kernel_with_trailing_byte(0x2000, 0);
+        set_u64(&mut kernel, 168, 0x2000);
+        assert_top_page_refusal(&kernel);
+    }
+
+    fn kernel_with_trailing_byte(offset: u64, file_size: u64) -> Vec<u8> {
+        let mut kernel = two_segment_kernel();
+        // Enter the first segment; the last is a one-byte writable segment.
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40);
+        set_u64(&mut kernel, 64, 0x5_0000_0001);
+        set_u64(&mut kernel, 120, 0x6_0000_0001);
+        set_u64(&mut kernel, 128, offset);
+        set_u64(&mut kernel, 136, KERNEL_BASE + offset);
+        set_u64(&mut kernel, 152, file_size);
+        set_u64(&mut kernel, 160, 1);
+        kernel
+    }
+
+    fn assert_top_page_refusal(kernel: &[u8]) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let all = scenarios(kernel).expect("scenarios");
         let top = all.iter().find(|s| s.name == "top-page").expect("top-page");
         let file = top.kernel.as_deref().expect("has a file");
         let elf = bismuth_elf::Elf::parse(file).expect("the ELF reader accepts it");
@@ -6533,10 +7998,10 @@ LEFT u=42
     fn run_fakes(fakes: &[Fake], require_qemu: bool) -> (Vec<String>, Vec<&'static str>, u8) {
         const NAMES: [&str; 4] = ["a", "b", "c", "d"];
         let ran = RefCell::new(Vec::new());
-        let steps: Vec<Step> = fakes
+        let steps: Vec<Runnable> = fakes
             .iter()
             .zip(NAMES)
-            .map(|(&fake, name)| -> Step {
+            .map(|(&fake, name)| -> Runnable {
                 let ran = &ran;
                 let step = move || {
                     ran.borrow_mut().push(name);
@@ -6547,11 +8012,12 @@ LEFT u=42
                         Fake::NoQemu => Err(Stop::QemuMissing("looked here".to_string())),
                     }
                 };
-                (name, super::Action::Run(Box::new(step)))
+                (name, Box::new(step))
             })
             .collect();
         let mut lines = Vec::new();
-        let code = run_steps(steps, require_qemu, &mut |line| {
+        let current = std::sync::Mutex::new("");
+        let code = run_steps(steps, require_qemu, &current, &mut |line| {
             lines.push(line.to_string())
         });
         (lines, ran.into_inner(), code)
@@ -6713,6 +8179,100 @@ LEFT u=42
     }
 
     #[test]
+    fn map_inline_delimiters_match_maximal_runs() {
+        for ticks in ["`", "``", "```", "````````"] {
+            let text = format!("See {ticks}tools/a.sh///{ticks}.");
+            assert_eq!(paths_in_markdown(&text), ["tools/a.sh"], "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``tools/a`b.sh`` and `tools/a``b.sh`."),
+            ["tools/a`b.sh", "tools/a``b.sh"]
+        );
+        for text in [
+            "See ``example `tools/a.sh` here``.",
+            "See `example ``tools/a.sh`` here`.",
+        ] {
+            assert!(paths_in_markdown(text).is_empty());
+        }
+    }
+
+    #[test]
+    fn map_inline_unmatched_runs_recover_without_leaking_paths() {
+        for text in [
+            "",
+            "`",
+            "``",
+            "See `tools/a.sh",
+            "See ``tools/a.sh`",
+            "See `tools/a.sh``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+        assert_eq!(
+            paths_in_markdown("See ``fake/path `tools/a.sh` then ```fake/other ````tools/b.sh````"),
+            ["tools/a.sh", "tools/b.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `fake/path\nnext `tools/a.sh`"),
+            ["tools/a.sh"]
+        );
+    }
+
+    #[test]
+    fn map_inline_adjacent_spans_and_unicode_keep_raw_path_rules() {
+        assert_eq!(
+            paths_in_markdown("\u{e9} `\u{8d44}/\u{4e00}`;``tools/b.sh``;`tools/c.sh`"),
+            ["\u{8d44}/\u{4e00}", "tools/b.sh", "tools/c.sh"]
+        );
+        assert_eq!(
+            paths_in_markdown("See `tools/a.sh``tools/b.sh`"),
+            ["tools/a.sh``tools/b.sh"]
+        );
+        for text in [
+            "See `` ``",
+            "See ``tools/a.sh ``",
+            "See `tools/\ta.sh`",
+            "See ``tools/\u{2003}a.sh``",
+            "See ``plain``",
+        ] {
+            assert!(paths_in_markdown(text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn map_inline_delimiters_control_actual_row_coverage() {
+        let files = ["tools/a.sh".to_string()];
+        for body in [
+            "``tools/a.sh``",
+            "```tools/a.sh```",
+            "````fake/path `tools/a.sh`",
+        ] {
+            let map = format!("| Tool | {body} |");
+            assert_eq!(
+                map_problems(&map, |p| p == "tools/a.sh", &files),
+                Ok(1),
+                "{map:?}"
+            );
+        }
+        for body in [
+            "`tools/a.sh",
+            "``tools/a.sh`",
+            "`tools/a.sh``",
+            "``example `tools/a.sh` here``",
+        ] {
+            let map = format!("| Tool | {body}");
+            assert!(paths_in_markdown(&map).is_empty(), "{map:?}");
+            let error = map_problems(&map, |_| false, &files).unwrap_err();
+            assert!(error.contains("does not name tools/a.sh"), "{error}");
+        }
+        assert!(map_problems("Prose ``tools/a.sh``", |_| true, &files).is_err());
+        assert_eq!(
+            map_problems("| Tool | ``tools/a.sh`` |", |_| false, &files),
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
+        );
+    }
+
+    #[test]
     fn ignores_commands_and_plain_names() {
         let text = "Run `cargo xtask test`. The entry point is `efi_main`.";
         assert!(paths_in_markdown(text).is_empty());
@@ -6725,10 +8285,158 @@ LEFT u=42
     }
 
     #[test]
+    fn map_fences_hide_paths_and_required_rows() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, closing) in [
+            ("```", "```"),
+            ("~~~sh", "~~~"),
+            ("````text", "`````"),
+            ("~~~~~text", "~~~~~~ \t"),
+            (" \t  ~~~text", "\t ~~~\t"),
+        ] {
+            let map = format!("{opening}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Err(
+                    "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                     of the part it belongs to"
+                        .to_string()
+                ),
+                "{opening:?}"
+            );
+            assert!(paths_in_markdown(&map).is_empty());
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(map_problems(&map, |_| true, &files), Ok(1), "{opening:?}");
+        }
+    }
+
+    #[test]
+    fn map_fences_require_a_matching_long_enough_bare_closer() {
+        let files = ["tools/a.sh".to_string()];
+        for (opening, false_closer, closing) in [
+            ("````", "```", "````"),
+            ("~~~~", "~~~", "~~~~"),
+            ("```", "~~~", "```"),
+            ("~~~", "```", "~~~"),
+            ("```", "```text", "```"),
+            ("~~~", "~~~~ text", "~~~"),
+            ("```", "``` \ttext", "```"),
+            ("~~~~", "~~~`", "~~~~"),
+        ] {
+            let map = format!("{opening}\n{false_closer}\n| Example | `tools/a.sh` |\n{closing}\n");
+            assert!(paths_in_markdown(&map).is_empty(), "{false_closer:?}");
+            assert!(
+                map_problems(&map, |_| true, &files).is_err(),
+                "{false_closer:?}"
+            );
+            let map = format!("{map}| Real | `tools/a.sh` |\n");
+            assert_eq!(
+                map_problems(&map, |_| true, &files),
+                Ok(1),
+                "{false_closer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_fences_repeat_with_independent_markers_and_lengths() {
+        let map = "| Before | `tools/before.sh` |\n\
+                   ~~~~text\n| Example | `fake/one` |\n~~~~\n\
+                   | Between | `tools/between.sh` |\n\
+                   ```text\n| Example | `fake/two` |\n```\n\
+                   | After | `tools/after.sh` |";
+        assert_eq!(
+            paths_in_markdown(map),
+            ["tools/before.sh", "tools/between.sh", "tools/after.sh"]
+        );
+        let files = ["tools/before.sh", "tools/between.sh", "tools/after.sh"].map(str::to_string);
+        assert_eq!(
+            map_problems(map, |path| !path.starts_with("fake/"), &files),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn map_fences_hide_unclosed_content_through_eof() {
+        assert!(paths_in_markdown("").is_empty());
+        for opening in ["```", "~~~", "```` info", "~~~~ info"] {
+            let map = format!("`docs/real.md`\n{opening}\n`fake/path`\n| A | `tools/a.sh` |");
+            assert_eq!(paths_in_markdown(&map), ["docs/real.md"], "{opening:?}");
+            assert!(map_problems(&map, |_| true, &["tools/a.sh".to_string()]).is_err());
+        }
+    }
+
+    #[test]
+    fn map_fences_need_at_least_three_markers_at_the_start() {
+        for text in [
+            "~\n`docs/real.md`",
+            "~~\n`docs/real.md`",
+            "`\n`docs/real.md`",
+            "``\n`docs/real.md`",
+            "text ~~~\n`docs/real.md`",
+            "text ```\n`docs/real.md`",
+            "~~ `docs/real.md`",
+            "   | Real | `docs/real.md` |",
+        ] {
+            assert_eq!(paths_in_markdown(text), ["docs/real.md"], "{text:?}");
+        }
+    }
+
+    #[test]
     fn drops_a_trailing_slash_from_folders() {
         assert_eq!(paths_in_markdown("See `boot/src/`."), ["boot/src"]);
     }
 
+    #[test]
+    fn only_a_code_span_in_a_table_row_counts_as_a_row_for_a_file() {
+        let files = ["tools/a.sh".to_string(), "tools/b.sh".to_string()];
+        let map = "The tools are `tools/a.sh` and more.\n\n\
+                   | Part | Where |\n|---|---|\n| B | `tools/b.sh` |\n";
+        assert_eq!(
+            map_problems(map, |_| true, &files),
+            Err(
+                "docs/map.md does not name tools/a.sh; add a row for each, or name it in the row \
+                 of the part it belongs to"
+                    .to_string()
+            )
+        );
+        let map = map.replace("| B | `tools/b.sh` |", "| B | `tools/b.sh`, `tools/a.sh` |");
+        assert_eq!(map_problems(&map, |_| true, &files), Ok(3));
+        // A path in prose that does not exist still fails.
+        assert_eq!(
+            map_problems(&map, |path| path != "tools/a.sh", &files),
+            Err("docs/map.md names paths that do not exist: tools/a.sh".to_string())
+        );
+    }
+
+    #[test]
+    fn map_missing_paths_are_unique_in_first_mention_order() {
+        let map = "See `tools/z.sh`, `tools/existing.sh`, `tools/a.sh`, `tools/z.sh`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Paths | `tools/a.sh`, `tools/existing.sh`, `tools/b.sh`, `tools/z.sh` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing.sh", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/z.sh, tools/a.sh, tools/b.sh"
+                    .to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(8));
+    }
+
+    #[test]
+    fn map_missing_folder_aliases_are_unique_after_normalization() {
+        let map = "See `tools/missing/`, `tools/existing/`, `tools/other`.\n\
+                   | Part | Where |\n|---|---|\n\
+                   | Folders | `tools/missing`, `tools/other/`, `tools/missing//`, `tools/existing` |";
+        assert_eq!(
+            map_problems(map, |path| path == "tools/existing", &[]),
+            Err(
+                "docs/map.md names paths that do not exist: tools/missing, tools/other".to_string()
+            )
+        );
+        assert_eq!(map_problems(map, |_| true, &[]), Ok(7));
+    }
     #[test]
     fn ignores_text_outside_code_spans() {
         assert!(paths_in_markdown("A path like boot/src/main.rs in prose.").is_empty());

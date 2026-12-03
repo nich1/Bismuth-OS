@@ -18,9 +18,16 @@
 //! reference it gives, is an `unsafe fn` whose caller promises the device
 //! no longer writes the frame.
 
+// Host tests exercise lending and settled bytes, not device word access,
+// and xtask has no kernel-only nvme-stale-frames feature.
+#![cfg_attr(test, allow(dead_code, unexpected_cfgs))]
+
 use bismuth_handoff::Region;
 
 use crate::frames::Frame;
+#[cfg(test)]
+use crate::kernel_physical::{Lend, Physical};
+#[cfg(not(test))]
 use crate::physical::{Lend, Physical};
 
 /// The bytes of a frame.

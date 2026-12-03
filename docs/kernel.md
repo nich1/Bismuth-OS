@@ -96,7 +96,20 @@ needs what the one before it set up:
 6. **`lidt`** makes the new interrupt table current. It comes last so that
    every gate's code segment and stack are in force the moment an
    exception can first use them.
-7. **Read back.** The kernel reads CS, DS, ES, SS, FS, GS and the task
+7. **Read back.** The kernel first reads the installed IDT base with
+   `cpu::descriptor_bases` and requires its own static's address. It then
+   reads each actual encoded gate from that static, one at a time.
+   DPL (descriptor privilege level) controls which privilege levels may
+   invoke a gate with a software interrupt. IST (interrupt stack table)
+   selects an emergency stack; 0 keeps the normal stack choice. It
+   checks type `0xE` for all 256, DPL 3 only for vectors 3 and 4 (0 for
+   all others), and IST 1 for vector 8, 2 for vector 2, 3 for vector 18,
+   and 0 otherwise. These expectations are written independently of the
+   construction's privilege match and emergency-stack table. A wrong
+   base is refused before any gate is read; no read uses that base as a
+   pointer. This checks the base, not the size limit in the interrupt
+   descriptor table register (IDTR).
+   The kernel also reads CS, DS, ES, SS, FS, GS and the task
    register and compares them with what it loaded. A missing far return
    would otherwise go unnoticed: everything keeps working on the firmware's
    code segment, since nothing in the kernel reloads CS.
@@ -106,7 +119,10 @@ Then it prints `BISMUTH KERNEL TABLES OK` and goes on to read the
 hand-off structure the boot stage left it, so that a fault while reading
 it is reported by the kernel's own handlers. If anything is wrong it prints
 `BISMUTH KERNEL TABLES ERROR:` and the reason instead, for example the
-selectors it read back, and stops with the kernel's failure code.
+selectors it read back, or the offending IDT vector with its observed
+type, DPL and IST, and stops with the kernel's failure code. This is a
+check of the installed encoding; it does not execute ring 3, prove the
+processor's DPL enforcement or deliver an NMI or machine check.
 
 Between steps 2 and 6 the firmware's interrupt table is still in use but
 its gates name the firmware's code selector (0x38 in QEMU), which is past
@@ -126,7 +142,10 @@ puts it in writable memory. `takeover` writes each one exactly once,
 through a raw pointer, before loading it; a flag makes a second call an
 error. No Rust reference to their contents is ever made, so the processor's
 own writes (the busy bit, pushes onto the emergency stacks) cannot break
-what a reference promises. After loading, only the processor uses them.
+what a reference promises. After loading, software reads only the IDT,
+one entry at a time through a raw pointer to the initialized, aligned
+static. It has no further software writer, and the processor only reads
+it too. The other contents remain for the processor alone.
 
 ## What happens when the processor takes a fault
 
@@ -301,14 +320,27 @@ the kernel reads the top-level table at is mapped: with the base moved by
 the processor's table; with the base moved by 1 GiB on the 5 GiB machine
 it is not, and the kernel faults.
 
-**A corrupt map can fault too.** The walk reads each directory at the
-address its directory-pointer entry names before it knows that address is
-mapped: it refuses an address past the reach, but an entry that names a
-table in a block below the reach that holds no memory makes the read
-fault. The lookups the kernel makes with the `paging` library read tables
-the same way and have the same gap. Such a map can only come from a fault
-in the boot stage; the kernel checking a table's address against the
-hand-off's regions before reading it is left for later.
+**Checking table pages before reading.** Both the proof's single-entry
+reader and the `paging` library's whole-table reader check each table
+page before any raw read. Its address must be aligned to 4 KiB, and the
+whole page must lie inside the map's reach and one hand-off region of
+kind Usable, Kernel, BootServices or Loader. The proof uses the hand-off's
+regions; later lookups use the kernel's copy. A single-entry read also
+requires an index below 512. A table in a hole, device memory or another
+ineligible kind is refused even when its address is below the reach.
+The entry reader returns `Outside`; the proof reports `OutsideMap`.
+The whole-table reader clears its scratch copy to an empty table and
+remembers the first refusal, so a later lookup cannot reuse old entries
+or hide that first failure. No refused table page is read.
+
+**A corrupt map can still fault.** Region eligibility does not establish
+that the page is readable at the stated virtual address, that its contents
+are a table the processor uses, or that nothing writes it except the
+processor setting accessed and dirty bits. Those remain the callers'
+obligations. In particular, the first lookup still reads through the map
+it is trying to check: the moved-base fault above remains possible, as
+does a corrupt mapping of an otherwise eligible table page. The region
+guard does not make arbitrary table or mapping corruption safe.
 
 **How deep the stack goes.** The kernel's stack is 64 KiB. Before the
 proof the kernel fills the stack below its stack pointer with a marker
@@ -466,17 +498,32 @@ skipped get a line of their own (`acpi::SKIPS_SHOWN`); if there are more,
 one more line, `BISMUTH KERNEL ACPI SKIPPED <n> more`, gives the count of
 the rest. Which skips get a line, and that count, are decided by
 `acpi::SkipLines`, which the unit tests hold to no line for 0 skips, one
-each for 1 and 8, and the count line for 9 and for 10,000. Three
+each for 1 and 8, and the count line for 9 and for 10,000. Five
 scenarios boot a boot stage built to change the firmware's tables:
 `listed-table-skipped` (built with `move-listed-table`, which points the
 first entry at 640 KiB) checks the skip line and the counts;
 `mcfg-refused` (`damage-mcfg`, which flips a byte of the MCFG so that its
 checksum fails) checks the skip line, the `PCI NO MCFG` line with the
-reason, a walk of no entries, the NVMe none line and a normal end; and
+reason, a walk of no entries, the NVMe none line and a normal end;
+`hpet-refused` (`damage-hpet`, the same for the HPET table, which QEMU
+lists third) checks the skip line, the `CLOCK FALLBACK` line with the
+same reason after the `IOAPIC` line, the interval timer's `CLOCK` and
+`TIMER` lines as on a machine without an HPET, the screen a page sooner
+(the HPET is not mapped) and a normal end;
 `madt-copy-refused` (`damage-madt-copy`, which writes a copy of the MADT
 with a byte flipped over the FACP, the table QEMU lists first) checks that
 the damaged copy is skipped and the good MADT after it read, and a normal
-end.
+end; and `skip-lines-limited` (`unreadable-tables`, which writes a new
+table of tables over the FACP, naming 640 KiB nine times and then QEMU's
+other five tables, and points the root pointer at it) checks the eight
+skip lines for entries 0 to 7, `BISMUTH KERNEL ACPI SKIPPED 1 more`, no
+line for entry 8, `listed=14 read=5 skipped=9` and a normal end. QEMU's
+own table of tables lists only six tables, so moving its entries could
+make at most five unreadable; hence the longer list. Broken on purpose
+in a copy, so that the reading printed every skip and no count line,
+`skip-lines-limited` failed; and with the call that prints the
+`CLOCK FALLBACK` line for refused HPET tables removed, `hpet-refused`
+failed; every other scenario passed both times.
 
 **The line.** `BISMUTH KERNEL ACPI processors=<n> more=<n>
 lapic=<address> ioapics=<n> ioapic=<address> overrides=<n>
@@ -749,7 +796,11 @@ refusal, so the check is a function of its own, `frames::lendable`,
 tested on the development machine at the first and last frame covered
 and the frames either side, and the first and last frame of the block
 and the frames either side; turned off, or moved one frame at any of
-those edges, the tests fail. A frame that is not
+those edges, the tests fail. It counts pages from the start of what is
+covered and of the block rather than working out where each ends, so a
+plan whose range ends at the top of the address range, which no boot
+makes, gets an answer and not an overflow; a test holds it at that edge.
+A frame that is not
 real memory does not read back; two
 addresses that reach the same memory read back as the later one; a
 frame handed out twice is refused when the chain is given it the second
@@ -791,7 +842,13 @@ lists more regions than the kernel copies (256): <n>`, `the regions are
 out of order at <address>`, `no usable memory at or above 1 MiB`, `no
 usable range holds the copy of the regions and the bitmap, pages: <n>`,
 `the block is not usable memory at <address>` (the lend refused it), `the
-tracker refused the range at <address>`, `the block's frame was not
+tracker requires a 4 KiB aligned address at <address>`, `the tracker refused
+a range with zero pages at <address>`, `the tracker refused an overflowing
+range at <address>`, `the tracker's bitmap is too small at <address>`, `the
+address or range is outside the tracker at <address>`, `the range overlaps
+usable frames in the tracker at <address>`, `the range contains a frame in
+use in the tracker at <address>`, `the frame is not in use in the tracker
+at <address>`, `the block's frame was not
 handed out at <address>`, `the counts are not the ones expected`, `the
 recount differs from the counts`, `the frame tracker is set up already`
 (a second setup, refused before anything is lent; no boot reaches it,
@@ -849,9 +906,8 @@ copied out of its loan into a second one. The mirror's line and console
 (`kernel/src/mirror.rs`, "The screen") have the same shape, a flag taken
 by a swap and never waited for, but give the flag back after each use;
 its static could become a `LendOnce` lent to the mirror alone, a later
-change. The console's grid (`mirror::GRID`, "The screen") is a static of
-this same shape made by hand, its flag never given back, which could
-move into a `LendOnce` the same way, a later change too.
+change. The console's grid (`mirror::GRID`, "The screen") is a
+`LendOnce` too, lent once to the console.
 
 **The three records.** `space::device_area`, `frames::table_frames` and
 `ecam::kept` each take their record from its private static; `kernel_main`
@@ -871,6 +927,9 @@ walk keeps` or `the NVMe driver's record`, and the kernel stops with its failure
 under the boot test). No boot reaches that line; the second request's
 `None` is tested on the development machine, for the place and for the
 device area and the record of table frames through their own functions.
+Not for `ecam::kept`: its record holds the walk's mappings
+(`device::Registers`), and `ecam.rs` is not compiled on
+the development machine, so no test there can ask it twice.
 
 **What they cost.** A static whose bytes are all zero goes into the
 kernel's zeroed data (`.bss`), which takes pages when the kernel is
@@ -1134,6 +1193,20 @@ caches no translation from an entry that is not present (SDM vol. 3A
 ch. 4, "Invalidation of TLBs and Paging-Structure Caches", "Optional
 Invalidation").
 
+The host regression calls actual `device::map` with `OwnTables`, a real
+tracker and its frame tokens. Only two frames are available, at the
+physical map's reach; the root lies past them. Every table loan is refused
+before making a host pointer, returning scratch, so descent allocates two
+frames and then runs out before mapping even the first page. The public
+error must be `NotLent(root)`, ahead of the allocation failure. Both tokens
+stay kept, and the tracker's in-use and recount totals agree. An unaligned
+request reserves four whole pages: retries of each page, including the
+unattempted tail, must report `Mapped` without changing counts or the
+reservation, and the next disjoint plan starts after all four virtual
+pages. This tests failure retention, not preservation of a successfully
+mapped page prefix or real device access. `xtask` compiles `device.rs` for
+this test using the kernel physical module instead of its boot module.
+
 **What has been mapped.** The device area records the physical pages it
 has mapped (`space::DeviceArea`, a `space::Ranges`), so the same device
 is never mapped twice and a range that covers a device mapped before
@@ -1152,9 +1225,15 @@ refused with `the record of device mappings is full, ranges: 32` before
 anything is mapped; a range is never mapped and then forgotten. Whole
 pages are recorded, so two devices whose registers share a page cannot
 both be mapped; a driver needing both would share the one mapping.
-`space::commit` records a plan only if it still fits: one made before
-another was committed is refused, changing nothing. All of this holds
-only if every mapping is recorded in the same area, and there is one:
+`space::commit` first checks that the plan starts at the next address
+still available. If another plan was committed meanwhile, it refuses
+with `the device area has advanced since the mapping was planned`, even
+when enough space remains. A plan at the current starting address that
+is too long instead reports `the range does not fit what is left of the
+device area, pages: <count>`. Each refusal leaves both the next address
+and the record of physical ranges unchanged. `device::map` makes its
+plan and commits it immediately, before building the mapping. All of
+this holds only if every mapping is recorded in the same area, and there is one:
 the kernel's, lent once by `space::device_area`, its constructor private
 outside the tests ("Records that live for the whole run").
 
@@ -1371,16 +1450,19 @@ tested through `xtask`. In order:
    **The return path's own test.** Then, interrupts still off, the kernel
    loads every general register but `rsp` with a known value in one
    `asm!` block (saving and restoring `rbx` and `rbp` itself, which cannot
-   be operands), sets every arithmetic flag, raises `int 255`, and
+   be operands), sets the direction flag (DF) and every arithmetic flag, raises `int 255`, and
    requires every register, the stack pointer and the flags back as they
    were, the spurious count one higher, and the handler's count of ends
    of interrupt unchanged: the spurious vector must send none
    (`vectors::check_return_path`). The path gives the registers it saved
    a pattern before restoring them, so a register it stopped saving comes
-   back wrong whatever the handler happened to leave in it. No test sets
-   the direction flag before an interrupt, so removing the path's `cld`
-   would not be noticed by any test. The same test
-   runs again across a real tick once the ticks are counted ("The ticks"
+   back wrong whatever the handler happened to leave in it. DF is set only
+   inside assembly. The returning path captures the live flags immediately
+   after its production `cld`; if DF is still set, it poisons saved `rax`
+   and clears DF before calling Rust, so the register comparison reports
+   the failure without breaking Rust's entry contract. The probe captures
+   the flags restored by `iretq` before clearing DF to return to Rust.
+   The same test runs again across a real tick once the ticks are counted ("The ticks"
    below). Line: `BISMUTH KERNEL LAPIC id=0 msr=0xfee00900 spurious=0x1ff
    timer=0x10030 lint0=0x10700 lint1=0x400 error=0x10031 esr=0x0 others=2
    returned=1`.
@@ -1487,19 +1569,22 @@ channel 2 counting (as below) and, if it moves, counts it over 10 ms of
 the HPET (`timing::CHECK_NS`), reading the HPET just before and just
 after each of its readings. The two agree if the interval timer's time
 lies within the HPET's bracket widened by `timing::CLOCK_TOLERANCE_PERCENT`,
-1%, either way (`timing::check_clocks`), so a delay between readings
-widens the bracket rather than making a disagreement. A host that stalls
-the guest for longer than one turn of the interval timer's 16-bit count
-(54.9 ms) between two of its readings makes it lose that turn, which one
-attempt cannot tell from a wrong clock, so the comparison is made up to
-`timing::CHECK_ATTEMPTS`, 3, times. That does not make a wrong clock
-fail every time. A clock up to about 1% wrong is accepted by design, and
-nothing limits how wide the bracket may be, so a host stall inside it
-widens the tolerance by the stall's length and a clock more wrong can
-pass: one 2% wrong with a 100 µs stall at the wrong moment, one twice
-wrong with a 4.9 ms stall. That was not reproduced in QEMU in 60
-attempts. Limiting the bracket's width, as the calibration does with
-`timing::WIDEST_BRACKET_NS`, is left for later.
+1%, either way (`timing::check_clocks`). Before comparing, it refuses
+reversed tick bounds, any tick-to-nanosecond conversion that does not fit,
+and a combined bracket wider than `timing::WIDEST_BRACKET_NS`, 100 us.
+The width is the checked difference of the tick bounds, converted to
+nanoseconds with rounding up; exactly 100 us is accepted. A wider bracket
+is inconclusive, rather than evidence that the clocks disagree.
+A host that stalls the guest for longer than one turn of the interval
+timer's 16-bit count (54.9 ms) between readings makes it lose that turn,
+which one attempt cannot tell from a wrong clock. An error from `timing::check_clocks` starts another attempt, up to
+`timing::CHECK_ATTEMPTS`, 3 attempts in total; if none succeeds, the last
+error is returned. Errors while reading the counters or waiting end the
+comparison immediately. Three wide attempts on a busy host can therefore stop the boot.
+The bound limits measurement uncertainty; it does not guarantee that
+accepted clocks differ by strictly no more than 1%. The bracket still
+widens the tolerance, but a multi-millisecond stall can no longer conceal
+a grossly wrong clock in a successful comparison.
 They are emulated from the same clock in QEMU: on an idle host the
 interval timer's time was within 0.1% of the middle of the HPET's
 bracket, and on a loaded one, where stalls widen the bracket, they
@@ -1609,7 +1694,7 @@ condition saw, never read again after it, so a tick that lands just after
 can neither add an eleventh nor move the start by a period. Then, with
 the ticks counted, it waits with `hlt` for one more tick with every
 general register holding a known value, as the `int 255` test does, and
-requires them, the stack pointer and the arithmetic flags back
+requires them, the stack pointer, DF and the arithmetic flags back
 (`vectors::check_tick_return`). Then it turns interrupts off, masks the
 timer and stops it, whatever happened, before it reports anything.
 
@@ -1777,7 +1862,12 @@ stubs (`kernel/src/vectors.rs`) push their vector and jump to one path,
 2. passes the vector in `rdi`, keeps the stack pointer in `rbp`, aligns
    the stack down to 16 bytes so the call leaves it 8 below a 16-byte
    boundary at the function's entry, as the convention requires, and
-   clears the direction flag, which the convention requires clear;
+   clears the direction flag, which the convention requires clear. It
+   captures the flags immediately after `cld` and tests DF (bit 10). If
+   still set, it writes all ones to saved `rax`, 72 bytes above `rbp`
+   (nine saved words above saved `rbp`), so the probe fails, and clears
+   DF before the Rust call. This fallback makes removal of the original
+   `cld` observable without ever calling Rust with DF set;
 3. calls `vectors::interrupt`, which counts the tick in an atomic static
    and writes 0 to the end-of-interrupt register (SDM vol. 3A,
    "End-of-Interrupt (EOI)"), or for the spurious vector counts it and
@@ -1897,7 +1987,8 @@ is the local controller's) and no directory, as the test of `pci::table_frames` 
 last-level tables and two directories wherever it starts. QEMU's machine
 has one bus in use. So the kernel maps one bus at a time, 1 MiB, 256
 pages, and only the buses it walks. Each entry's whole window is
-first held to `space::plan`'s rules without mapping anything (not in or
+checked for four-byte alignment, since the walk reads dwords, then
+held to `space::plan`'s rules without mapping anything (not in or
 beside memory the map covers, not past 2^52, fitting the device area),
 so a bad entry is refused before any of it is mapped; each bus is then
 mapped with the same checks and every one of its pages looked up again
@@ -1992,12 +2083,17 @@ followed. Since every bus marked lies above the bus being walked, one
 pass upward over at most 256 buses walks each marked bus exactly once.
 The set of buses marked is 256 bits, with the last bus each may lead to,
 256 bytes; a bus named by two bridges is followed through the first
-only.
+only. For each bus scanned, another 256-bit set reserves the inclusive
+secondary-to-subordinate ranges of accepted bridges on that bus. A later
+sibling whose range overlaps is skipped; adjacent disjoint siblings and
+children contained by their parent remain eligible. Only accepted bridges
+reserve buses. This first-accepted traversal policy neither disables
+bridges nor makes overlapping hardware routing safe.
 
 **One odd function does not stop the walk.** A function the walk will
 not follow is printed with what could be read of it, its line as below
 and then ` skipped: ` and why; nothing behind it is walked, the walk
-carries on, and it is counted on the walk's line (`skipped=`). Five
+carries on, and it is counted on the walk's line (`skipped=`). Six
 things make a function skipped, each tested on the development machine
 with the fake configuration space:
 
@@ -2011,6 +2107,9 @@ with the fake configuration space:
   subordinate bus past the last bus of the bridge that leads to its own
   bus;
 - `an earlier bridge named its secondary bus`;
+- `the bridge's buses overlap an earlier sibling's`: its inclusive range
+  shares a bus with an accepted bridge on the same parent bus; a duplicate
+  secondary bus keeps the preceding diagnostic;
 - `a 64-bit address register in its last slot, <n>` (or `address
   registers the reader refuses`): the reader refused its address
   registers, which are then not listed.
@@ -2075,7 +2174,8 @@ kernel's lines hold 256 (`acpi::Line`).
 
 **The stack.** The walk keeps one function's 64-byte header and a few
 lines of 256 bytes, the 256-bit set of buses reached with the last bus
-each may lead to (256 bytes); each function is printed as it is read,
+each may lead to (256 bytes), and the 32-byte reservation set for siblings
+on the current bus; each function is printed as it is read,
 and what is kept of it, with each bus's mapping, goes into the record
 lent to `kernel_main` ("Reaching a device"), not onto the walk's stack. The deepest part was the mapping of
 a bus: `Ecam::map_bus` held both the table builder's reader
@@ -2130,8 +2230,11 @@ appendix D, "Class Codes", for the host bridge's class 06 00, and
 chapter 3, "Configuration Mechanism #1", for the I/O ports a machine
 without an MCFG is reached through; the PCI-to-PCI Bridge
 Architecture Specification 1.2, "Configuration Space Header Format", for
-the bridge's bus numbers. That a bridge's secondary bus lies above its
-own is how firmware numbers buses, depth first, not a rule found in
+the bridge's bus numbers; Intel Core i7 LGA2011 Datasheet Volume 2,
+sections 3.2.4.13-14, for the inclusive secondary/subordinate forwarding
+boundaries. Skipping overlapping siblings is the kernel's policy. That a
+bridge's secondary bus lies above its own is how firmware numbers buses,
+depth first, not a rule found in
 those documents; the kernel makes it its rule. That a read of an absent
 function on PCI Express may also set error status bits for the
 unsupported request is from the PCI Express Base Specification's
@@ -2166,6 +2269,8 @@ in `kernel/src/disk.rs`; all three have no hardware code and are tested
 through `xtask`. `kernel/src/ecam.rs` gives
 them configuration space and `kernel/src/storage.rs` takes the steps,
 called once from `kernel_main` after the walk and before the screen.
+A refused configuration read or write names the operation. If the
+register lies outside the allowed range, the message gives its offset.
 
 **What the walk keeps.** The walk used to print each function and drop
 each bus's mapping once it moved on. It now keeps, in a record that
@@ -2816,8 +2921,19 @@ command's completion slot would already read as complete. That is a
 limit of the boot test: reading slot 1 through QEMU's monitor after the
 kernel's last line would show it, but the boot test reads the monitor
 only for the screen's picture, and reading memory through it would be
-a new kind of capture, not built; from then on the frame is
-reached only by aligned volatile 32-bit loads and stores through a raw
+a new kind of capture, not built. A host regression in
+`kernel/src/physical.rs` now calls the real `DeviceFrame::lend` with a
+real tracker token and an owned, aligned 4096-byte allocation filled
+with nonzero bytes. Its private test map substitutes that allocation
+for one usable physical frame; it inspects every settled byte before
+any device writes, independently of the lender's read-back. Removing
+both loops, or narrowing both to the first completion entry, fails
+this test on the untouched bytes. This does not prove DMA ordering,
+hardware coherency, read-back failure on faulty memory, or that the
+storage driver routes every queue through the lender.
+
+From then on the frame is reached only by aligned volatile 32-bit
+loads and stores through a raw
 pointer, which the compiler makes exactly once each, in program order
 with the register accesses, so no Rust reference to memory the
 controller may be writing is ever alive. A submission entry is written
@@ -3491,12 +3607,13 @@ moved whatever pixels were there.
 
 The kernel has no heap, so the grid is a static, `mirror::GRID`, of
 `screen::GRID_CELLS` bytes, 32 KiB, all zero until used, so it takes
-memory but no room in the kernel file. It is guarded as the mirror's own
-static is, by a flag taken with an atomic swap and never waited for, with
-one difference: the flag is never given back. `mirror::lend_grid` lends
-the cells once, for good, to the console, as `device::lend_bytes` lends
-the frame buffer, and the console then lives in the mirror's state and is
-used only under the mirror's flag. The grid is not in the mirror's static
+memory but no room in the kernel file. It is a `lend::LendOnce`
+("Records that live for the whole run"): its flag is taken with an
+atomic swap, never waited for and never given back, so the cells are
+lent once, for good, to the console, as `device::lend_bytes` lends the
+frame buffer, and the console then lives in the mirror's state and is
+used only under the mirror's flag. `mirror.rs` has no `unsafe` of its
+own for the grid. The grid is not in the mirror's static
 itself because the console holds it as a borrowed slice, and a static
 cannot lend part of itself to a value it also holds; it is not on the
 stack, where 32 KiB would not fit beside the kernel's own frames (the
@@ -3542,21 +3659,20 @@ the panic handler's included, and most are printed in a dozen pieces or
 so: the text, a number, more text. The writer sends each piece to the
 serial port, then hands the same piece to `mirror::text`, the one place
 text reaches the screen. The mirror collects the pieces in a buffer of
-512 bytes (`screen::Line`) and draws nothing until the line's newline has
+512 bytes (`screen::Line`). For a line that fits, it draws nothing until the newline has
 come, and so has been sent to the port: a line is all on the serial port
 before any of it is drawn. Drawing each piece as it came, as this
 branch first did, let a fault in the console code, or a non-maskable
 interrupt that arrived while it drew, end the kernel in the middle of a
-line, whose rest never reached the port. The kernel's longest line under
-QEMU is the `SCREEN` line, 152 bytes with the 5 GiB boot's figures; its
-line type holds up to 256 bytes, and 512 leaves room for those with
-their numbers at their widest. A line longer than the buffer
-is drawn in parts as the buffer fills, whole characters only, so for such
-a line the guarantee holds only for the parts drawn: a fault while one is
-drawn could still cut the line on the port. Text that does not end in a
-newline is never drawn, only sent to the port: every line the kernel
-prints today ends in one, and nothing checks that a future last line
-does.
+line, whose rest never reached the port. In the ordinary 5 GiB QEMU
+boot, the longest line measured was the 152-byte `SCREEN` line. Its
+line type holds up to 256 bytes, and 512 leaves room for its numbers
+at their widest. The `screen-scroll` test prints a 545-character line.
+Such a line is drawn in parts as the buffer fills, whole characters
+only. A fault while one part is drawn could still cut the line on the
+port. The last buffered part waits for the newline before it is drawn.
+Every line the kernel prints today ends in one, and nothing checks
+that a future last line does.
 
 The line and the console live in one static behind a flag that is
 *taken*, never waited for: a writer takes it with an atomic swap, and if
@@ -3565,6 +3681,19 @@ is neither collected nor drawn. So the console is never entered twice and
 nothing can wait on it for ever. A fault inside the console code leaves
 the flag taken for good: the screen stays as it was, and every later
 line, the fault's report among them, goes to the serial port only.
+
+The host test in `kernel/src/mirror.rs`, compiled through `xtask`, follows
+the actual static through Early, Shown and Off in one sequence. It checks
+split-line collection, release after normal calls, refusal with the flag
+already held and no borrow alive, successful later text, and no collection
+after Off. Actual `show` clears owned host pixels, replays a truncated early
+buffer with exact retained/lost counts and its trailing newline, and keeps
+an incomplete line until later text completes it. A second `show` clears a
+fresh console, returns zero replay counts and receives subsequent lines.
+Pixel snapshots use the display library's host read-back API under the
+ordinary flag, with no unsafe fixture or static reset. The test does not
+deliver interrupts or faults or test multicore ordering, serial-before-screen
+integration, hardware screen setup, mapping or grid lending.
 
 **A fault report.** Interrupt handlers do print: every vector's stub
 calls `vectors::report`, so the non-maskable interrupt and the machine
@@ -3684,8 +3813,9 @@ acceleration, with the debug kernel the boot test runs:
   writes only the cells whose character changed ("The grid"). Measured in
   copies of the kernel before and after the change (not committed), each
   printing 50 short lines to fill the screen and then timing, with the
-  time-stamp counter, the forty lines of `screen::scroll_line`, which
-  take 48 rows and so 48 scrolls, each with the drawing of its new line;
+  time-stamp counter, the forty lines of `screen::scroll_line` used
+  then. Every fifth line was 200 characters long. The forty lines took
+  48 rows and so 48 scrolls, each with the drawing of its new line;
   three boots each, alternating, with the debug kernel the boot test
   runs: 58.6 to 60.3 billion ticks before (1.22 to 1.26 billion a row,
   about 0.28 s at the development machine's 4.4 GHz, if QEMU's counter
@@ -3758,8 +3888,12 @@ and puts the screen in use, printing each line, then makes its fault, on
 its own address table, with interrupts off again but for
 `fault-interrupts-on`, and must print the kernel's own `FAULT` line, never `BISMUTH KERNEL OK`, and
 exit with 67. The line's vector, name and error code must be
-exact; RIP, RSP and CR2 must lie in the ranges given, worked out from the
-same kernel file. "Code", "read-only" and "writable" are the kernel's
+exact; RIP, RSP and CR2 must match the addresses or ranges given below.
+Segment ranges come from the kernel file. For `fault-run-map`, both RIP
+and CR2 must equal `0xFFFF_8000_0000_0000 + frame * 4096`, using the bounded
+frame number from the `PHYSICAL MAP` line printed before the fault. For
+`fault-read-hole`, CR2 must equal `0xffff800080000000`, the map address of
+physical 2 GiB in the test's 5 GiB machine. "Code", "read-only" and "writable" are the kernel's
 segments of those permissions; "stack" is the kernel's 64 KiB stack;
 "the map" is the 512 GiB from `0xFFFF_8000_0000_0000`; "lower" is the
 pages below 256 MiB as lower-half addresses; "the device page" is the
@@ -3776,8 +3910,8 @@ does QEMU have a 2 MiB block inside the reach that holds no memory.
 | `fault-guard-page` | reads the guard page below its stack | `vector=14 #PF error=0x0` | code | stack | guard page |
 | `fault-stack-overflow` | calls itself until the stack runs out | `vector=8 #DF error=0x0` | not checked | guard page or the stack's lowest page | - |
 | `fault-unowned-vector` | raises vector 254, the last nobody owns, with `int 254` | `vector=254 interrupt error=0x0` | code | stack | - |
-| `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the map | stack | the map |
-| `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | the map |
+| `fault-run-map` | writes `ret` to the free page through the map and calls it there | `vector=14 #PF error=0x11` | the proof frame's map address | stack | the proof frame's map address |
+| `fault-read-hole` | reads the first 2 MiB block inside the reach that no covered region of the hand-off touches (with 5 GiB, the one at 2 GiB) | `vector=14 #PF error=0x0` | code | stack | `0xffff800080000000` |
 | `fault-read-lower` | reads the free page's physical address as a lower-half address, which the firmware mapped to itself | `vector=14 #PF error=0x0` | code | stack | lower |
 | `fault-run-device` | calls the local interrupt controller's mapping | `vector=14 #PF error=0x11` | the device page | stack | the device page |
 | `fault-interrupts-on` | leaves the timer running and interrupts on, waits for a tick, runs `ud2` | `vector=6 #UD error=0x0` | code | stack | - |

@@ -131,9 +131,19 @@ pub fn reason(error: FramesError) -> (&'static str, Option<Value>) {
             "the block is not usable memory at",
             Some(Value::Address(at)),
         ),
-        FramesError::Refused(_, at) => {
-            ("the tracker refused the range at", Some(Value::Address(at)))
-        }
+        FramesError::Refused(error, at) => (
+            match error {
+                TrackerError::Unaligned => "the tracker requires a 4 KiB aligned address at",
+                TrackerError::Empty => "the tracker refused a range with zero pages at",
+                TrackerError::Overflow => "the tracker refused an overflowing range at",
+                TrackerError::BitmapTooSmall => "the tracker's bitmap is too small at",
+                TrackerError::OutOfRange => "the address or range is outside the tracker at",
+                TrackerError::Overlap => "the range overlaps usable frames in the tracker at",
+                TrackerError::InUse => "the range contains a frame in use in the tracker at",
+                TrackerError::NotInUse => "the frame is not in use in the tracker at",
+            },
+            Some(Value::Address(at)),
+        ),
         FramesError::NotInPlace(at) => (
             "the block's frame was not handed out at",
             Some(Value::Address(at)),
@@ -334,11 +344,16 @@ impl Plan {
 /// inside what the tracker covers, and never in the block. A last check
 /// should a token ever be wrong, so that a loan is never frame 0 (held
 /// back below [`HELD_BELOW`], so outside what is covered) or the bitmap and
-/// the copy of the regions.
+/// the copy of the regions. Counted in pages from each range's start, so
+/// that no range's end is worked out: one that ends at the top of the
+/// address range, which no boot makes, cannot overflow.
 pub fn lendable(plan: &Plan, address: u64) -> bool {
-    let covered = plan.base..plan.base + plan.covered * PAGE_SIZE;
-    let block = plan.block..plan.block + plan.block_pages * PAGE_SIZE;
-    covered.contains(&address) && !block.contains(&address)
+    let inside = |start: u64, pages: u64| {
+        address
+            .checked_sub(start)
+            .is_some_and(|offset| offset / PAGE_SIZE < pages)
+    };
+    inside(plan.base, plan.covered) && !inside(plan.block, plan.block_pages)
 }
 
 /// The ranges of `regions` that go to the tracker, as a start and a number
@@ -1674,6 +1689,58 @@ mod tests {
     }
 
     #[test]
+    fn tracker_refusals_keep_the_reason_and_address() {
+        let cases = [
+            (
+                TrackerError::Unaligned,
+                "the tracker requires a 4 KiB aligned address at",
+            ),
+            (
+                TrackerError::Empty,
+                "the tracker refused a range with zero pages at",
+            ),
+            (
+                TrackerError::Overflow,
+                "the tracker refused an overflowing range at",
+            ),
+            (
+                TrackerError::BitmapTooSmall,
+                "the tracker's bitmap is too small at",
+            ),
+            (
+                TrackerError::OutOfRange,
+                "the address or range is outside the tracker at",
+            ),
+            (
+                TrackerError::Overlap,
+                "the range overlaps usable frames in the tracker at",
+            ),
+            (
+                TrackerError::InUse,
+                "the range contains a frame in use in the tracker at",
+            ),
+            (
+                TrackerError::NotInUse,
+                "the frame is not in use in the tracker at",
+            ),
+        ];
+        for (error, text) in cases {
+            for address in [0x1234_5000, 0x9876_5000] {
+                assert_eq!(
+                    reason(FramesError::Refused(error, address)),
+                    (text, Some(Value::Address(address))),
+                    "{error:?} at {address:#x}",
+                );
+            }
+        }
+        let mut texts: Vec<_> = cases
+            .map(|(error, _)| reason(FramesError::Refused(error, 1)).0)
+            .to_vec();
+        texts.sort();
+        texts.dedup();
+        assert_eq!(texts.len(), cases.len());
+    }
+    #[test]
     fn every_reason_reads_differently() {
         let errors = [
             FramesError::TooManyRegions(0),
@@ -1752,6 +1819,48 @@ mod tests {
         ] {
             assert_eq!(lendable(&plan, address), lent, "{address:#x}");
         }
+    }
+
+    #[test]
+    fn a_plan_that_reaches_the_top_of_the_address_range_does_not_overflow() {
+        // No boot makes such a plan, but the check must answer, not
+        // overflow: what is covered, and the block, end at 2^64.
+        const TOP: u64 = 1 << 52;
+        let plan = Plan {
+            base: 0u64.wrapping_sub(TOP),
+            covered: TOP / 4096,
+            block: 0u64.wrapping_sub(16 * 4096),
+            block_pages: 16,
+            ..edges()
+        };
+        for (address, lent) in [
+            (plan.base - 4096, false),
+            (plan.base, true),
+            (plan.block - 4096, true),
+            (plan.block, false),
+            (!0xFFF, false),
+            (u64::MAX, false),
+            (0, false),
+        ] {
+            assert_eq!(lendable(&plan, address), lent, "{address:#x}");
+        }
+        // And past the top: every frame from the base on is covered.
+        let past = Plan {
+            covered: u64::MAX,
+            block: 0,
+            block_pages: u64::MAX,
+            ..plan
+        };
+        assert!(!lendable(&past, plan.base - 4096));
+        assert!(!lendable(&past, plan.base));
+        let outside = Plan {
+            block: 0,
+            block_pages: 1,
+            ..past
+        };
+        assert!(lendable(&outside, plan.base));
+        assert!(lendable(&outside, u64::MAX));
+        assert!(!lendable(&outside, 0));
     }
 
     #[test]
