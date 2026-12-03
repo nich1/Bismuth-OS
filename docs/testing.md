@@ -86,7 +86,7 @@ volume before reading the file system. The test requires the refusal,
 no payload, six frames kept and the queues still enabled. It compares
 each image after the boot with the bytes written before it.
 
-There are sixty-three scenarios: the fifty-one rows of the table in
+There are sixty-four scenarios: the fifty-two rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -105,14 +105,15 @@ interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
 before reading the good one, one whose table of tables names nine tables
 the kernel may not read, of which it prints eight skip lines and then
-the count of the rest, twelve with devices added
+the count of the rest, thirteen with devices added
 to the machine (an
 NVMe and a USB controller, the NVMe controller's disk a partition table
 the test writes; the same with the frames the NVMe driver
 takes next filled first with a stale completion queue's entries, by the
 kernel's `nvme-stale-frames` feature; the same with the table's primary
 header damaged, so the kernel uses the backup, and with a blank disk,
-both read-only; the six read-only file tests above; a USB controller behind a bridge
+both read-only; the independent `sfdisk` image on 4096-byte blocks,
+also read-only; the six read-only file tests above; a USB controller behind a bridge
 behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
@@ -178,8 +179,8 @@ test holds them to"); each wait held
 from 1 us to CAP.TO's 7.5 s, which the kernel enforces itself, so that
 a loaded host cannot fail it (8 to 12 us for ready and 52 to 57 us for
 the completion on the boots read); then its first read's lines, held
-exactly where the kernel or the disk image decides (the blocks, 2048 of
-512 bytes, the test giving `logical_block_size=512`; the queues'
+exactly where the kernel or the disk image decides (2048 blocks of
+512 bytes, or 256 of 4096 on `nvme-4k`, as given to QEMU; the queues'
 entries; the table, its partitions and the reads) and to a range where
 the value is QEMU's own (the namespace's identifier and capacity, the
 queues granted), with three frames more in use (`docs/kernel.md`,
@@ -405,7 +406,8 @@ runs the real `kernel/src/dma.rs` lender. The private fixture in
 allocates its token through the real tracker, and checks all 4096 settled
 bytes independently before any device writes. It detects removing both
 clear and read-back loops and narrowing both to leave stale tail bytes,
-which the `nvme-stale-frames` boot scenario alone does not detect. The
+even without a boot. The `nvme-stale-frames` boot independently checks
+the three I/O frames before the controller gets their addresses. The
 fixture substitutes host backing for the proved physical map; it does not
 verify DMA ordering, hardware coherency, read-back failure on faulty
 memory, or every storage queue's use of the lender.
