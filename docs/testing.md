@@ -378,7 +378,8 @@ runs the real `kernel/src/dma.rs` lender. The private fixture in
 allocates its token through the real tracker, and checks all 4096 settled
 bytes independently before any device writes. It detects removing both
 clear and read-back loops and narrowing both to leave stale tail bytes,
-which the `nvme-stale-frames` boot scenario alone does not detect. The
+even without a boot. The `nvme-stale-frames` boot independently checks
+the three I/O frames before the controller gets their addresses. The
 fixture substitutes host backing for the proved physical map; it does not
 verify DMA ordering, hardware coherency, read-back failure on faulty
 memory, or every storage queue's use of the lender.
