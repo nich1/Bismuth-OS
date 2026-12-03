@@ -1243,16 +1243,26 @@ mod tests {
         );
         let mut image = tables();
         put(&mut image, ROOT + 9, b"X");
+        let result = read_with(Some(ROOT), image);
         assert_eq!(
-            read_with(Some(ROOT), image.clone()),
+            result,
             bad(Name::RootPointer, ROOT, TableError::BadChecksum)
+        );
+        assert_eq!(
+            error_line(&result.unwrap_err()).as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the root pointer at 0xf77e014 fails its checksum"
         );
         // A reserved byte past the first 20: only the extended sum fails.
         let mut image = tables();
         put(&mut image, ROOT + 33, &[0x55]);
+        let result = read_with(Some(ROOT), image.clone());
         assert_eq!(
-            read_with(Some(ROOT), image.clone()),
+            result,
             bad(Name::RootPointer, ROOT, TableError::BadExtendedChecksum)
+        );
+        assert_eq!(
+            error_line(&result.unwrap_err()).as_str(),
+            "BISMUTH KERNEL ACPI ERROR: the root pointer at 0xf77e014 fails its extended checksum"
         );
         // A stated length that runs out of the tables' memory is refused
         // before it is read.
