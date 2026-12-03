@@ -3189,22 +3189,12 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     Ok(vec![devices, bridge, host])
 }
 
-/// The kernel file built with its `nvme-stale-frames` feature, `stale`, on
-/// `pci-devices`'s machine: before the NVMe driver takes its three frames,
-/// the kernel fills the frames the tracker hands out next with a completion
-/// entry repeated (phase tag 1, the first command's identifiers, and
-/// `0xA5` bytes besides: `kernel/src/dma.rs`, `STALE`) and gives them back,
-/// so the driver takes those. The lines are `pci-devices`'s, with
-/// `BISMUTH KERNEL NVME STALE frames=3` before the bring-up's: a lend that
-/// clears the frames and reads them back zero changes nothing else. One
-/// that did not clear them is refused by its read-back, so the `ENABLE`
-/// line becomes an error line, and this scenario and `pci-devices` fail.
-/// With the read-back gone too, nothing here fails: QEMU writes the
-/// Identify's data and its completion into slot 0 before the kernel's first
-/// poll, so the line is right, while slots 1 to 255 keep the stale
-/// entries, and the next command's completion slot would already read as
-/// complete. The read-back is what makes a missing clearing visible
-/// (`docs/kernel.md`, "Reaching a device", "Memory the controller writes").
+/// The ordinary PCI disk boot, with stale completion entries written to
+/// each batch of three frames before the driver takes it. Keep the admin
+/// marker before ENABLE. Before the controller learns the I/O addresses,
+/// the fixture checks each returned frame independently of the lender,
+/// then reports how many it dirtied and how many read back entirely zero.
+/// The driver prints the namespace only after the disk step returns.
 fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
     let mut scenario = pci_scenarios(stale)?.remove(0);
     scenario.name = "nvme-stale-frames";
@@ -3219,6 +3209,11 @@ fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
     scenario
         .lines
         .insert(enable, "BISMUTH KERNEL NVME STALE frames=3".to_string());
+    let namespace = line_starting(&scenario, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    scenario.lines.insert(
+        namespace,
+        "BISMUTH KERNEL NVME STALE IO filled=3 zero=3".to_string(),
+    );
     Ok(scenario)
 }
 
@@ -3226,8 +3221,9 @@ fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
 /// bit of its primary header's checksum turned over, whose table the
 /// kernel reads from the backup, saying the primary's header checksum is
 /// wrong; and `nvme-no-table`, a blank 1 MiB, whose block 0 the kernel
-/// finds blank and goes on. Each has the same lines but for the table's.
-fn table_scenarios(kernel: &[u8]) -> Result<(Scenario, Scenario)> {
+/// finds blank and goes on. The third disk is the independent sfdisk
+/// image, with 256 blocks of 4096 bytes and two partitions.
+fn table_scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
     let with_disk = |name: &'static str, contents: fn() -> Vec<u8>, table| -> Result<Scenario> {
         let mut scenario = pci_scenarios(kernel)?.remove(0);
         scenario.name = name;
@@ -3251,14 +3247,44 @@ fn table_scenarios(kernel: &[u8]) -> Result<(Scenario, Scenario)> {
             .splice(first..=last, lines[2..].iter().cloned());
         Ok(scenario)
     };
-    Ok((
+    // Keep the queue and final state lines of the sound 512-byte disk.
+    // The geometry and partition lines come from the sfdisk dump.
+    let mut large = with_disk("nvme-4k", gpt_image::sfdisk_4k, Table::Primary)?;
+    for device in &mut large.devices {
+        if device.starts_with("nvme,") {
+            *device = device.replace(
+                "logical_block_size=512",
+                "logical_block_size=4096,physical_block_size=4096",
+            );
+        }
+    }
+    let namespace = line_starting(&large, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    large.lines[namespace] = "BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 id=[1..=4294967293] \
+        blocks=256 capacity=[1..=256] block=4096"
+        .to_string();
+    let first = line_starting(&large, "BISMUTH KERNEL GPT ")?;
+    let left = line_starting(&large, "BISMUTH KERNEL NVME LEFT ")?;
+    large.lines.splice(
+        first..left,
+        [
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective \
+         disk=6C2E4F8B-AD30-4F72-9B1C-2D3E4F506172 entries=128 used=2 primary=ok backup=ok",
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=0 \
+         type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B first=6 last=69 name=\"EFI system\"",
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=1 \
+         type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 first=70 last=219 name=\"Bismuth data\"",
+        ]
+        .map(str::to_string),
+    );
+    Ok([
         with_disk(
             "nvme-gpt-backup",
             gpt_image::image_with_bad_primary,
             Table::Backup,
         )?,
         with_disk("nvme-no-table", || vec![0u8; 1 << 20], Table::Blank)?,
-    ))
+        large,
+    ])
 }
 
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
@@ -3435,8 +3461,7 @@ fn boot_scenarios(update: bool) -> Result<()> {
     all.push(hpet_refused_scenario(&kernel, damaged_hpet)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
-    let (backup, blank) = table_scenarios(&kernel)?;
-    all.extend([backup, blank]);
+    all.extend(table_scenarios(&kernel)?);
     all.push(no_display_scenario(&kernel)?);
     all.push(ramfb_scenario(&kernel)?);
     let waiting = build_kernel(&["qemu-exit", "wait-at-end"])?;
@@ -3762,10 +3787,18 @@ fn seen_lines_named<'s>(
     serial: &'s str,
     named: &mut Named,
 ) -> std::result::Result<Vec<&'s str>, String> {
-    let mut printed = serial.lines().map(|line| line.trim_end_matches('\r'));
+    let mut printed = serial.split_inclusive('\n');
     let mut seen = Vec::new();
     for line in expected {
-        match printed.find(|printed| line_matches_named(line, printed, named)) {
+        // The mirror waits for the newline to draw the last buffered piece.
+        let found = printed.find_map(|raw| {
+            let text = raw.trim_end_matches(['\r', '\n']);
+            if line == KERNEL_MARKER && !raw.ends_with('\n') {
+                return None;
+            }
+            line_matches_named(line, text, named).then_some(text)
+        });
+        match found {
             Some(found) => seen.push(found),
             None => return Err(format!("serial output did not contain {line:?} in order")),
         }
@@ -4793,6 +4826,34 @@ mod tests {
 
     fn missing() -> Scenario {
         Scenario::error("missing", None, "file not found")
+    }
+
+    #[test]
+    fn kernel_success_needs_its_own_newline() {
+        let scenario = Scenario::new("success", None, KERNEL_MARKER.into(), KERNEL_SUCCESS_EXIT);
+        let verdict = |serial: &str| boot_failure(&scenario, Some(KERNEL_SUCCESS_EXIT), serial);
+        for tail in ["\n", "\r\n", "\npartial noise"] {
+            let serial = format!("BISMUTH BOOT OK\n{KERNEL_MARKER}{tail}");
+            assert_eq!(verdict(&serial), None, "{serial:?}");
+        }
+        for tail in ["", "\r"] {
+            let serial = format!("BISMUTH BOOT OK\n{KERNEL_MARKER}{tail}");
+            assert!(verdict(&serial).is_some(), "{serial:?}");
+        }
+        let stale = format!("{KERNEL_MARKER}\nBISMUTH BOOT OK\n{KERNEL_MARKER}");
+        assert!(verdict(&stale).is_some());
+        assert!(
+            boot_failure(&scenario, None, &stale)
+                .unwrap()
+                .contains("did not exit")
+        );
+        assert!(
+            boot_failure(&scenario, Some(35), &stale)
+                .unwrap()
+                .contains("code 35")
+        );
+        let other = "BISMUTH BOOT OK\nBISMUTH KERNEL FILE ERROR: file not found";
+        assert_eq!(boot_failure(&missing(), Some(35), other), None);
     }
 
     #[test]
@@ -7082,7 +7143,7 @@ mod tests {
             )
         );
         assert_eq!(stale.devices.len(), devices.devices.len());
-        // The same lines, and the stale line just before the bring-up's.
+        // Only the two fixture lines differ from the ordinary boot.
         let at = stale
             .lines
             .iter()
@@ -7091,9 +7152,61 @@ mod tests {
         assert!(stale.lines[at + 1].starts_with("BISMUTH KERNEL NVME ENABLE "));
         let mut without = stale.lines.clone();
         without.remove(at);
+        let io = without
+            .iter()
+            .position(|line| line == "BISMUTH KERNEL NVME STALE IO filled=3 zero=3")
+            .expect("the I/O frame check");
+        assert!(without[io - 1].starts_with("BISMUTH KERNEL NVME IDENTIFY "));
+        assert!(without[io + 1].starts_with("BISMUTH KERNEL NVME NAMESPACE "));
+        without.remove(io);
         assert_eq!(without, devices.lines);
         assert_eq!(stale.exit_code, devices.exit_code);
     }
+    #[test]
+    fn nvme_4k_boot_uses_the_independent_sfdisk_layout() {
+        let kernel = two_segment_kernel();
+        let case = super::table_scenarios(&kernel)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "nvme-4k")
+            .expect("4 KiB boot");
+        assert_eq!(case.exit_code, KERNEL_SUCCESS_EXIT);
+        assert_eq!(
+            case.image.as_deref(),
+            Some("target/boot-scenarios/nvme-4k.img")
+        );
+        assert!(
+            case.devices.contains(
+                &"if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-4k.img"
+                    .to_string()
+            )
+        );
+        assert!(case.devices.contains(&"nvme,serial=bismuth0,mdts=7,logical_block_size=4096,physical_block_size=4096,drive=nv0,addr=0x5".to_string()));
+        let disk = (case.contents.unwrap())();
+        assert_eq!(disk.len(), 1 << 20);
+        // CRC-32 of the independently reconstructed raw image.
+        assert_eq!(bismuth_gpt::crc32(&disk), 0x2E5DBA4A);
+        assert_eq!(&disk[4096..4104], b"EFI PART");
+        assert_eq!(&disk[255 * 4096..255 * 4096 + 8], b"EFI PART");
+        let at = super::line_starting(&case, "BISMUTH KERNEL NVME NAMESPACE ").unwrap();
+        let lines = &case.lines[at..at + 6];
+        assert!(lines[0].ends_with(" blocks=256 capacity=[1..=256] block=4096"));
+        assert!(lines[1].starts_with("BISMUTH KERNEL NVME IO "));
+        assert_eq!(
+            lines[2],
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective disk=6C2E4F8B-AD30-4F72-9B1C-2D3E4F506172 entries=128 used=2 primary=ok backup=ok"
+        );
+        assert_eq!(
+            lines[3],
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=0 type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B first=6 last=69 name=\"EFI system\""
+        );
+        assert_eq!(
+            lines[4],
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=1 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 first=70 last=219 name=\"Bismuth data\""
+        );
+        assert!(lines[5].contains(" reads=11 kept=6;"));
+    }
+
     #[test]
     fn the_nvme_scenarios_read_a_partition_table_from_the_image_written() {
         let kernel = two_segment_kernel();
@@ -7133,7 +7246,7 @@ mod tests {
         ));
         // The backup used when the primary header's checksum is wrong, and
         // a blank disk.
-        let (backup, blank) = super::table_scenarios(&kernel).expect("scenarios");
+        let [backup, blank, _] = super::table_scenarios(&kernel).expect("scenarios");
         assert_eq!(backup.name, "nvme-gpt-backup");
         assert_eq!(
             (backup.contents.expect("contents"))(),
