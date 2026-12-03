@@ -14,7 +14,8 @@ const SKILLS: &str = ".claude/skills";
 /// - it starts with a front matter of `name: <folder>` and a
 ///   `description:`, between `---` lines;
 /// - it has at least one numbered step, written `<n>. **<what>.**` at the
-///   start of a line after indentation, numbered from 1 without a gap under each heading; a
+///   start of a line after indentation, with nonblank text between the bold markers on that line,
+///   numbered from 1 without a gap under each heading; a
 ///   line that starts `<n>. ` is a step, and one not written that way is
 ///   reported;
 /// - every step has a line that starts with `*Check:*`, after its
@@ -40,8 +41,8 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
     }
     let (mut steps, mut expected) = (0, 1);
     // The step whose check has not been seen yet.
-    let mut open: Option<usize> = None;
-    let close = |open: &mut Option<usize>, problems: &mut Vec<String>| {
+    let mut open: Option<&str> = None;
+    let close = |open: &mut Option<&str>, problems: &mut Vec<String>| {
         if let Some(number) = open.take() {
             problems.push(format!("step {number} has no `*Check:*` line"));
         }
@@ -77,16 +78,28 @@ fn shape_problems(folder: &str, text: &str) -> Vec<String> {
         let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 && line[digits..].starts_with(". ") {
             close(&mut open, &mut problems);
-            let number: usize = line[..digits].parse().unwrap_or(0);
-            if !line[digits..].starts_with(". **") {
+            let number = &line[..digits];
+            let title = line[digits..]
+                .strip_prefix(". **")
+                .and_then(|rest| rest.split_once("**"));
+            if title.is_none_or(|(text, _)| text.trim().is_empty()) {
                 problems.push(format!(
                     "step {number} is not written `{number}. **<what>.**`"
                 ));
             }
-            if number != expected {
-                problems.push(format!("step {number} comes where step {expected} should"));
+            if let Ok(value) = number.parse::<usize>()
+                && let Some(next) = value.checked_add(1)
+            {
+                if value != expected {
+                    problems.push(format!("step {value} comes where step {expected} should"));
+                }
+                expected = next;
+            } else {
+                // Keep the previous expectation so a bad number cannot reset the sequence.
+                problems.push(format!(
+                    "step {number} is too large to number the next step"
+                ));
             }
-            expected = number + 1;
             steps += 1;
             open = Some(number);
         } else if line.trim_start().starts_with("*Check:*") {
@@ -209,6 +222,84 @@ fn procedure(body: &str) -> String {
     format!(
         "---\nname: x\ndescription: Do x.\n---\n{body}\n## When a step fails\n\n| Situation | Do this |\n|---|---|\n| It fails | Stop |\n"
     )
+}
+
+#[test]
+fn step_titles_need_nonblank_text_and_a_closing_pair_on_the_step_line() {
+    for title in [
+        "**One.",
+        "**One.\n   continued**",
+        "****",
+        "** \t **",
+        "**** more **bold**",
+    ] {
+        let body = format!("   1. {title}\n   *Check:* done.");
+        assert_eq!(
+            shape_problems("x", &procedure(&body)),
+            ["step 1 is not written `1. **<what>.**`"],
+            "{title:?}"
+        );
+    }
+    // A malformed title still counts as a step and needs its own check.
+    assert_eq!(
+        shape_problems("x", &procedure("3. **Open\n4. **Next**\n*Check:* done.")),
+        [
+            "step 3 is not written `3. **<what>.**`",
+            "step 3 comes where step 1 should",
+            "step 3 has no `*Check:*` line",
+        ]
+    );
+}
+
+#[test]
+fn step_titles_allow_prose_and_varied_punctuation_outside_fences() {
+    let body = "1. **One:** Do this **first**.\n*Check:* done.\n\
+                ~~~text\n2. **Open\n~~~\n\
+                \t2. **Next**\n*Check:* done.";
+    assert_eq!(shape_problems("x", &procedure(body)), Vec::<String>::new());
+}
+
+#[test]
+fn the_largest_step_number_does_not_wrap_or_advance_the_sequence() {
+    let max = usize::MAX;
+    let body = format!(
+        "1. **Start**\n*Check:* ok.\n  {max}. **Too far**\n*Check:* ok.\n\
+         2. **Continue**\n*Check:* ok."
+    );
+    assert_eq!(
+        shape_problems("x", &procedure(&body)),
+        [format!("step {max} is too large to number the next step")]
+    );
+}
+
+#[test]
+fn oversized_step_numbers_keep_their_digits_and_other_diagnostics() {
+    let digits = format!("00{}0", usize::MAX);
+    let body = format!(
+        "1. **Start**\n*Check:* ok.\n\t{digits}. **Open\n\
+         3. **Gap**\n*Check:* ok.\n4. **Next**\n*Check:* ok.\n\
+         ## Again\n1. **Restart**\n*Check:* ok."
+    );
+    assert_eq!(
+        shape_problems("x", &procedure(&body)),
+        [
+            format!("step {digits} is not written `{digits}. **<what>.**`"),
+            format!("step {digits} is too large to number the next step"),
+            format!("step {digits} has no `*Check:*` line"),
+            "step 3 comes where step 2 should".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn large_step_numbers_inside_fences_are_ignored() {
+    for fence in ["```", "~~~"] {
+        let body = format!(
+            "{fence}\n{}. **Open\n{fence}\n1. **Start**\n*Check:* ok.",
+            usize::MAX
+        );
+        assert!(shape_problems("x", &procedure(&body)).is_empty());
+    }
 }
 
 #[test]

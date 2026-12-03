@@ -1573,16 +1573,26 @@ fn set_u64(file: &mut [u8], at: usize, value: u64) {
     file[at..at + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(test)]
+thread_local! {
+    // One call consumes both private paths, even when a read fails.
+    static KERNEL_CHECK_PATHS: std::cell::Cell<Option<(PathBuf, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Runs the ELF reader on the kernel file [`build`] produced, and checks
 /// that the full kernel file it left next to the build loads the same pages.
 fn check_kernel() -> Result<()> {
     let read = |path: PathBuf| {
         fs::read(&path).map_err(|error| format!("could not read {}: {error}", path.display()))
     };
-    let lean = read(kernel_image())?;
+    let (lean_path, full_path) = (kernel_image(), full_kernel(&root()));
+    #[cfg(test)]
+    let (lean_path, full_path) = KERNEL_CHECK_PATHS.take().unwrap_or((lean_path, full_path));
+    let lean = read(lean_path)?;
     print!("kernel file check passed: {}", describe_kernel(&lean)?);
     // The build that put the lean file on the disk left the full one here.
-    let full = read(full_kernel(&root()))?;
+    let full = read(full_path)?;
     let parse = |bytes| {
         bismuth_elf::Elf::parse(bytes)
             .map_err(|error| format!("the ELF reader rejected the kernel: {error:?}"))
@@ -1600,6 +1610,16 @@ fn check_kernel() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type ReproBuild = Box<dyn Fn(&Path, &[&str]) -> Result<PathBuf>>;
+
+#[cfg(test)]
+thread_local! {
+    // Take the private roots and their builder together, before any cleanup.
+    static REPRO_INPUTS: std::cell::Cell<Option<(PathBuf, PathBuf, ReproBuild)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Builds the normal kernel in this repository and in a copy of it in a
 /// folder of the system's temporary folder, and fails unless the linker's,
 /// the full and the lean kernel files are the same bytes in both. Returns a
@@ -1607,6 +1627,10 @@ fn check_kernel() -> Result<()> {
 fn check_reproducible() -> Result<String> {
     let here = root();
     let there = env::temp_dir().join(format!("bismuth-reproducible-{}", std::process::id()));
+    #[cfg(test)]
+    let (here, there, build_kernel_in) = REPRO_INPUTS
+        .take()
+        .unwrap_or_else(|| (here, there, Box::new(build_kernel_in)));
     if there.exists() {
         fs::remove_dir_all(&there)
             .map_err(|error| format!("could not clear {}: {error}", there.display()))?;
@@ -1703,11 +1727,26 @@ fn snapshot(update: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    // A single call takes both inputs before it can return or unwind.
+    static SNAPSHOT_INPUTS: std::cell::Cell<Option<(Result<String>, PathBuf)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn snapshot_inputs() -> Result<(String, PathBuf)> {
+    #[cfg(test)]
+    if let Some((report, path)) = SNAPSHOT_INPUTS.take() {
+        return Ok((report?, path));
+    }
+    Ok((footprint_report()?, root().join(footprint::STORED)))
+}
+
 /// Fails, showing the difference, if the footprint report does not match the
 /// stored one.
 fn check_snapshot() -> Result<()> {
-    let report = footprint_report()?;
-    let stored = fs::read_to_string(root().join(footprint::STORED)).map_err(|error| {
+    let (report, path) = snapshot_inputs()?;
+    let stored = fs::read_to_string(path).map_err(|error| {
         format!(
             "could not read {}: {error}. Run `cargo xtask snapshot --update` to create it",
             footprint::STORED
@@ -4518,6 +4557,58 @@ mod tests {
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
+    #[test]
+    fn footprint_rule_checks_the_report_and_propagates_input_errors() {
+        use super::{SNAPSHOT_INPUTS, check_snapshot};
+        use std::fs;
+
+        struct Stored(PathBuf);
+        impl Drop for Stored {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bismuth-footprint-rule-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::File::create_new(&path).unwrap();
+        let stored = Stored(path);
+        fs::write(&stored.0, "kernel file bytes: 100\r\n").unwrap();
+
+        let check = |report| {
+            SNAPSHOT_INPUTS.set(Some((report, stored.0.clone())));
+            check_snapshot()
+        };
+        assert_eq!(check(Ok("kernel file bytes: 100\n".into())), Ok(()));
+        let changed = check(Ok("kernel file bytes: 101\n".into())).unwrap_err();
+        assert!(
+            changed.starts_with(
+                "the footprint differs from snapshots/footprint.txt (- stored, + now):\n\
+                 - kernel file bytes: 100\n+ kernel file bytes: 101\n"
+            ),
+            "{changed}"
+        );
+        fs::remove_file(&stored.0).unwrap();
+        let missing = check(Ok("kernel file bytes: 100\n".into())).unwrap_err();
+        assert!(
+            missing.starts_with("could not read snapshots/footprint.txt:"),
+            "{missing}"
+        );
+        assert!(
+            missing.ends_with("Run `cargo xtask snapshot --update` to create it"),
+            "{missing}"
+        );
+        assert_eq!(
+            check(Err("measurement failed".into())),
+            Err("measurement failed".into())
+        );
+    }
+
     fn missing() -> Scenario {
         Scenario::error("missing", None, "file not found")
     }
@@ -4952,6 +5043,62 @@ mod tests {
     }
 
     #[test]
+    fn kernel_rule_compares_both_files_and_reports_a_missing_full_file() {
+        use super::{KERNEL_CHECK_PATHS, check_kernel};
+        use std::fs;
+
+        struct Files(PathBuf);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("lean"));
+                let _ = fs::remove_file(self.0.join("full"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bismuth-kernel-rule-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let files = Files(dir);
+        let lean_path = files.0.join("lean");
+        let full_path = files.0.join("full");
+        let check = || {
+            KERNEL_CHECK_PATHS.set(Some((lean_path.clone(), full_path.clone())));
+            check_kernel()
+        };
+
+        let (mut full, lean) = split_kernel(&linked_kernel_file()).unwrap();
+        assert_ne!(full.len(), lean.len());
+        fs::write(&lean_path, &lean).unwrap();
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(check(), Ok(()));
+
+        // Change one byte of the loaded .text section, leaving both ELF
+        // layouts intact. A parse or placement error would prove nothing.
+        full[0x1000] ^= 1;
+        describe_kernel(&full).expect("the changed full file is still valid");
+        let images = |bytes: &[u8]| page_images(bytes, &bismuth_elf::Elf::parse(bytes).unwrap());
+        assert_ne!(images(&full), images(&lean));
+        fs::write(&full_path, &full).unwrap();
+        assert_eq!(
+            check(),
+            Err("the lean kernel file loads other pages than the full one".into())
+        );
+
+        fs::remove_file(&full_path).unwrap();
+        let error = check().unwrap_err();
+        assert!(
+            error.starts_with(&format!("could not read {}: ", full_path.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn the_full_and_lean_kernel_files_load_the_same_pages() {
         let linked = linked_kernel_file();
         let (full, lean) = split_kernel(&linked).expect("splits");
@@ -5110,6 +5257,99 @@ mod tests {
             error,
             "section 2 and the sections moved before it take more bytes than follow the loaded contents"
         );
+    }
+
+    #[test]
+    fn reproducible_rule_checks_all_three_outputs_and_cleans_up() {
+        use super::{REPRO_INPUTS, check_reproducible, full_kernel, lean_kernel, linked_kernel};
+        use std::{fs, rc::Rc};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for case in [
+            "equal",
+            "linker's",
+            "full",
+            "lean",
+            "failed build",
+            "missing",
+        ] {
+            let parent = std::env::temp_dir().join(format!(
+                "bismuth-repro-rule-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&parent).unwrap();
+            let fixture = Fixture(parent);
+            let here = fixture.0.join("source");
+            let there = fixture.0.join("copy");
+            fs::create_dir(&here).unwrap();
+            fs::write(here.join("marker"), case).unwrap();
+
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let recorded = Rc::clone(&calls);
+            let source = here.clone();
+            let copy = there.clone();
+            let build = move |root: &Path, features: &[&str]| {
+                assert!(features.is_empty());
+                assert!(root == source || root == copy);
+                recorded.borrow_mut().push(root.to_owned());
+                assert_eq!(fs::read_to_string(root.join("marker")).unwrap(), case);
+                if root == copy && case == "failed build" {
+                    return Err("second build failed".into());
+                }
+                fs::create_dir_all(linked_kernel(root).parent().unwrap()).unwrap();
+                for (name, path, bytes) in [
+                    ("linker's", linked_kernel(root), "linked"),
+                    ("full", full_kernel(root), "full"),
+                    ("lean", lean_kernel(root), "abc"),
+                ] {
+                    if root == copy && case == "missing" && name == "full" {
+                        continue;
+                    }
+                    let mut output = bytes.as_bytes().to_vec();
+                    if root == copy && case == name {
+                        output[0] ^= 1;
+                    }
+                    fs::write(path, output).unwrap();
+                }
+                Ok(lean_kernel(root))
+            };
+            REPRO_INPUTS.set(Some((here.clone(), there.clone(), Box::new(build))));
+            let result = check_reproducible();
+            assert_eq!(*calls.borrow(), [here, there.clone()]);
+            assert!(!there.exists(), "copy left after {case}");
+            match case {
+                "equal" => assert_eq!(result, Ok(
+                    "the same kernel files from another folder (linker's 6 bytes, full 4 bytes, lean 3 bytes)".into()
+                )),
+                "failed build" => assert_eq!(result, Err("second build failed".into())),
+                "missing" => {
+                    let error = result.unwrap_err();
+                    assert!(error.starts_with(&format!("could not read {}: ", full_kernel(&there).display())), "{error}");
+                }
+                name => {
+                    let size = match name {
+                        "linker's" => 6,
+                        "full" => 4,
+                        "lean" => 3,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(result, Err(format!(
+                        "the {name} kernel file differs when built in {}: {size} bytes here, {size} there",
+                        there.display()
+                    )));
+                }
+            }
+        }
     }
 
     #[test]
