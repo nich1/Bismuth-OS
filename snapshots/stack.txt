@@ -57,6 +57,7 @@ scenario no-execute: none
 scenario no-hpet: all
 scenario normal: all
 scenario nvme-file: all
+scenario nvme-file-error: all
 scenario nvme-file-missing: all
 scenario nvme-file-moved: all
 scenario nvme-gpt-backup: all
