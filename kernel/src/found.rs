@@ -221,9 +221,10 @@ pub trait Config {
 /// off bus mastering fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
-    /// A read or write was refused: the offsets are the kernel's own, so
-    /// this is the kernel's fault, not the function's.
-    Access(DeviceError),
+    /// A configuration read at an offset chosen by the kernel was refused.
+    Read(DeviceError),
+    /// A configuration write at an offset chosen by the kernel was refused.
+    Write(DeviceError),
     /// There is no address register in this slot: a header type 0 has six.
     NoSlot(u8),
     /// The register in this slot is the low half of a 64-bit one, and it is
@@ -272,10 +273,12 @@ pub enum ConfigError {
     List(ReaderError),
 }
 
-impl From<DeviceError> for ConfigError {
-    fn from(error: DeviceError) -> ConfigError {
-        ConfigError::Access(error)
-    }
+fn read(config: &mut impl Config, offset: u64) -> Result<u32, ConfigError> {
+    config.read(offset).map_err(ConfigError::Read)
+}
+
+fn write(config: &mut impl Config, offset: u64, value: u32) -> Result<(), ConfigError> {
+    config.write(offset, value).map_err(ConfigError::Write)
 }
 
 /// An address register sized, and how it was found.
@@ -317,26 +320,26 @@ pub fn size_bar(config: &mut impl Config, slot: u8) -> Result<SizedBar, ConfigEr
     }
     let low_at = FIRST_BAR + 4 * u64::from(slot);
     let high_at = low_at + 4;
-    let command = config.read(COMMAND)? as u16;
-    let low = config.read(low_at)?;
+    let command = read(config, COMMAND)? as u16;
+    let low = read(config, low_at)?;
     // Bits 2:1 of a memory register, 10 for 64 bits ("Base Addresses");
     // the type bits are read-only, so the value found says.
     let wide = low & 0x7 == 0x4;
     if wide && slot == BAR_SLOTS - 1 {
         return Err(ConfigError::WideInLastSlot(slot));
     }
-    let high = if wide { config.read(high_at)? } else { 0 };
+    let high = if wide { read(config, high_at)? } else { 0 };
     let off = command & !(Command::IO_SPACE | Command::MEMORY_SPACE);
-    config.write(COMMAND, command_dword(off))?;
-    let now = match config.read(COMMAND) {
+    write(config, COMMAND, command_dword(off))?;
+    let now = match read(config, COMMAND) {
         Ok(now) => now as u16,
         Err(error) => {
-            config.write(COMMAND, command_dword(command))?;
-            return Err(error.into());
+            write(config, COMMAND, command_dword(command))?;
+            return Err(error);
         }
     };
     if now & (Command::IO_SPACE | Command::MEMORY_SPACE) != 0 {
-        config.write(COMMAND, command_dword(command))?;
+        write(config, COMMAND, command_dword(command))?;
         return Err(ConfigError::StillDecoding(now));
     }
     let probed = probe(config, (low_at, low), wide.then_some((high_at, high)));
@@ -348,10 +351,10 @@ pub fn size_bar(config: &mut impl Config, slot: u8) -> Result<SizedBar, ConfigEr
         put_back = held(config, high_at, high);
     }
     if let Err(error) = put_back {
-        config.write(COMMAND, command_dword(off))?;
+        write(config, COMMAND, command_dword(off))?;
         return Err(error);
     }
-    config.write(COMMAND, command_dword(command))?;
+    write(config, COMMAND, command_dword(command))?;
     check(config, COMMAND, command.into(), 0xFFFF)?;
     let (low_back, high_back) = probed?;
     let size = bismuth_pci::bar_size(low_back, high_back).map_err(|error| ConfigError::Size {
@@ -376,22 +379,21 @@ fn probe(
     low: (u64, u32),
     high: Option<(u64, u32)>,
 ) -> Result<(u32, u32), ConfigError> {
-    let wrote_low = config.write(low.0, u32::MAX);
+    let wrote_low = write(config, low.0, u32::MAX);
     // `None` when there is no high half or the low half's write failed.
     let wrote_high = match (high, wrote_low) {
-        (Some((at, _)), Ok(())) => Some(config.write(at, u32::MAX)),
+        (Some((at, _)), Ok(())) => Some(write(config, at, u32::MAX)),
         _ => None,
     };
     let read = wrote_low
         .and(wrote_high.unwrap_or(Ok(())))
-        .map_err(ConfigError::from)
         .and_then(|()| read_back(config, low.0, high.map(|(at, _)| at)));
     let put_low = match wrote_low {
-        Ok(()) => config.write(low.0, low.1),
+        Ok(()) => write(config, low.0, low.1),
         Err(_) => Ok(()),
     };
     let put_high = match (high, wrote_high) {
-        (Some((at, value)), Some(Ok(()))) => config.write(at, value),
+        (Some((at, value)), Some(Ok(()))) => write(config, at, value),
         _ => Ok(()),
     };
     let read = read?;
@@ -406,9 +408,9 @@ fn read_back(
     low: u64,
     high: Option<u64>,
 ) -> Result<(u32, u32), ConfigError> {
-    let low = config.read(low)?;
+    let low = read(config, low)?;
     let high = match high {
-        Some(at) => config.read(at)?,
+        Some(at) => read(config, at)?,
         None => 0,
     };
     Ok((low, high))
@@ -431,7 +433,7 @@ fn held(config: &mut impl Config, offset: u64, wrote: u32) -> Result<(), ConfigE
 /// Refused unless the bits of `mask` of the register at `offset` read as
 /// `wrote` does.
 fn check(config: &mut impl Config, offset: u64, wrote: u32, mask: u32) -> Result<(), ConfigError> {
-    let read = config.read(offset)?;
+    let read = read(config, offset)?;
     if read & mask != wrote & mask {
         return Err(ConfigError::NotRestored {
             offset,
@@ -454,12 +456,16 @@ pub enum Decoding {
 /// was on already, nothing is written. Bus mastering and I/O decoding are
 /// not touched.
 pub fn enable_memory(config: &mut impl Config) -> Result<Decoding, ConfigError> {
-    let command = Command(config.read(COMMAND)? as u16);
+    let command = Command(read(config, COMMAND)? as u16);
     if command.has(Command::MEMORY_SPACE) {
         return Ok(Decoding::WasOn);
     }
-    config.write(COMMAND, command_dword(command.0 | Command::MEMORY_SPACE))?;
-    let now = config.read(COMMAND)? as u16;
+    write(
+        config,
+        COMMAND,
+        command_dword(command.0 | Command::MEMORY_SPACE),
+    )?;
+    let now = read(config, COMMAND)? as u16;
     if !Command(now).has(Command::MEMORY_SPACE) {
         return Err(ConfigError::DecodingOff(now));
     }
@@ -482,15 +488,19 @@ pub struct Mastering {
 /// written. Decoding is not touched, so the function's registers still
 /// answer.
 pub fn stop_bus_mastering(config: &mut impl Config) -> Result<Mastering, ConfigError> {
-    let command = Command(config.read(COMMAND)? as u16);
+    let command = Command(read(config, COMMAND)? as u16);
     if !command.has(Command::BUS_MASTER) {
         return Ok(Mastering {
             was_on: false,
             command: command.0,
         });
     }
-    config.write(COMMAND, command_dword(command.0 & !Command::BUS_MASTER))?;
-    let now = config.read(COMMAND)? as u16;
+    write(
+        config,
+        COMMAND,
+        command_dword(command.0 & !Command::BUS_MASTER),
+    )?;
+    let now = read(config, COMMAND)? as u16;
     if Command(now).has(Command::BUS_MASTER) {
         return Err(ConfigError::StillMastering(now));
     }
@@ -511,9 +521,9 @@ pub fn stop_bus_mastering(config: &mut impl Config) -> Result<Mastering, ConfigE
 /// first ([`messages`]). Gives the command register as read back.
 pub fn start_bus_mastering(config: &mut impl Config) -> Result<u16, ConfigError> {
     let wanted = Command::BUS_MASTER | Command::INTERRUPT_DISABLE;
-    let command = config.read(COMMAND)? as u16;
-    config.write(COMMAND, command_dword(command | wanted))?;
-    let now = config.read(COMMAND)? as u16;
+    let command = read(config, COMMAND)? as u16;
+    write(config, COMMAND, command_dword(command | wanted))?;
+    let now = read(config, COMMAND)? as u16;
     if now & wanted != wanted {
         return Err(ConfigError::NotMastering(now));
     }
@@ -548,7 +558,7 @@ impl Messages {
 pub fn messages(config: &mut impl Config) -> Result<Messages, ConfigError> {
     let mut bytes = [0u8; 256];
     for (at, dword) in (0u64..).step_by(4).zip(bytes.chunks_exact_mut(4)) {
-        dword.copy_from_slice(&config.read(at)?.to_le_bytes());
+        dword.copy_from_slice(&read(config, at)?.to_le_bytes());
     }
     let header = Header::read(&bytes)
         .ok()
@@ -575,7 +585,19 @@ pub fn messages(config: &mut impl Config) -> Result<Messages, ConfigError> {
 /// Adds what went wrong to `line`.
 pub fn push_reason(line: &mut Line, error: &ConfigError) {
     match *error {
-        ConfigError::Access(error) => pci::push_device(line, error),
+        ConfigError::Read(error @ DeviceError::Register(_)) => pci::push_device(line, error),
+        ConfigError::Write(DeviceError::Register(offset)) => {
+            line.push("the register may not be written at ")
+                .push_hex(offset);
+        }
+        ConfigError::Read(error) => {
+            line.push("configuration read failed: ");
+            pci::push_device(line, error);
+        }
+        ConfigError::Write(error) => {
+            line.push("configuration write failed: ");
+            pci::push_device(line, error);
+        }
         ConfigError::NoSlot(slot) => {
             line.push("there is no address register in slot ")
                 .push_decimal(slot.into());
@@ -1045,12 +1067,12 @@ mod tests {
         for (refuse, error, command) in [
             (
                 ('w', 0x10),
-                ConfigError::Access(DeviceError::Register(0x10)),
+                ConfigError::Write(DeviceError::Register(0x10)),
                 0x0006,
             ),
             (
                 ('w', 0x14),
-                ConfigError::Access(DeviceError::Register(0x14)),
+                ConfigError::Write(DeviceError::Register(0x14)),
                 0x0006,
             ),
             (
@@ -1132,7 +1154,7 @@ mod tests {
     fn a_failed_bar_probe_still_checks_the_restored_command() {
         let bar = memory_bar(0x1000, 0x9000_0000, 0);
         for (sticky, command, error) in [
-            (None, 6, ConfigError::Access(DeviceError::Register(0x10))),
+            (None, 6, ConfigError::Write(DeviceError::Register(0x10))),
             (
                 Some(COMMAND_AT),
                 4,
@@ -1162,7 +1184,7 @@ mod tests {
         };
         assert_eq!(
             size_bar(&mut late, 0),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Read(DeviceError::Register(COMMAND_AT)))
         );
         assert_eq!(fake.command & 0xFFFF, 6);
     }
@@ -1179,7 +1201,7 @@ mod tests {
         };
         assert_eq!(
             size_bar(&mut late, 0),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Read(DeviceError::Register(COMMAND_AT)))
         );
         // The address register untouched, the command register as found.
         assert_eq!(fake.writes(), [(COMMAND_AT, 0x0004), (COMMAND_AT, 0x0006)]);
@@ -1393,6 +1415,21 @@ mod tests {
     }
 
     #[test]
+    fn configuration_access_failures_name_the_operation_and_offset() {
+        for (operation, expected) in [
+            ('r', "the register may not be read at 0x4"),
+            ('w', "the register may not be written at 0x4"),
+        ] {
+            let mut fake = Fake::new(0x0003, &[]);
+            fake.refuse = Some((operation, COMMAND_AT));
+            let error = start_bus_mastering(&mut fake).unwrap_err();
+            let mut line = Line::new("");
+            push_reason(&mut line, &error);
+            assert_eq!(line.as_str(), expected);
+        }
+    }
+
+    #[test]
     fn each_failure_has_its_words() {
         let line = |error: ConfigError| {
             let mut line = Line::new("");
@@ -1400,8 +1437,20 @@ mod tests {
             line.as_str().to_string()
         };
         assert_eq!(
-            line(ConfigError::Access(DeviceError::Register(0x1000))),
+            line(ConfigError::Read(DeviceError::Register(0x1000))),
             "the register may not be read at 0x1000"
+        );
+        assert_eq!(
+            line(ConfigError::Write(DeviceError::Register(0x14))),
+            "the register may not be written at 0x14"
+        );
+        assert_eq!(
+            line(ConfigError::Read(DeviceError::Wraps(0x1000))),
+            "configuration read failed: the range wraps past the top at 0x1000"
+        );
+        assert_eq!(
+            line(ConfigError::Write(DeviceError::Wraps(0x1000))),
+            "configuration write failed: the range wraps past the top at 0x1000"
         );
         assert_eq!(
             line(ConfigError::NoSlot(6)),
@@ -1514,13 +1563,13 @@ mod tests {
         fake.refuse = Some(('w', COMMAND_AT));
         assert_eq!(
             stop_bus_mastering(&mut fake),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Write(DeviceError::Register(COMMAND_AT)))
         );
         let mut fake = Fake::new(0x0007, &[]);
         fake.refuse = Some(('r', COMMAND_AT));
         assert_eq!(
             stop_bus_mastering(&mut fake),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Read(DeviceError::Register(COMMAND_AT)))
         );
         assert!(fake.writes().is_empty());
     }
@@ -1552,13 +1601,13 @@ mod tests {
         fake.refuse = Some(('w', COMMAND_AT));
         assert_eq!(
             start_bus_mastering(&mut fake),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Write(DeviceError::Register(COMMAND_AT)))
         );
         let mut fake = Fake::new(0x0003, &[]);
         fake.refuse = Some(('r', COMMAND_AT));
         assert_eq!(
             start_bus_mastering(&mut fake),
-            Err(ConfigError::Access(DeviceError::Register(COMMAND_AT)))
+            Err(ConfigError::Read(DeviceError::Register(COMMAND_AT)))
         );
         assert!(fake.writes().is_empty());
     }
@@ -1691,7 +1740,7 @@ mod tests {
         fake.refuse = Some(('r', 0x44));
         assert_eq!(
             messages(&mut fake),
-            Err(ConfigError::Access(DeviceError::Register(0x44)))
+            Err(ConfigError::Read(DeviceError::Register(0x44)))
         );
     }
 

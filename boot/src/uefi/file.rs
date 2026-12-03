@@ -25,6 +25,64 @@ fn file_protocol_errors_keep_the_step_and_firmware_status() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn read_exact_reports_progress_when_the_next_read_reaches_eof() {
+    std::thread_local! {
+        static REQUESTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Returns one byte on the first call and then reports EOF.
+    ///
+    /// # Safety
+    /// The caller supplies a writable byte count and a destination
+    /// with room for that many bytes, as required by the file protocol.
+    unsafe extern "efiapi" fn read(
+        _this: *mut Protocol,
+        size: *mut usize,
+        buffer: *mut c_void,
+    ) -> Status {
+        // SAFETY: read_exact supplies its local count for this entire call.
+        let wanted = unsafe { &mut *size };
+        let call = REQUESTS.with_borrow_mut(|requests| {
+            requests.push(*wanted);
+            requests.len()
+        });
+        if call > 2 {
+            // End an unexpected retry even if the reader ignored the EOF.
+            return NOT_FOUND;
+        }
+        if call == 1 && *wanted > 0 {
+            // SAFETY: the caller provided room for at least one byte.
+            unsafe { buffer.cast::<u8>().write(0xAB) };
+            *wanted = 1;
+        } else {
+            *wanted = 0;
+        }
+        SUCCESS
+    }
+
+    let mut protocol = Protocol {
+        revision: 0,
+        open: None,
+        close: None,
+        _delete: 0,
+        read: Some(read),
+        _write: 0,
+        get_position: None,
+        set_position: None,
+    };
+    // The protocol and destination both outlive the File, including its drop.
+    let mut bytes = [0xEE; 3];
+    let file = File(NonNull::from(&mut protocol));
+    let buffer = NonNull::from(&mut bytes).cast();
+    // SAFETY: buffer points to the entire writable array for this call.
+    let result = unsafe { file.read_exact(buffer, bytes.len()) };
+    assert_eq!(REQUESTS.take(), [3, 2]);
+    assert_eq!(result, Err(Failure::ShortRead { read: 1, size: 3 }));
+    assert_eq!(bytes, [0xAB, 0xEE, 0xEE]);
+}
+
 /// `EFI_LOADED_IMAGE_PROTOCOL_GUID`, section 9.1.
 const LOADED_IMAGE: Guid = Guid(
     0x5B1B_31A1,
@@ -300,4 +358,49 @@ fn open_volume(file_system: NonNull<SimpleFileSystem>) -> Result<File, Failure> 
     NonNull::new(root)
         .map(File)
         .ok_or(Failure::NoInterface(Step::OpenVolume))
+}
+
+#[cfg(test)]
+#[test]
+fn finding_the_file_size_reports_a_failed_rewind() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Set(u64),
+        Get,
+    }
+    std::thread_local! {
+        static CALLS: std::cell::RefCell<Vec<Call>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const DEVICE_ERROR: Status = (1 << (usize::BITS - 1)) | 7;
+
+    extern "efiapi" fn set(_: *mut Protocol, position: u64) -> Status {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Set(position)));
+        if position == 0 { DEVICE_ERROR } else { SUCCESS }
+    }
+
+    /// # Safety
+    /// The caller must provide a writable, aligned u64 at position.
+    unsafe extern "efiapi" fn get(_: *mut Protocol, position: *mut u64) -> Status {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Get));
+        // SAFETY: File::size passes its local position by mutable reference.
+        unsafe { position.write(23) };
+        SUCCESS
+    }
+
+    let mut protocol = Protocol {
+        revision: 0,
+        open: None,
+        close: None,
+        _delete: 0,
+        read: None,
+        _write: 0,
+        get_position: Some(get),
+        set_position: Some(set),
+    };
+    let file = File(NonNull::from(&mut protocol));
+    assert_eq!(
+        file.size(),
+        Err(Failure::Firmware(Step::Size, DEVICE_ERROR))
+    );
+    assert_eq!(CALLS.take(), [Call::Set(u64::MAX), Call::Get, Call::Set(0)]);
 }
