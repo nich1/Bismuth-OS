@@ -89,14 +89,25 @@ fn table_commands(document: &str) -> Vec<&str> {
     commands
 }
 
-/// A document's command table as it is written: the line starting
-/// `| Command |` and every line after it that starts with `|`.
-fn command_table(document: &str) -> Vec<&str> {
-    document
-        .lines()
-        .skip_while(|line| !line.starts_with("| Command |"))
-        .take_while(|line| line.starts_with('|'))
-        .collect()
+/// Keep each command table's lines together, in document order. Each table
+/// starts at its header and ends at the first line without a leading pipe.
+fn command_tables(document: &str) -> Vec<Vec<&str>> {
+    let mut tables = Vec::new();
+    let mut lines = document.lines().peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("| Command |") {
+            let mut table = vec![line];
+            while let Some(row) = lines.next_if(|row| row.starts_with('|')) {
+                table.push(row);
+            }
+            tables.push(table);
+        }
+    }
+    tables
+}
+
+fn has_command_row(tables: &[Vec<&str>]) -> bool {
+    tables.first().is_some_and(|table| table.len() > 2)
 }
 
 /// What differs between the usage text and a document's command table.
@@ -150,15 +161,15 @@ fn every_document_with_a_command_table_is_checked() {
 #[test]
 fn the_command_tables_are_the_same_word_for_word() {
     let (first, text) = DOCUMENTS[0];
-    let table = command_table(text);
-    assert!(table.len() > 2, "{first} has no command table");
+    let table = command_tables(text);
+    assert!(has_command_row(&table), "{first} has no command table");
     for (name, other) in &DOCUMENTS[1..] {
-        assert_eq!(command_table(other), table, "{name}, then {first}");
+        assert_eq!(command_tables(other), table, "{name}, then {first}");
     }
     let document = "x\n| Command | What |\n|---|---|\n| `a` | b |\n\n| Part | Where |\n";
     assert_eq!(
-        command_table(document),
-        ["| Command | What |", "|---|---|", "| `a` | b |"]
+        command_tables(document),
+        [["| Command | What |", "|---|---|", "| `a` | b |"]]
     );
 }
 
@@ -241,4 +252,34 @@ fn a_missing_or_extra_command_is_reported() {
             "`run` is in the usage text but not in the command table"
         ]
     );
+}
+
+#[test]
+fn later_command_tables_count_word_for_word() {
+    let first = "| Command | What |\n|---|---|\n| `build` | builds |\n";
+    let second = "| Command | What |\n|---|---|\n| `run` | boots |\n";
+    let both = format!("{first}\nHost tasks\n\n{second}");
+    let other = format!("{first}\n| Part | Where |\n|---|---|\n| x | y |\n\n{second}");
+    assert_eq!(command_tables(&both), command_tables(&other));
+    assert_ne!(
+        command_tables(&both),
+        command_tables(&both.replace("boots", "stops"))
+    );
+    assert_ne!(command_tables(&both), command_tables(first));
+    assert_ne!(command_tables(second), command_tables(&both));
+    assert_ne!(
+        command_tables(&both),
+        command_tables(&format!("{second}\n{first}"))
+    );
+}
+
+#[test]
+fn the_first_command_table_must_have_a_row() {
+    let empty = "| Command | What |\n|---|---|\n";
+    let full = format!("{empty}| `build` | builds |\n");
+    assert!(!has_command_row(&command_tables("no table")));
+    assert!(!has_command_row(&command_tables(&format!(
+        "{empty}\n{full}"
+    ))));
+    assert!(has_command_row(&command_tables(&full)));
 }

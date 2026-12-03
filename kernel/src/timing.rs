@@ -2156,6 +2156,49 @@ mod tests {
     }
 
     #[test]
+    fn the_second_wait_reports_a_backwards_clock_before_reading_another_tick() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        let mut clock = [10, 20, 35, 31].into_iter();
+        let mut ticks = [0, 1, 2].into_iter();
+        let mut pauses = 0;
+        let result = count_ticks(
+            hpet,
+            Counter::Up64,
+            || clock.next().expect("extra clock read"),
+            || ticks.next().expect("extra tick read"),
+            || pauses += 1,
+        );
+        assert_eq!(result, Err(TimerError::Backwards { from: 35, to: 31 }));
+        // The first tick was seen at 20. Only the turn at 35 paused.
+        assert_eq!((clock.len(), ticks.len(), pauses), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_second_wait_reports_a_stopped_clock_before_reading_another_tick() {
+        let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
+        let (mut reads, mut polls, mut pauses) = (0, 0, 0);
+        let result = count_ticks(
+            hpet,
+            Counter::Up64,
+            || {
+                reads += 1;
+                reads.min(2)
+            },
+            || {
+                polls += 1;
+                u64::from(polls > 1)
+            },
+            || pauses += 1,
+        );
+        assert_eq!(result, Err(TimerError::StoppedWaiting(STALL_READS)));
+        // Initial samples, then the first tick. The last unchanged reading
+        // ends the second wait before it polls the ticks or pauses again.
+        assert_eq!(reads, 2 + STALL_READS);
+        assert_eq!(polls, 2 + STALL_READS - 1);
+        assert_eq!(pauses, STALL_READS - 1);
+    }
+
+    #[test]
     fn the_hpet_and_the_interval_timer_must_agree() {
         let hpet = bismuth_timers::hpet::period_rate(10_000_000).expect("rate");
         // 10 ms of the HPET bracketing 11,932 interval-timer ticks
