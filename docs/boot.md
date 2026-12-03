@@ -786,9 +786,11 @@ address range: its first byte goes at `0xFFFF_FFFF_8000_0000`. Its ELF file
 is a *fixed-address executable*, so loading it needs no fixing up of
 addresses. The settings that do this are in `.cargo/config.toml`. The kernel
 has one loadable segment per kind of permission: one read-only, one read and
-execute (the code), and one read and write for data it changes (today
-only eight bytes, brought in by the Rust core library). Each segment starts on a page
-of its own, so each can be given its own permissions.
+execute (the code), and one read and write for data it changes. The boot
+stage copies the writable segment's initial values from the file and leaves
+the rest of the segment zeroed. The kernel uses some of that memory for its
+interrupt table and emergency stacks. Each segment starts on a page of its
+own, so each can be given its own permissions.
 
 **The reader** is the `elf` library (`bismuth-elf`). Given the bytes of a
 file, it checks the header and the segment table and returns the entry point
