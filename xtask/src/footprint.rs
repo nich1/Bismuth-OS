@@ -112,7 +112,11 @@ fn tokens(source: &str) -> Result<Vec<Token>> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(c) = at(i) {
-        if c.is_whitespace() {
+        // Rust Reference, Whitespace: tokens are separated by Pattern_White_Space.
+        if matches!(
+            c,
+            '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+        ) {
             i += 1;
         } else if c == '/' && at(i + 1) == Some('/') {
             while at(i).is_some_and(|c| c != '\n') {
@@ -427,6 +431,47 @@ mod tests {
                       const unsafe fn d() {}\n\
                       let x = unsafe { *p };";
         assert_eq!(counts(source), (2, 3));
+    }
+
+    #[test]
+    fn rust_whitespace_preserves_every_unsafe_count() {
+        let expected = UnsafeCounts {
+            blocks: 1,
+            fns: 2,
+            attributes: 1,
+            extern_blocks: 1,
+            impls: 1,
+        };
+        for gap in "\t\n\u{b}\u{c}\r \u{85}\u{200e}\u{200f}\u{2028}\u{2029}".chars() {
+            let source = format!(
+                "#[unsafe{gap}(no_mangle)]\n\
+                 unsafe{gap}fn{gap}café() {{ unsafe{gap}{{ f() }} }}\n\
+                 unsafe{gap}extern{gap}\"C\"{gap}fn{gap}g() {{}}\n\
+                 unsafe{gap}extern{gap}\"C\"{gap}{{ fn f(); }}\n\
+                 unsafe{gap}impl Send for S {{}}"
+            );
+            assert_eq!(count_unsafe(&source).unwrap(), expected, "{gap:?}");
+            let protected = format!(
+                "/* café /* unsafe{gap}impl */ unsafe{gap}{{}} */\n\
+                 let s = \"unsafe{gap}fn hidden\";\n\
+                 let t = r#\"unsafe{gap}extern {{}}\"#;\n\
+                 r#unsafe{gap}(1);\n\
+                 type F = unsafe{gap}extern{gap}\"C\"{gap}fn();"
+            );
+            assert_eq!(
+                count_unsafe(&protected).unwrap(),
+                UnsafeCounts::default(),
+                "{gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_unicode_spaces_are_not_rust_separators() {
+        // Tokenizer controls only. These are not valid Rust separators.
+        for c in ['\u{a0}', '\u{2003}', '\u{202f}'] {
+            assert_eq!(tokens(&c.to_string()).unwrap(), [Token::Punct(c)]);
+        }
     }
 
     #[test]
