@@ -344,11 +344,7 @@ fn bring_up(
     // did not clear them would show.
     #[cfg(feature = "nvme-stale-frames")]
     {
-        // SAFETY: the regions are the kernel's copy of the hand-off's, and
-        // the map was proved before the tracker was built (`kernel_main`).
-        let filled = unsafe {
-            crate::dma::dirty(physical, memory.regions.regions(), &mut memory.tracker, 3)
-        };
+        let filled = dirty_queue_frames(memory, physical);
         let mut line = crate::acpi::Line::new("BISMUTH KERNEL NVME STALE frames=");
         line.push_decimal(filled as u64);
         crate::print_line(serial, &line);
@@ -430,7 +426,10 @@ fn read_disk(
         config,
         &mut admin.frames,
         &mut admin.pair,
+        #[cfg(not(feature = "nvme-stale-frames"))]
         || queue_frames(memory, physical),
+        #[cfg(feature = "nvme-stale-frames")]
+        || stale_io_frames(memory, physical, serial),
         buffer,
         reached,
         identity,
@@ -472,6 +471,46 @@ fn read_disk(
         frames,
         made: read.left == disk::Left::Io,
     });
+}
+
+/// Fill the next batch of three free frames for the stale-frame boot.
+#[cfg(feature = "nvme-stale-frames")]
+fn dirty_queue_frames(memory: &mut Memory, physical: &Physical) -> usize {
+    // SAFETY: the map was proved before the tracker was built, the regions
+    // are the kernel's copy, and dirty takes only free frames and gives them
+    // back before any other allocation. Previously lent frames stay in use.
+    unsafe { crate::dma::dirty(physical, memory.regions.regions(), &mut memory.tracker, 3) }
+}
+
+/// Boot test only. Before make_queues can give any I/O frame address to
+/// the controller, check the result of lending independently of the
+/// lender's own read-back. The controller could overwrite evidence later.
+#[cfg(feature = "nvme-stale-frames")]
+fn stale_io_frames(
+    memory: &mut Memory,
+    physical: &Physical,
+    serial: &serial::Com1,
+) -> Result<QueueFrames, NoFrames> {
+    let filled = dirty_queue_frames(memory, physical);
+    let frames = queue_frames(memory, physical)?;
+    let mut zero = 0;
+    for frame in [&frames.submission, &frames.completion, &frames.data] {
+        if (0..crate::dma::FRAME_BYTES)
+            .step_by(4)
+            .all(|offset| frame.read_u32(offset) == Some(0))
+        {
+            zero += 1;
+        }
+    }
+    let mut line = crate::acpi::Line::new("BISMUTH KERNEL NVME STALE IO filled=");
+    line.push_decimal(filled as u64)
+        .push(" zero=")
+        .push_decimal(zero);
+    crate::print_line(serial, &line);
+    if filled != 3 || zero != 3 {
+        crate::stop_failed();
+    }
+    Ok(frames)
 }
 
 /// Only the dedicated QEMU fixture may read a file. The GPT lines were
