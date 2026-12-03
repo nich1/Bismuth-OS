@@ -1852,9 +1852,14 @@ fn scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     let &[first, .., last] = loads.as_slice() else {
         return Err("the kernel needs two loadable segments for the boot scenarios".into());
     };
-    // Moved by a whole number of pages, so the ELF reader's alignment check
-    // still passes.
-    let low = |address: u64| address.wrapping_sub(place::KERNEL_BASE) + 0x20_0000;
+    // Aim for 2 MiB, rounding the distance down to a multiple of every
+    // loadable segment's alignment, including those with no memory.
+    // The ELF reader checked each alignment above one is a power of two.
+    let alignment = elf.segments().fold(place::PAGE_SIZE, |largest, segment| {
+        largest.max(segment.align)
+    });
+    let distance = (place::KERNEL_BASE - 0x20_0000) & !(alignment - 1);
+    let low = |address: u64| address.wrapping_sub(distance);
     let mut linked_low = kernel.to_vec();
     set_u64(&mut linked_low, 24, low(get_u64(kernel, 24)));
     for &at in &loads {
@@ -7225,6 +7230,63 @@ LEFT u=42
             Some("BISMUTH KERNEL MAP ERROR: the processor cannot mark pages no-execute")
         );
         assert_eq!(scenario.absent, ["Bismuth kernel addresses checked."]);
+    }
+
+    #[test]
+    fn linked_low_keeps_the_ordinary_two_mib_base() {
+        assert_low_linked_refusal(&two_segment_kernel(), 0x20_1040);
+    }
+
+    #[test]
+    fn linked_low_keeps_a_four_mib_segment_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The first segment begins at file offset zero and KERNEL_BASE,
+        // both divisible by 4 MiB. The file remains only 8 KiB long.
+        set_u64(&mut kernel, 112, 0x40_0000);
+        assert_low_linked_refusal(&kernel, 0x40_1040);
+    }
+
+    #[test]
+    fn linked_low_keeps_an_empty_segments_alignment() {
+        let mut kernel = three_segment_kernel();
+        // The empty middle PT_LOAD still has an alignment the ELF reader
+        // checks. The third segment contains the entry.
+        set_u64(&mut kernel, 128, 0);
+        set_u64(&mut kernel, 136, KERNEL_BASE + 0x40_0000);
+        set_u64(&mut kernel, 152, 0);
+        set_u64(&mut kernel, 160, 0);
+        set_u64(&mut kernel, 168, 0x40_0000);
+        set_u64(&mut kernel, 176, 0x5_0000_0001);
+        set_u64(&mut kernel, 192, KERNEL_BASE + 0x40_1000);
+        set_u64(&mut kernel, 24, KERNEL_BASE + 0x40_1040);
+        assert_low_linked_refusal(&kernel, 0x80_1040);
+    }
+
+    fn assert_low_linked_refusal(kernel: &[u8], expected_entry: u64) {
+        let original = bismuth_elf::Elf::parse(kernel).expect("valid input ELF");
+        bismuth_elf::place::place(&original).expect("placeable input");
+        let case = scenarios(kernel)
+            .expect("scenarios")
+            .into_iter()
+            .find(|case| case.name == "linked-low")
+            .expect("linked-low scenario");
+        let low = bismuth_elf::Elf::parse(case.kernel.as_deref().expect("kernel file"))
+            .expect("relocated ELF parses");
+        assert_eq!(
+            bismuth_elf::place::place(&low).unwrap_err(),
+            PlaceError::EntryBelowBase
+        );
+        assert_eq!(low.entry(), expected_entry);
+        let distance = original.entry() - low.entry();
+        for (before, after) in original.segments().zip(low.segments()) {
+            assert_eq!(after.align, before.align);
+            assert_eq!(after.address.checked_add(distance), Some(before.address));
+        }
+        assert_eq!(
+            case.lines.last().expect("placement error"),
+            "BISMUTH KERNEL PLACE ERROR: entry point below 0xffffffff80000000"
+        );
+        assert_eq!(case.exit_code, 35);
     }
 
     #[test]
