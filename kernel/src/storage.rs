@@ -183,14 +183,15 @@ fn reach<'a>(
         ecam::map_device(memory, root, area, physical, block.base, block.length)
             .map_err(NvmeError::Map)?;
     let planned = *registers.planned();
-    let expected = pci::table_frames(planned.virtual_start, planned.length);
+    let expected = pci::table_frames(planned.virtual_start(), planned.length());
     if taken != expected {
         return Err(NvmeError::Frames {
             planned: expected,
             taken,
         });
     }
-    ecam::check_pages(physical, root, &planned).map_err(NvmeError::Map)?;
+    ecam::check_pages(physical, memory.regions.regions(), root, &planned)
+        .map_err(NvmeError::Map)?;
     found::enable_memory(&mut config).map_err(NvmeError::Decoding)?;
     let values = nvme::read_registers(&mut Controller(&registers)).map_err(NvmeError::Read)?;
     let reached = Reached {

@@ -25,6 +25,64 @@ fn file_protocol_errors_keep_the_step_and_firmware_status() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn read_exact_reports_progress_when_the_next_read_reaches_eof() {
+    std::thread_local! {
+        static REQUESTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Returns one byte on the first call and then reports EOF.
+    ///
+    /// # Safety
+    /// The caller supplies a writable byte count and a destination
+    /// with room for that many bytes, as required by the file protocol.
+    unsafe extern "efiapi" fn read(
+        _this: *mut Protocol,
+        size: *mut usize,
+        buffer: *mut c_void,
+    ) -> Status {
+        // SAFETY: read_exact supplies its local count for this entire call.
+        let wanted = unsafe { &mut *size };
+        let call = REQUESTS.with_borrow_mut(|requests| {
+            requests.push(*wanted);
+            requests.len()
+        });
+        if call > 2 {
+            // End an unexpected retry even if the reader ignored the EOF.
+            return NOT_FOUND;
+        }
+        if call == 1 && *wanted > 0 {
+            // SAFETY: the caller provided room for at least one byte.
+            unsafe { buffer.cast::<u8>().write(0xAB) };
+            *wanted = 1;
+        } else {
+            *wanted = 0;
+        }
+        SUCCESS
+    }
+
+    let mut protocol = Protocol {
+        revision: 0,
+        open: None,
+        close: None,
+        _delete: 0,
+        read: Some(read),
+        _write: 0,
+        get_position: None,
+        set_position: None,
+    };
+    // The protocol and destination both outlive the File, including its drop.
+    let mut bytes = [0xEE; 3];
+    let file = File(NonNull::from(&mut protocol));
+    let buffer = NonNull::from(&mut bytes).cast();
+    // SAFETY: buffer points to the entire writable array for this call.
+    let result = unsafe { file.read_exact(buffer, bytes.len()) };
+    assert_eq!(REQUESTS.take(), [3, 2]);
+    assert_eq!(result, Err(Failure::ShortRead { read: 1, size: 3 }));
+    assert_eq!(bytes, [0xAB, 0xEE, 0xEE]);
+}
+
 /// `EFI_LOADED_IMAGE_PROTOCOL_GUID`, section 9.1.
 const LOADED_IMAGE: Guid = Guid(
     0x5B1B_31A1,

@@ -1698,6 +1698,8 @@ fn a_reading_console_needs_a_scale_and_room_for_one_cell() {
         u32::MAX / 16 + 1,
         u32::MAX / 8,
         u32::MAX / 8 + 1,
+        // Both dimensions would wrap back to an 8-by-16 cell.
+        u32::MAX / 8 + 2,
         u32::MAX,
     ] {
         assert_eq!(console(8, 16, scale), Err(Error::SurfaceTooSmall));
