@@ -150,6 +150,61 @@ fn test_modules_and_tests_are_skipped() {
 }
 
 #[test]
+fn rust_whitespace_preserves_test_exclusions() {
+    for space in "\u{85}\u{200e}\u{200f}\u{2028}\u{2029}\t\n\u{b}\u{c}\r ".chars() {
+        for attribute in [
+            format!("#[cfg({space}test)]"),
+            format!("#[{space}cfg{space}(test{space})]"),
+            format!("#[cfg(all{space}(unix, all({space}test{space})))]"),
+            format!("#[{space}test{space}]"),
+        ] {
+            let text = format!(
+                "{attribute} fn hidden() {{ assert!(true); }}\n\
+                 fn café() -> bool {{ /* true /* false */ */ let _ = r#\"true\"#; false{space}}}"
+            );
+            let candidates = changes(&text).unwrap();
+            assert_eq!(candidates.len(), 1, "{text:?}");
+            let change = &candidates[0];
+            assert_eq!(change.kind, Kind::Bool);
+            assert_eq!(change.start, text.rfind("false").unwrap());
+            assert_eq!(&text[change.start..change.end], "false");
+            assert_eq!(change.replacement, "true");
+        }
+    }
+}
+
+#[test]
+fn rust_whitespace_separates_tokens_without_splitting_names() {
+    let text = "café\u{85}r#été\u{200e}'α\u{200f}123u8\u{2028}0x1\u{2029}1.\u{85}true";
+    let parts: Vec<_> = tokens(text)
+        .unwrap()
+        .into_iter()
+        .map(|token| (token.kind, &text[token.start..token.end]))
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            (Tok::Ident, "café"),
+            (Tok::Ident, "r#été"),
+            (Tok::Lifetime, "'α"),
+            (Tok::Int, "123u8"),
+            (Tok::Int, "0x1"),
+            (Tok::Float, "1."),
+            (Tok::Ident, "true"),
+        ]
+    );
+    assert_eq!(tokens("1.max(2)").unwrap()[0].kind, Tok::Int);
+    assert_eq!(tokens("r#\u{85}name").unwrap()[0].end, 1);
+    assert_eq!(tokens("'α").unwrap()[0].end, "'α".len());
+    // Non-breaking space is not Rust whitespace.
+    assert!(!tokens("\u{a0}").unwrap().is_empty());
+    assert_eq!(
+        kinds_in("macro_rules!\u{85}m { () => { true } } fn live() -> bool { false }"),
+        ["bool"]
+    );
+}
+
+#[test]
 fn a_cfg_that_requires_test_is_test_code() {
     // `test` alone, or among the conditions of `all`, at any depth of `all`.
     for attribute in [

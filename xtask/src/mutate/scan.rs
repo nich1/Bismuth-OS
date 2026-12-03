@@ -64,12 +64,23 @@ pub fn line_of(text: &str, at: usize) -> usize {
         + 1
 }
 
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_' || byte >= 0x80
+// Rust Reference, Whitespace: Pattern_White_Space, not Unicode White_Space.
+fn rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
-fn is_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && !rust_whitespace(c))
+}
+
+// Keep the scanner's permissive non-ASCII names, advancing by whole characters.
+fn ident_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find(|c: char| !is_ident_start(c) && !c.is_ascii_digit())
+        .map_or(text.len(), |end| at + end)
 }
 
 /// The end of the block comment that starts at `at`, nested ones included.
@@ -145,7 +156,8 @@ fn char_end(text: &str, at: usize) -> Option<usize> {
 }
 
 /// The end of the number that starts at `at`, and whether it is an integer.
-fn number_end(s: &[u8], at: usize) -> (usize, bool) {
+fn number_end(text: &str, at: usize) -> (usize, bool) {
+    let s = text.as_bytes();
     let mut i = at;
     let radix = (s[at] == b'0')
         .then(|| s.get(at + 1).copied())
@@ -156,9 +168,7 @@ fn number_end(s: &[u8], at: usize) -> (usize, bool) {
         while i < s.len() && (s[i].is_ascii_hexdigit() || s[i] == b'_') {
             i += 1;
         }
-        while i < s.len() && is_ident_continue(s[i]) {
-            i += 1;
-        }
+        i = ident_end(text, i);
         return (i, true);
     }
     let mut integer = true;
@@ -169,7 +179,7 @@ fn number_end(s: &[u8], at: usize) -> (usize, bool) {
     // second dot.
     if s.get(i) == Some(&b'.')
         && s.get(i + 1) != Some(&b'.')
-        && !s.get(i + 1).is_some_and(|byte| is_ident_start(*byte))
+        && !text[i + 1..].chars().next().is_some_and(is_ident_start)
     {
         integer = false;
         i += 1;
@@ -188,9 +198,7 @@ fn number_end(s: &[u8], at: usize) -> (usize, bool) {
         }
     }
     let suffix = i;
-    while i < s.len() && is_ident_continue(s[i]) {
-        i += 1;
-    }
+    i = ident_end(text, i);
     if s.get(suffix) == Some(&b'f') {
         integer = false;
     }
@@ -207,8 +215,9 @@ pub fn tokens(text: &str) -> Result<Vec<Token>, String> {
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
+        let first = text[i..].chars().next().expect("inside the source");
+        if rust_whitespace(first) {
+            i += first.len_utf8();
             continue;
         }
         if c == b'/' && s.get(i + 1) == Some(&b'/') {
@@ -222,11 +231,8 @@ pub fn tokens(text: &str) -> Result<Vec<Token>, String> {
             continue;
         }
         let start = i;
-        let (kind, end) = if is_ident_start(c) {
-            let mut j = i;
-            while j < s.len() && is_ident_continue(s[j]) {
-                j += 1;
-            }
+        let (kind, end) = if is_ident_start(first) {
+            let j = ident_end(text, i + first.len_utf8());
             let next = s.get(j).copied();
             match (&text[i..j], next) {
                 ("b" | "c", Some(b'"')) => (
@@ -245,17 +251,14 @@ pub fn tokens(text: &str) -> Result<Vec<Token>, String> {
                     Tok::Literal,
                     raw_end(s, j).ok_or_else(|| unterminated("raw string", start))?,
                 ),
-                ("r", Some(b'#')) if s.get(j + 1).is_some_and(|b| is_ident_start(*b)) => {
-                    let mut k = j + 1;
-                    while k < s.len() && is_ident_continue(s[k]) {
-                        k += 1;
-                    }
+                ("r", Some(b'#')) if text[j + 1..].chars().next().is_some_and(is_ident_start) => {
+                    let k = ident_end(text, j + 1);
                     (Tok::Ident, k)
                 }
                 _ => (Tok::Ident, j),
             }
         } else if c.is_ascii_digit() {
-            let (end, integer) = number_end(s, i);
+            let (end, integer) = number_end(text, i);
             (if integer { Tok::Int } else { Tok::Float }, end)
         } else if c == b'"' {
             (
@@ -266,10 +269,7 @@ pub fn tokens(text: &str) -> Result<Vec<Token>, String> {
             match char_end(text, i) {
                 Some(end) => (Tok::Literal, end),
                 None => {
-                    let mut j = i + 1;
-                    while j < s.len() && is_ident_continue(s[j]) {
-                        j += 1;
-                    }
+                    let j = ident_end(text, i + 1);
                     (Tok::Lifetime, j)
                 }
             }
@@ -283,7 +283,7 @@ pub fn tokens(text: &str) -> Result<Vec<Token>, String> {
                 .find(|op| s[i..].starts_with(op.as_bytes()))
                 .map_or(1, |op| op.len());
             // A character that is not ASCII outside a name: one token.
-            let width = text[i..].chars().next().map_or(1, char::len_utf8);
+            let width = first.len_utf8();
             (Tok::Punct, i + joined.max(width))
         };
         out.push(Token { kind, start, end });
