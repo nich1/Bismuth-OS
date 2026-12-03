@@ -2448,13 +2448,15 @@ fn acpi_error_scenario(
 /// boot image built with it: no root pointer; one at 2 GiB, past the
 /// map's reach with 256 MiB and in the 2 GiB below 4 GiB that hold no
 /// memory with 5 GiB; one at 640 KiB, which the memory map does not list
-/// though its 2 MiB block holds memory; and the firmware's MADT with one
+/// though its 2 MiB block holds memory; one at 4 KiB in mapped usable
+/// RAM outside ACPI memory; and the firmware's MADT with one
 /// byte flipped, whose address the test cannot know.
 fn acpi_error_scenarios(
     kernel: &[u8],
     none: PathBuf,
     moved: PathBuf,
     unlisted: PathBuf,
+    ram: PathBuf,
     damaged: PathBuf,
 ) -> Result<Vec<Scenario>> {
     Ok(vec![
@@ -2484,6 +2486,13 @@ fn acpi_error_scenarios(
             kernel,
             unlisted,
             "the root pointer at 0xa0000 is in memory the map does not cover",
+            &SMALL,
+        )?,
+        acpi_error_scenario(
+            "acpi-root-in-usable-ram",
+            kernel,
+            ram,
+            "the root pointer at 0x1000 is not in ACPI memory",
             &SMALL,
         )?,
         acpi_error_scenario(
@@ -3065,6 +3074,7 @@ fn no_room_scenario(cut: &[u8]) -> Result<Scenario> {
 const NO_ACPI_BOOT: &str = "target/boot-no-acpi/BOOTX64.EFI";
 const MOVED_ACPI_BOOT: &str = "target/boot-moved-acpi/BOOTX64.EFI";
 const UNLISTED_ACPI_BOOT: &str = "target/boot-unlisted-acpi/BOOTX64.EFI";
+const RAM_ACPI_BOOT: &str = "target/boot-ram-acpi/BOOTX64.EFI";
 const DAMAGED_MADT_BOOT: &str = "target/boot-damaged-madt/BOOTX64.EFI";
 const MOVED_TABLE_BOOT: &str = "target/boot-moved-table/BOOTX64.EFI";
 const DAMAGED_MCFG_BOOT: &str = "target/boot-damaged-mcfg/BOOTX64.EFI";
@@ -3154,6 +3164,7 @@ fn boot_scenarios(update: bool) -> Result<()> {
         ("drop-acpi-root", NO_ACPI_BOOT),
         ("move-acpi-root", MOVED_ACPI_BOOT),
         ("unlisted-acpi-root", UNLISTED_ACPI_BOOT),
+        ("ram-acpi-root", RAM_ACPI_BOOT),
         ("damage-madt", DAMAGED_MADT_BOOT),
     ] {
         let path = root().join(path);
@@ -3245,10 +3256,10 @@ fn boot_scenarios(update: bool) -> Result<()> {
     let masked = fs::read(&masked)
         .map_err(|error| format!("could not read the timer-masked kernel file: {error}"))?;
     all.push(timer_masked_scenario(&masked)?);
-    let [none, moved, unlisted, damaged] = <[PathBuf; 4]>::try_from(acpi_boots)
-        .map_err(|_| "four ACPI boot images were built".to_string())?;
+    let [none, moved, unlisted, ram, damaged] = <[PathBuf; 5]>::try_from(acpi_boots)
+        .map_err(|_| "five ACPI boot images were built".to_string())?;
     all.extend(acpi_error_scenarios(
-        &kernel, none, moved, unlisted, damaged,
+        &kernel, none, moved, unlisted, ram, damaged,
     )?);
     for fault in &DELIBERATE_FAULTS {
         let file = build_kernel(&["qemu-exit", fault.feature])?;
@@ -5438,9 +5449,9 @@ mod tests {
     fn each_acpi_scenario_expects_its_own_error_after_the_proof() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
-        let boots = ["a.efi", "b.efi", "c.efi", "d.efi"].map(PathBuf::from);
-        let [a, b, c, d] = boots.clone();
-        let all = acpi_error_scenarios(&kernel, a, b, c, d).expect("scenarios");
+        let boots = ["a.efi", "b.efi", "c.efi", "d.efi", "e.efi"].map(PathBuf::from);
+        let [a, b, c, d, e] = boots.clone();
+        let all = acpi_error_scenarios(&kernel, a, b, c, d, e).expect("scenarios");
         let expected = [
             (
                 "no-acpi-root",
@@ -5467,9 +5478,15 @@ mod tests {
                 "the root pointer at 0xa0000 is in memory the map does not cover",
             ),
             (
-                "damaged-madt",
+                "acpi-root-in-usable-ram",
                 "256M",
                 3,
+                "the root pointer at 0x1000 is not in ACPI memory",
+            ),
+            (
+                "damaged-madt",
+                "256M",
+                4,
                 "the MADT at [hex] fails its checksum",
             ),
         ];
@@ -5492,7 +5509,7 @@ mod tests {
             }
         }
         // The damaged table's address is the firmware's; any is matched.
-        let line = &all[4].lines[13];
+        let line = &all[5].lines[13];
         assert!(super::line_matches(
             line,
             "BISMUTH KERNEL ACPI ERROR: the MADT at 0xf778000 fails its checksum"
