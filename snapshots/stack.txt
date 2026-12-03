@@ -56,6 +56,8 @@ scenario no-display: all
 scenario no-execute: none
 scenario no-hpet: all
 scenario normal: all
+scenario nvme-gpt-backup: all
+scenario nvme-no-table: all
 scenario nvme-stale-frames: all
 scenario pci-bridge: all
 scenario pci-devices: all

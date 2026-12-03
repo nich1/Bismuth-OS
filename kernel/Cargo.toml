@@ -35,6 +35,8 @@ bismuth-timers = { path = "../timers" }
 bismuth-pci = { path = "../pci" }
 # The NVMe controller's registers, read through its mapping.
 bismuth-nvme = { path = "../nvme" }
+# The GPT reader, for the partition table the NVMe driver reads.
+bismuth-gpt = { path = "../gpt" }
 
 [features]
 # Ask QEMU to exit once the kernel has printed its line, or panicked. Only

@@ -113,7 +113,8 @@ pub trait Controller {
     fn read(&mut self, offset: u64) -> Result<u32, DeviceError>;
     /// Writes `value` to the register `offset` bytes into the block:
     /// [`reset`] writes CC; [`bring_up`] writes AQA, ASQ, ACQ and CC, and
-    /// the admin queues' two doorbells.
+    /// the admin queues' two doorbells; `disk::read` the admin queues' and
+    /// I/O queue pair 1's doorbells.
     fn write(&mut self, offset: u64, value: u32) -> Result<(), DeviceError>;
 }
 
@@ -281,7 +282,7 @@ pub trait Clock {
 }
 
 /// CAP.TO's unit, 500 ms (NVM Express 1.4, 3.1.1, CAP, "Timeout (TO)").
-const TIMEOUT_UNIT_MS: u64 = 500;
+pub const TIMEOUT_UNIT_MS: u64 = 500;
 
 /// A reset done: CC and CSTS as found, whether CC was written, CC as read
 /// back (after the write, or as found), CSTS as the wait last read it, and
@@ -656,7 +657,7 @@ pub const COMPLETION_READ_ORDER: [usize; 4] = [3, 0, 1, 2];
 /// time in [`COMPLETION_READ_ORDER`]: DW3, with the phase tag, first, so
 /// that an entry the controller is still writing reads as not new, and a
 /// new phase tag means the dwords read after it are the new entry's.
-pub fn read_completion(memory: &mut impl AdminMemory, slot: u16) -> [u8; 16] {
+pub fn read_completion(memory: &mut impl Queues, slot: u16) -> [u8; 16] {
     let mut entry = [0u8; 16];
     for dword in COMPLETION_READ_ORDER {
         let value = memory.read_completion_dword(slot, dword).to_le_bytes();
@@ -670,20 +671,18 @@ pub fn read_completion(memory: &mut impl AdminMemory, slot: u16) -> [u8; 16] {
 /// The memory page the controller is told of (CC.MPS): 4 KiB, a frame.
 const PAGE_BYTES: u64 = 4096;
 
-/// The memory the kernel lends the controller for the admin queues and
-/// one data buffer: three frames, each 4 KiB, page-aligned and physically
-/// contiguous, as the admin queues must be (NVM Express 1.4, 3.1.8, AQA)
-/// and as one PRP entry with offset 0 names a whole page (4.3). The
-/// controller reads the submission queue and writes the completion queue
-/// and the buffer whenever it likes once it is enabled with bus mastering
-/// on, so the kernel reaches them only through these methods.
-pub trait AdminMemory {
-    /// The admin submission queue's physical address.
+/// The memory of one queue pair the kernel lends the controller: a
+/// submission queue and a completion queue, a frame each, 4 KiB,
+/// page-aligned and physically contiguous, as the admin queues must be
+/// (NVM Express 1.4, 3.1.8, AQA) and an I/O queue created with PC set is
+/// (5.3, 5.4). The controller reads the submission queue and writes the
+/// completion queue whenever it likes once it is enabled with bus
+/// mastering on, so the kernel reaches them only through these methods.
+pub trait Queues {
+    /// The submission queue's physical address.
     fn submission_queue(&self) -> u64;
-    /// The admin completion queue's physical address.
+    /// The completion queue's physical address.
     fn completion_queue(&self) -> u64;
-    /// The data buffer's physical address.
-    fn data_buffer(&self) -> u64;
     /// Writes `entry` into submission slot `slot`; `None`, and nothing
     /// written, if the slot lies outside the queue's frame.
     fn write_submission(&mut self, slot: u16, entry: &[u8; 64]) -> Option<()>;
@@ -691,6 +690,14 @@ pub trait AdminMemory {
     /// memory the controller may be writing; 0 outside the frame. Which
     /// dword is read when is [`read_completion`]'s decision, not this one's.
     fn read_completion_dword(&mut self, slot: u16, dword: usize) -> u32;
+}
+
+/// The memory the kernel lends the controller for the admin queues and
+/// one data buffer: three frames, the queues' two ([`Queues`]) and the
+/// buffer's, which one PRP entry with offset 0 names whole (4.3).
+pub trait AdminMemory: Queues {
+    /// The data buffer's physical address.
+    fn data_buffer(&self) -> u64;
     /// The data buffer's bytes, in place.
     ///
     /// # Safety
@@ -1442,7 +1449,7 @@ pub fn not_tried_line(at: Location) -> Line {
 }
 
 /// `; ` and the state `left`, for an error line.
-fn push_left(line: &mut Line, left: Left) {
+pub fn push_left(line: &mut Line, left: Left) {
     line.push("; ");
     match left {
         Left::Enabled => line.push("left enabled"),
@@ -1576,7 +1583,7 @@ fn push_enable_reason(line: &mut Line, error: EnableError) {
 }
 
 /// What went wrong with the Identify command, in words.
-fn push_identify_reason(line: &mut Line, error: IdentifyError) {
+pub fn push_identify_reason(line: &mut Line, error: IdentifyError) {
     match error {
         IdentifyError::Submit(error) => {
             line.push(match error {
@@ -3430,16 +3437,22 @@ mod tests {
     }
 
     impl AdminMemory for Frames {
+        fn data_buffer(&self) -> u64 {
+            DATA_AT
+        }
+
+        unsafe fn data(&self) -> &[u8; 4096] {
+            &self.data
+        }
+    }
+
+    impl Queues for Frames {
         fn submission_queue(&self) -> u64 {
             SQ_AT
         }
 
         fn completion_queue(&self) -> u64 {
             CQ_AT
-        }
-
-        fn data_buffer(&self) -> u64 {
-            DATA_AT
         }
 
         fn write_submission(&mut self, slot: u16, entry: &[u8; 64]) -> Option<()> {
@@ -3495,10 +3508,6 @@ mod tests {
             }
             let entry = self.cq.get(usize::from(slot)).copied().unwrap_or([0; 16]);
             u32::from_le_bytes(entry[12..16].try_into().unwrap())
-        }
-
-        unsafe fn data(&self) -> &[u8; 4096] {
-            &self.data
         }
     }
 
@@ -4388,17 +4397,13 @@ mod tests {
         data: Box<[u8; 4096]>,
     }
 
-    impl AdminMemory for Torn {
+    impl Queues for Torn {
         fn submission_queue(&self) -> u64 {
             SQ_AT
         }
 
         fn completion_queue(&self) -> u64 {
             CQ_AT
-        }
-
-        fn data_buffer(&self) -> u64 {
-            DATA_AT
         }
 
         fn write_submission(&mut self, _: u16, _: &[u8; 64]) -> Option<()> {
@@ -4414,10 +4419,6 @@ mod tests {
             } else {
                 self.old[dword]
             }
-        }
-
-        unsafe fn data(&self) -> &[u8; 4096] {
-            &self.data
         }
     }
 

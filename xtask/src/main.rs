@@ -22,6 +22,7 @@ mod check_tests;
 mod command_tables;
 mod figures;
 mod footprint;
+mod gpt_image;
 mod host;
 mod map_rows;
 mod mutate;
@@ -138,8 +139,15 @@ mod kernel_found;
 #[cfg(test)]
 #[path = "../../kernel/src/nvme.rs"]
 mod kernel_nvme;
+// And for its first read from the disk, which finds the controller's steps
+// as `crate::nvme`.
+#[cfg(test)]
+#[path = "../../kernel/src/disk.rs"]
+mod kernel_disk;
 #[cfg(test)]
 use kernel_found as found;
+#[cfg(test)]
+use kernel_nvme as nvme;
 #[cfg(test)]
 use kernel_pci as pci;
 // And for its place for a record kept for as long as it runs, lent once,
@@ -1105,6 +1113,10 @@ fn with_nvme(scenario: &mut Scenario, hpet: bool, buses: u64, frames: u64) -> Re
     let in_use = in_use + NVME_ADMIN_FRAMES;
     scenario.lines.insert(line + 2, nvme_enable_line(in_use));
     scenario.lines.insert(line + 3, NVME_IDENTIFY.to_string());
+    let in_use = in_use + NVME_IO_FRAMES;
+    for (at, read) in read_lines(in_use, Table::Primary).into_iter().enumerate() {
+        scenario.lines.insert(line + 4 + at, read);
+    }
     let screen = line_starting(scenario, "BISMUTH KERNEL SCREEN ")?;
     scenario.lines[screen] = screen_line(before + QEMU_NVME_BYTES, in_use);
     Ok(())
@@ -1154,6 +1166,94 @@ const NVME_IDENTIFY: &str = "BISMUTH KERNEL NVME IDENTIFY 0000:00:05.0 model=[st
                              serial=\"bismuth0\" firmware=[str:8] replaced=0 \
                              namespaces=[1..=4294967295] \
                              max-transfer=524288 waited=[1..=7500000]us left=enabled";
+
+/// The frames the NVMe driver keeps for good once it has made its I/O
+/// queue pair: its submission queue, its completion queue and the buffer
+/// its reads go to (`kernel/src/storage.rs`).
+const NVME_IO_FRAMES: u64 = 3;
+
+/// What the disk image the controller is given holds (`gpt_image`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table {
+    /// The table as written.
+    Primary,
+    /// The table with its primary header's checksum wrong.
+    Backup,
+    /// Nothing: 1 MiB of zeros.
+    Blank,
+}
+
+/// The kernel's lines from its first read of QEMU's controller's disk
+/// (`kernel/src/disk.rs`), with `in_use` frames in use once its I/O queues'
+/// frames are taken. Held exactly where the kernel or the image decides:
+/// the blocks, 2048 of 512 bytes, as the image's 1 MiB and the
+/// `logical_block_size=512` the test gives QEMU make them; the queues'
+/// entries, the kernel's from CAP; the table and its partitions, the
+/// image's (`gpt_image`); the Read commands, eleven for a sound table (block
+/// 0, the primary header, the backup header and four reads of a page for
+/// each 16 KiB array), seven when the backup is used (block 0, the primary
+/// header, the backup's header and array) and one for a blank disk. Held to
+/// a range where the value is QEMU's own: the namespace's identifier (the
+/// first active one), its capacity (NCAP, at most its size) and the queues
+/// it grants (Number of Queues, at least one each); and the addresses, as
+/// anywhere.
+fn read_lines(in_use: u64, table: Table) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 id=[1..=4294967293] blocks={} \
+             capacity=[1..={}] block={}",
+            gpt_image::BLOCKS,
+            gpt_image::BLOCKS,
+            gpt_image::BLOCK_BYTES
+        ),
+        format!(
+            "BISMUTH KERNEL NVME IO 0000:00:05.0 granted=[1..=65535],[1..=65535] sq=[hex] \
+             cq=[hex] data=[hex] entries=64,256 in-use=[=inuse+{in_use}]"
+        ),
+    ];
+    let table_line = |copy: &str, primary: &str| {
+        format!(
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy={copy} mbr=protective disk={} entries={} \
+             used={} primary={primary} backup=ok",
+            gpt_image::DISK.text(),
+            gpt_image::ENTRIES,
+            gpt_image::PARTITIONS.len()
+        )
+    };
+    let reads = match table {
+        Table::Primary => {
+            lines.push(table_line("primary", "ok"));
+            11
+        }
+        Table::Backup => {
+            lines.push(table_line("backup", "header-checksum"));
+            7
+        }
+        Table::Blank => {
+            lines.push("BISMUTH KERNEL GPT 0000:00:05.0 none: block 0 is blank".to_string());
+            1
+        }
+    };
+    if table != Table::Blank {
+        for p in &gpt_image::PARTITIONS {
+            lines.push(format!(
+                "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index={} type={} first={} last={} \
+                 name=\"{}\"",
+                p.index,
+                p.type_guid.text(),
+                p.first,
+                p.last,
+                gpt_image::shown(p.name)
+            ));
+        }
+    }
+    lines.push(format!(
+        "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads={reads} kept={}; left enabled with its \
+         admin queues and I/O queue pair 1, nothing outstanding",
+        NVME_ADMIN_FRAMES + NVME_IO_FRAMES
+    ));
+    lines
+}
 
 /// The legacy controllers' line on QEMU's machines, which have them
 /// (`pic=1`): moved to vector 32 and both masks read back all ones.
@@ -1816,9 +1916,11 @@ struct Scenario {
     machine: Option<&'static str>,
     /// More QEMU arguments, for devices the machine gets besides its own.
     devices: Vec<String>,
-    /// An empty disk image of 1 MiB to make before the boot, for a device
-    /// that needs one: its path from the repository root.
+    /// A disk image to make before the boot, for a device that needs one:
+    /// its path from the repository root.
     image: Option<String>,
+    /// What the image holds: what this gives, or 1 MiB of zeros if None.
+    contents: Option<fn() -> Vec<u8>>,
 }
 
 impl Scenario {
@@ -1841,6 +1943,7 @@ impl Scenario {
             machine: None,
             devices: Vec::new(),
             image: None,
+            contents: None,
         }
     }
 
@@ -3005,7 +3108,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
             "-drive",
             &nvme_drive,
             "-device",
-            "nvme,serial=bismuth0,mdts=7,drive=nv0,addr=0x5",
+            "nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,addr=0x5",
         ],
         &[
             DEFAULT_FUNCTIONS[0],
@@ -3023,6 +3126,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     )?;
     with_nvme(&mut devices, true, 1, 0)?;
     devices.image = Some(image);
+    devices.contents = Some(gpt_image::image);
     let bridge = pci_scenario(
         "pci-bridge",
         kernel,
@@ -3112,6 +3216,45 @@ fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
         .lines
         .insert(enable, "BISMUTH KERNEL NVME STALE frames=3".to_string());
     Ok(scenario)
+}
+
+/// `pci-devices` with other disks: `nvme-gpt-backup`, the image with one
+/// bit of its primary header's checksum turned over, whose table the
+/// kernel reads from the backup, saying the primary's header checksum is
+/// wrong; and `nvme-no-table`, a blank 1 MiB, whose block 0 the kernel
+/// finds blank and goes on. Each has the same lines but for the table's.
+fn table_scenarios(kernel: &[u8]) -> Result<(Scenario, Scenario)> {
+    let with_disk = |name: &'static str, contents: fn() -> Vec<u8>, table| -> Result<Scenario> {
+        let mut scenario = pci_scenarios(kernel)?.remove(0);
+        scenario.name = name;
+        let image = format!("{SCENARIO_DISKS}/{name}.img");
+        // Read-only, so that the firmware cannot mend the table before the
+        // kernel reads it: QEMU's firmware writes the primary header back
+        // from the backup when it finds the primary damaged (seen: the
+        // image was the sound one, byte for byte, after a boot).
+        for device in &mut scenario.devices {
+            if device.starts_with("if=none,id=nv0,") {
+                *device = format!("if=none,id=nv0,format=raw,readonly=on,file={image}");
+            }
+        }
+        scenario.image = Some(image);
+        scenario.contents = Some(contents);
+        let first = line_starting(&scenario, "BISMUTH KERNEL GPT ")?;
+        let last = line_starting(&scenario, "BISMUTH KERNEL NVME LEFT ")?;
+        let lines = read_lines(0, table);
+        scenario
+            .lines
+            .splice(first..=last, lines[2..].iter().cloned());
+        Ok(scenario)
+    };
+    Ok((
+        with_disk(
+            "nvme-gpt-backup",
+            gpt_image::image_with_bad_primary,
+            Table::Backup,
+        )?,
+        with_disk("nvme-no-table", || vec![0u8; 1 << 20], Table::Blank)?,
+    ))
 }
 
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
@@ -3288,6 +3431,8 @@ fn boot_scenarios(update: bool) -> Result<()> {
     all.push(hpet_refused_scenario(&kernel, damaged_hpet)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
+    let (backup, blank) = table_scenarios(&kernel)?;
+    all.extend([backup, blank]);
     all.push(no_display_scenario(&kernel)?);
     all.push(ramfb_scenario(&kernel)?);
     let waiting = build_kernel(&["qemu-exit", "wait-at-end"])?;
@@ -3507,7 +3652,10 @@ fn scenario_disk(scenario: &Scenario) -> Result<String> {
             .map_err(|error| format!("could not write the kernel into {disk}: {error}"))?;
     }
     if let Some(image) = &scenario.image {
-        fs::write(root().join(image), vec![0u8; 1 << 20])
+        let bytes = scenario
+            .contents
+            .map_or_else(|| vec![0u8; 1 << 20], |make| make());
+        fs::write(root().join(image), bytes)
             .map_err(|error| format!("could not write {image}: {error}"))?;
     }
     Ok(disk)
@@ -6275,7 +6423,7 @@ mod tests {
                 "-drive",
                 "if=none,id=nv0,format=raw,file=target/boot-scenarios/pci-devices.img",
                 "-device",
-                "nvme,serial=bismuth0,mdts=7,drive=nv0,addr=0x5",
+                "nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,addr=0x5",
             ]
         );
         assert_eq!(
@@ -6296,7 +6444,7 @@ mod tests {
         }
         // The USB controller (class 0c, subclass 03, interface 30, xHCI) and
         // the NVMe controller (01, 08, 02) among the machine's own five.
-        assert_eq!(devices.lines.len(), 38);
+        assert_eq!(devices.lines.len(), 45);
         assert!(
             devices.lines[26].contains(" 0000:00:04.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
         );
@@ -6340,14 +6488,21 @@ mod tests {
              max-transfer=524288 \
              waited=[1..=7500000]us left=enabled"
         );
+        // Then its first read: the namespace, the I/O queues with three
+        // frames more, the table and its three partitions, and the state
+        // left (`the_nvme_scenarios_read_a_partition_table_from_the_image_written`).
+        assert_eq!(
+            devices.lines[36..43],
+            super::read_lines(10, super::Table::Primary)
+        );
         // Then the screen 16 KiB further on, from 0x107000, in the same
-        // tables as on the normal boot, with the driver's three frames in
+        // tables as on the normal boot, with the driver's six frames in
         // use besides.
         assert_eq!(
-            devices.lines[36],
+            devices.lines[43],
             normal.lines[31]
                 .replace("at=0xffff808000103000", "at=0xffff808000107000")
-                .replace("in-use=[=inuse+6]", "in-use=[=inuse+9]")
+                .replace("in-use=[=inuse+6]", "in-use=[=inuse+12]")
         );
         // Behind the root port and the bridge behind it, buses 1 and 2, and
         // one more table frame, in use after the walk.
@@ -6922,6 +7077,87 @@ mod tests {
         assert_eq!(without, devices.lines);
         assert_eq!(stale.exit_code, devices.exit_code);
     }
+    #[test]
+    fn the_nvme_scenarios_read_a_partition_table_from_the_image_written() {
+        let kernel = two_segment_kernel();
+        let devices = pci_scenarios(&kernel).expect("scenarios").remove(0);
+        let written = (devices.contents.expect("contents"))();
+        assert_eq!(written, crate::gpt_image::image());
+        let at = devices
+            .lines
+            .iter()
+            .position(|line| line.starts_with("BISMUTH KERNEL NVME IDENTIFY "))
+            .expect("identify");
+        let read = &devices.lines[at + 1..at + 8];
+        assert!(read[0].starts_with("BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 "));
+        assert!(read[0].ends_with(" blocks=2048 capacity=[1..=2048] block=512"));
+        assert!(read[1].starts_with("BISMUTH KERNEL NVME IO 0000:00:05.0 "));
+        assert!(read[1].contains(" entries=64,256 in-use=[=inuse+"));
+        assert_eq!(
+            read[2],
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective \
+             disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 primary=ok backup=ok"
+        );
+        assert_eq!(
+            read[5],
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 \
+             type=B15A7002-0002-4000-8000-4249534D5554 first=1536 last=1983 \
+             name=\"?n?code ?3?\""
+        );
+        assert_eq!(
+            read[6],
+            "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=11 kept=6; left enabled with its admin \
+             queues and I/O queue pair 1, nothing outstanding"
+        );
+        assert!(devices.lines[at + 8].starts_with("BISMUTH KERNEL SCREEN "));
+        // The controller is given its blocks' size on the command line.
+        assert!(devices.devices.contains(
+            &"nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,addr=0x5".to_string()
+        ));
+        // The backup used when the primary header's checksum is wrong, and
+        // a blank disk.
+        let (backup, blank) = super::table_scenarios(&kernel).expect("scenarios");
+        assert_eq!(backup.name, "nvme-gpt-backup");
+        assert_eq!(
+            (backup.contents.expect("contents"))(),
+            crate::gpt_image::image_with_bad_primary()
+        );
+        assert!(
+            backup.lines.contains(
+                &"BISMUTH KERNEL GPT 0000:00:05.0 copy=backup mbr=protective \
+              disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 \
+              primary=header-checksum backup=ok"
+                    .to_string()
+            )
+        );
+        assert!(backup.lines.iter().any(
+            |line| line.starts_with("BISMUTH KERNEL NVME LEFT ") && line.contains(" reads=7 ")
+        ));
+        assert_eq!(blank.name, "nvme-no-table");
+        assert_eq!((blank.contents.expect("contents"))(), vec![0u8; 1 << 20]);
+        assert!(
+            blank
+                .lines
+                .contains(&"BISMUTH KERNEL GPT 0000:00:05.0 none: block 0 is blank".to_string())
+        );
+        assert!(
+            !blank
+                .lines
+                .iter()
+                .any(|line| line.starts_with("BISMUTH KERNEL GPT PARTITION"))
+        );
+        for scenario in [&backup, &blank] {
+            assert!(scenario.devices.contains(&format!(
+                "if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/{}.img",
+                scenario.name
+            )));
+            assert_eq!(
+                scenario.image.as_deref(),
+                Some(format!("target/boot-scenarios/{}.img", scenario.name).as_str())
+            );
+        }
+    }
+
     #[test]
     fn a_quoted_string_in_an_expected_line_matches_only_printable_text_up_to_its_length() {
         let expected = "M model=[str:8] END";

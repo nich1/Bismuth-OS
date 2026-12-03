@@ -915,7 +915,12 @@ asks for all three just after the serial port is set up, before it reads
 the hand-off, and passes the references on as it passed the locals
 before. A fourth came later, the same way: `storage::driver`, the NVMe
 driver's record of what it gave the controller ("Reaching a device",
-"The state it is left in"), empty until the bring-up fills it. A second request is not expected anywhere: it prints `BISMUTH
+"The state it is left in"), empty until the bring-up fills it, and
+holding the I/O queue pair's frames too once the first read has taken
+them. One more `LendOnce` is not taken by `kernel_main`: the 16 KiB copy
+of the partition table's blocks in `storage.rs` ("The first read", "The
+copy"), which only that step uses and takes itself, zeroed data that
+holds no record. A second request is not expected anywhere: it prints `BISMUTH
 KERNEL RECORD ERROR: <record> was lent before`, `<record>` being `the
 device area`, `the record of table frames`, `the record of what the
 walk keeps` or `the NVMe driver's record`, and the kernel stops with its failure code (exit code 67
@@ -2249,15 +2254,19 @@ ownership ("Bringing it up", below): admin queues of the kernel's own in
 three frames lent to it, bus mastering back on with pin interrupts off,
 the controller enabled, and one Identify Controller command sent and
 its completion polled for, so that it says who it is; it is left
-enabled with those queues. Nothing is written to a disk and no I/O
-queue is made: that is the next step. A sizing that fails because the
+enabled with those queues. Then the fourth step reads the disk ("The
+first read", below): its first namespace identified, one I/O queue pair
+made in three frames more, and the blocks of its partition table read,
+checked with the `bismuth-gpt` reader and printed; it is left enabled
+with both pairs. Nothing is written to a disk. A sizing that fails because the
 address register does not read as found afterwards leaves both memory
 and I/O decoding off, and the register may still hold what the sizing
 wrote; the reset is then not reached. What the walk keeps, the writes to
 configuration space, the sizing of an address register and bus
 mastering are decided in `kernel/src/found.rs`; which controller, what
-is read, the reset and the lines in `kernel/src/nvme.rs`; both have no
-hardware code and are tested through `xtask`. `kernel/src/ecam.rs` gives
+is read, the reset and the lines in `kernel/src/nvme.rs`, the first read
+in `kernel/src/disk.rs`; all three have no hardware code and are tested
+through `xtask`. `kernel/src/ecam.rs` gives
 them configuration space and `kernel/src/storage.rs` takes the steps,
 called once from `kernel_main` after the walk and before the screen.
 A refused configuration read or write names the operation. If the
@@ -2881,8 +2890,9 @@ bus mastering on and pin interrupts off. The driver keeps for good, in
 its own record (`storage::driver`, a `LendOnce` static taken by
 `kernel_main` with the other records, "Records that live for the whole
 run"), the register block's mapping, the queues' bookkeeping
-(`bismuth_nvme::queue::Pair`) and the three frames; the next step makes
-its I/O queues with admin commands on these queues. It was not
+(`bismuth_nvme::queue::Pair`) and the three frames; the first read
+makes its I/O queues with admin commands on these queues ("The first
+read", below, which says the state it is left in after that). It was not
 disabled again: an enabled controller with the kernel's queues is what
 that step needs, and disabling it would only have it enabled again.
 
@@ -3030,6 +3040,357 @@ reset did not leave it disabled with bus mastering off`. Each is tested
 on the development machine over a fake controller whose memory side
 consumes the submission queue and posts completions; QEMU's machines
 give none.
+
+**The first read.** Once the bring-up has left the controller enabled
+with the kernel's admin queues (its `IDENTIFY` line not an error line),
+`storage::read_controller` reaches the fourth step through
+`storage::bring_up`, which calls `storage::read_disk`, which runs
+`disk::read`
+(`kernel/src/disk.rs`, no hardware code, tested through `xtask`): it
+finds the first active namespace, makes one I/O queue pair, reads the
+disk's partition table with the `bismuth-gpt` reader and prints it.
+Every command goes through `disk::send`, as the Identify Controller
+command did: placed with the pair's bookkeeping, written into its slot
+as sixteen volatile stores, the tail doorbell rung, the completion
+queue's head slot polled with `nvme::read_completion` (status dword
+first) and CSTS read between two empty turns for fatal status, within
+CAP.TO by the clock; the head doorbell is written with the new head
+whatever came, and the entry must be the command's, successful, with
+nothing outstanding after it. One command at a time: neither pair ever
+has two, and never both one.
+
+**The namespace.** Identify with CNS 02h and NSID 0 gives the active
+namespace list into the admin buffer (NVM Express 1.4, 5.15.2.3: up to
+1,024 identifiers in increasing order, the rest zero), and its first
+identifier is taken; one above NN, or FFFFFFFEh or FFFFFFFFh, is
+refused. CNS 02h is a revision 1.1 value (5.15.1, the note under Figure
+244, says to send a controller only the values of its revision), so a
+controller whose VS is below 1.1 is refused before anything is sent.
+Then Identify with CNS 00h for that identifier (5.15.2.1: an inactive
+one gives zeros). From its data (Figure 245) the kernel takes NSZE, the
+size in blocks, and refuses 0; NCAP, printed only, since a read
+allocates nothing; FLBAS bits 3:0, the format in use, refused if it is
+not below NLBAF's count (zero-based); and that format (Figure 246),
+whose LBADS must be 9 or 12, 512 or 4096 bytes, the two the GPT reader
+takes (0 means the format is not available), and whose MS must be 0.
+With metadata at the end of each block (FLBAS bit 4) a plain read would
+hand the reader blocks with metadata inside; with metadata in a buffer
+of its own, the controller would write it where the Metadata Pointer
+names, which the kernel leaves 0 (Figure 105: MPTR "is valid only if
+the command has metadata that is not interleaved with the logical block
+data"). DPS bits 2:0 must be 0: no protection information. The
+kernel reads these fields as the 1.4 text defines them, and refuses what
+1.4 reserves where a later revision could give it a meaning that changes
+a read: more than 16 formats (NLBAF above 15; Figure 245 allows at most
+16), any of FLBAS bits 7:5, any of bits 31:26 of the format in use
+(Figure 246) and any of DPS bits 7:4, all reserved in 1.4. A later
+revision uses FLBAS bits 6:5 as the format index's high bits (the
+verifier's recollection, not in the 1.4 text), so without these refusals
+a controller of that revision could name a format with metadata that
+bits 3:0 alone read as a plain one. Looked at and left: NSZE and NCAP
+are whole 64-bit counts with nothing reserved, and any NSZE is a size the
+GPT reader and the kernel's check of each run handle; RP (Figure 246, bits 25:24) only
+ranks performance; MC and DPC say what the namespace could support, not
+what it is formatted with, so their reserved bits change no read; DPS
+bit 3 says where protection information goes, which matters only with
+it enabled, which is refused. Each
+refusal is a line of its own, and the controller is left enabled with
+its admin queues: nothing is outstanding and it was given no new
+address. The buffer is read through the same bounded reference as the
+Identify Controller data, only after the completion and with nothing
+outstanding, under the same premise about the order of the device's
+writes ("Memory the controller writes").
+
+**The I/O queues.** Their bookkeeping first (a `Pair` with identifier
+1, so that its refusal takes no frame), a frame each: 64 submission and
+256 completion entries, or as many as CAP.MQES allows if fewer (3.1.1).
+Then three frames from the tracker, lent as `dma::DeviceFrame`s exactly
+as the admin queues' are (zeroed and read back): the submission queue,
+the completion queue and the buffer the reads go to. Then, on the admin
+queues: Set Features, Number of Queues (FID 07h), one of each asked
+for. The text requires it: 5.3 and 5.4 say a queue's identifier "shall
+not exceed the value reported in the Number of Queues feature", 5.21.1.7
+that the feature "shall only be issued during initialization prior to
+creation of any I/O Submission and/or Completion Queues", and 7.6.1
+puts it at step 8, before the queues are created at steps 9 and 10; a
+Controller Reset deletes the I/O queues (7.3.2), so none exists when it
+is sent. The counts granted, NSQA and NCQA in DW0, zero-based, at least
+one each, are printed. Then Create I/O Completion Queue (5.3: QID 1,
+QSIZE zero-based, PC 1 with PRP1 the frame at offset 0, IEN 0 and IV 0:
+no interrupt, the kernel polls), then Create I/O Submission Queue (5.4:
+QID 1, PC 1, CQID 1, QPRIO 00b, which only weighted round robin uses and
+CC does not select). Each queue is one page, so PC is always 1; QEMU's
+CAP.CQR is 1, which would refuse PC 0. CC.IOSQES and IOCQES were set to
+64 and 16 bytes at the enable, as 5.3 requires before a completion queue
+is created ("before initializing the CC.IOCQES field" is an Invalid Queue
+Size).
+
+**The reads.** The reader (`bismuth_gpt::Reader`, for a disk of NSZE
+blocks of the namespace's size, taking entry arrays of up to 16 KiB)
+asks for runs of blocks: block 0, the primary header in block 1, the
+backup header where the primary says (or the last block) and its array,
+then the primary's array. Each run is checked to end inside the
+namespace and to fit the kernel's copy before anything is sent, though
+the reader's own checks already keep it there. It is read with Read
+commands (6.9; Figure 346: opcode 02h): NSID the namespace, SLBA in CDW10
+and CDW11, NLB zero-based in CDW12 bits 15:0, PRINFO, FUA, LR and DSM 0,
+PRP1 the I/O buffer at offset 0, PRP2 0. One page a read, 8 blocks of
+512 bytes or one of 4096: PRP2 "is reserved if the data transfer does not
+cross a memory page boundary" (Figure 105), and a transfer of at most a
+page from a page-aligned PRP1 crosses none, so neither a second entry
+nor a PRP list (4.3) is needed. The controller's largest transfer
+(MDTS, Figure 247) bounds a read too; with 4 KiB pages it is at least
+8 KiB (MDTS 1 is two pages of CAP.MPSMIN, which the bring-up held to
+4 KiB), so it never does here, but a smaller one makes the reads smaller
+and one below a block is refused. After each completion, with nothing
+outstanding on either pair, the frame's bytes are copied into the copy
+at the run's offset, through the bounded reference, and once the run is
+whole it is handed to the reader. A sound table takes eleven reads:
+block 0, the two headers, and four of a page for each 16 KiB array.
+
+**The copy.** The reader takes a run as one slice, and a 16 KiB array
+would span four frames that need not lie side by side, so the blocks are
+copied out of the device's buffer into the kernel's own 16 KiB: a
+`LendOnce` static of zeros in `storage.rs` (zeroed data, which takes
+loaded pages and no byte of the file), taken by the step itself rather
+than by `kernel_main`, since nothing else uses it; a second request
+would print `BISMUTH KERNEL GPT ERROR: <ssss:bb:dd.f> the kernel's copy
+of the table was lent before`, which no boot reaches. Every byte in it
+came from the disk and is untrusted: the reader holds the lengths,
+counts and block numbers to the disk, as its own documents say; the
+kernel holds each run to the namespace and the copy again; at most 16
+partitions are printed, then one line for the rest; and a name is its 36
+UTF-16 units up to the first zero, each character other than a space to
+a tilde, and the double quote, shown as `?` (`disk::printable`).
+
+**The lines.** Under QEMU, in the `pci-devices` scenario, after the
+`IDENTIFY` line:
+
+`BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 id=1 blocks=2048 capacity=2048 block=512`
+
+`BISMUTH KERNEL NVME IO 0000:00:05.0 granted=64,64 sq=0x10c000 cq=0x10d000 data=0x10e000 entries=64,256 in-use=15`
+
+`BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective disk=B15A0001-2026-4E93-9A51-001122334455 entries=128 used=3 primary=ok backup=ok`
+
+`BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=0 type=B15A7001-0001-4000-8000-4249534D5554 first=64 last=575 name="bismuth boot"`
+
+and the same for entries 1 and 3 (`name="?n?code ?3?"` for the last,
+written as `Ünïcode "3"`), then the step's last line:
+
+`BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=11 kept=6; left enabled with its admin queues and I/O queue pair 1, nothing outstanding`
+
+The namespace's identifier, size, capacity and block size; the queues
+granted, the I/O frames' physical addresses, each queue's entries and
+the frames in use with the three taken (12 before, 15 after); the copy
+of the table used, what block 0 holds (`protective` or `hybrid`), the
+disk's GUID in its text form, the header's entry count, the entries
+used, and for each copy `ok` or a word for what was wrong with it
+(`header-checksum`, `entry-checksum`, `signature`, `alternate`,
+`overlap:<i>,<j>` and the rest, one for each of the reader's refusals),
+with ` alternate=<word>` when the copy where the primary said could not
+be used; each partition's index, type GUID, first and last block and
+name; and the Read commands that completed and the frames the
+controller was given, kept for good. With no table, the `GPT` line is
+`BISMUTH KERNEL GPT <ssss:bb:dd.f> none: ` and `block 0 is blank`,
+`block 0 has no MBR marker`, `block 0 holds an MBR with no GPT record`
+or `both copies are damaged: primary=<word> backup=<word>
+backup-lba=<n>`, and the kernel carries on. The disk is the boot test's
+own (`xtask/src/gpt_image.rs`): 1 MiB of 512-byte blocks with three
+partitions in entries 0, 1 and 3, written there with a CRC of its own
+and checked by a round trip through the `bismuth-gpt` reader; its type
+GUIDs are made up, none an EFI system partition, so the firmware does
+not try to boot from it.
+
+**What the firmware does to a damaged table.** The `nvme-gpt-backup`
+scenario gives the controller that image with one bit of the primary
+header's checksum turned over. Writable, the image was the sound one,
+byte for byte, after the boot, and the kernel found the primary sound:
+QEMU's firmware had written the primary header back from the backup
+before the kernel ran (the UEFI specification has firmware restore a
+damaged copy from the good one: from memory, not reread here). So the
+scenario's drive is read-only (`readonly=on`): QEMU then printed `aio
+failed: Operation not permitted` three times on that boot, the
+firmware's writes refused, and the kernel read the damaged primary and
+used the backup: `copy=backup ... primary=header-checksum backup=ok`,
+seven reads (block 0, block 1, the backup's header and its array). The
+kernel never writes the disk. `nvme-no-table` gives a blank 1 MiB, read
+only as well: `none: block 0 is blank`, one read.
+
+**What the boot test holds them to.** Exactly where the kernel or the
+image decides: the blocks (2048 of 512 bytes, the image's size and the
+`logical_block_size=512` the test gives on QEMU's command line), the
+queues' entries (the kernel's, from CAP, which the controller's line
+already holds), the table and its partitions (the image's), the reads,
+the frames kept and the state left, and the frames in use. To a range
+where the value is QEMU's own: the namespace's identifier (any but the
+two reserved), its capacity (1 to its size), the queues granted (1 to
+65,535 each). The addresses are any. QEMU 11.1.0 gave the values above;
+QEMU 8.2.2, the CI's, was not run here, and that it takes
+`logical_block_size` on the `nvme` device and `readonly=on` for its
+drive is from memory, not established.
+
+**What the monitor read, after the first read.** With the `screen` disk
+booted by hand with `pci-devices`' controllers and a copy of its image,
+the kernel halted at its last line (its lines the same as the boot
+test's, waits apart): CAP, VS, CC and CSTS, AQA, ASQ and ACQ as after
+the bring-up (`0x00460001`, `0x00000001`; `0x00ff003f`, `0x00109000`,
+`0x0010a000`) and the command register `0x00100407`. In the admin
+submission queue, slots 1 to 5: `0x00010006` (Identify, identifier 1),
+NSID 0, PRP1 `0x0010b000`, CDW10 2; `0x00020006`, NSID 1, the same PRP1,
+CDW10 0; `0x00030009` (Set Features), CDW10 7, CDW11 0; `0x00040005`
+(Create I/O Completion Queue), PRP1 `0x0010d000`, CDW10 `0x00ff0001`,
+CDW11 `0x00000001` (PC, IEN 0, IV 0); `0x00050001` (Create I/O
+Submission Queue), PRP1 `0x0010c000`, CDW10 `0x003f0001`, CDW11
+`0x00010001` (PC, CQID 1); PRP2 0 in each. In the admin completion
+queue, slots 0 to 5: SQ head 1 to 6, SQ identifier 0, identifiers 0 to
+5, phase tag 1, status 0, and DW0 `0x003f003f` in slot 3, 64 of each
+queue granted. In the I/O submission queue: slot 0 `0x00000002` (Read,
+identifier 0), NSID 1, PRP1 `0x0010e000`, PRP2 0, SLBA 0, CDW12 0 (one
+block); slot 1 SLBA 1; slot 2 SLBA `0x7ff`, the last block; slot 3 SLBA
+`0x7df` (2015) with CDW12 7, eight blocks; slot 10 SLBA `0x1a` (26),
+CDW12 7. In the I/O completion queue, slots 0 to 10: SQ head 1 to 11, SQ
+identifier 1, identifiers 0 to 10, phase tag 1, status 0; slot 11 still
+zero. The admin buffer held the Identify Namespace data: NSZE, NCAP and
+NUSE `0x800`, bytes 24 to 29 `0x34 0x07 0x00 0x03 0x1f 0x00` (NSFEAT,
+NLBAF 7, so eight formats, FLBAS 0, MC, DPC, DPS 0), LBAF0 `0x00090000`
+(512-byte blocks, no metadata) and LBAF1 `0x00090008` (the same with 8
+bytes of metadata, a format QEMU lists but the namespace is not in).
+The I/O buffer's first 16 bytes were zero: the last read was the
+primary array's last page, entries 96 to 127, unused. The doorbells, which the host should not read
+(3.1.24), read 0 from the monitor, so they say nothing of the values
+written. QEMU 11.1.0 (`info version`).
+
+**The state it is left in, after the first read.** On success: enabled
+and ready, with the kernel's admin queues and I/O queue pair 1, no
+command outstanding on either, bus mastering on and pin interrupts off;
+the admin pair's tail, head and completion head at 6 (the Identify
+Controller command and five more), the I/O pair's at 11, the phase tags
+expected 1 on both. The driver's record keeps the I/O pair's frames and
+bookkeeping beside the admin queues' (`storage::Driver::io`), six frames
+in all, never freed. A refused namespace leaves it enabled with its
+admin queues only, no frame taken; frames that cannot be had (`no free
+frame for its I/O queues and buffer`, or one that does not read back as
+zero, or may not be lent) the same, with the frames not lent given back.
+
+**Which addresses the controller holds.** Besides ASQ and ACQ, which
+hold the admin queues' frames ("Bringing it up"), this step gives the
+controller host addresses only in commands: the admin buffer again, as
+PRP1 of the two Identify commands; the I/O completion queue's and
+submission queue's frames, as PRP1 of the two Create commands, which the
+controller keeps as the queues' bases until it is reset or the queues
+deleted (5.3, 5.4); and the I/O buffer, as PRP1 of each Read. Set
+Features, Number of Queues names no memory (no data pointer used). PRP2
+and the Metadata Pointer are 0 in every command and name nothing: no
+transfer crosses a page, and the format in use has no metadata as
+NVM Express 1.4 reads it (MS 0 in the entry FLBAS bits 3:0 name), and
+nothing that 1.4 reserves in FLBAS, that entry or DPS is set, nor more
+than 16 formats listed, so, as far as the format in use is the one
+1.4 defines, the namespace has no metadata; a later revision's wider
+index, as recalled and not read here, would need one of those bits or
+more formats ("The namespace"). All four
+frames are ones the tracker handed the kernel and the driver keeps for
+good, so the argument of the bring-up still holds: every address the
+controller holds is one of the kernel's frames, none the firmware's,
+and each means host memory (no controller memory buffer or persistent
+memory region, refused before). No interrupt vector is given: the I/O
+completion queue has IEN 0, and MSI and MSI-X stay off.
+
+**When it fails.** A command that fails anywhere in the step (no
+completion within CAP.TO, fatal status while waiting, an error status,
+a completion for another command, from another queue or past the tail,
+a refused doorbell or register, the clock) means the controller may
+still hold work it was given, so, as after a failed bring-up, it is
+reset again with `nvme::reset` and its bus mastering turned off, the
+`LEFT` line says so (`reset again in <n>us, bus mastering turned off:
+command=<value>` and the other forms of "When it fails" above), the
+reset's own line follows, and every frame it was given stays its own
+for good. The error lines are `BISMUTH KERNEL NVME NAMESPACE ERROR:
+<ssss:bb:dd.f> ` (with `the active namespace list: ` or `Identify
+Namespace: ` and the command's words, as for the Identify Controller
+command; or a refusal: `its version, <value>, is below 1.1, which has no
+active namespace list`, `it lists no active namespace`, `its first
+active namespace, <n>, is past the <n> it says it has`, `namespace <n>
+has no blocks`, `it lists <n> LBA formats, more than the 16 NVM Express
+1.4 allows (Figure 245), so the format in use may not be the one FLBAS
+bits 3:0 name`, `its FLBAS bits 7:5 read <value>, reserved in NVM Express
+1.4 (Figure 245), so the format in use may not be the one bits 3:0
+name`, `its LBA format in use has bits 31:26 at <value>, reserved in
+NVM Express 1.4 (Figure 246)`, `its DPS bits 7:4 read <value>, reserved
+in NVM Express 1.4 (Figure 245)`, `its format in use, <n>, is past the <n> it lists`, `its
+format in use gives no block size from 512 bytes to 64 KiB`, `its blocks
+are <n> bytes, not 512 or 4096, which the kernel reads`, `its blocks have
+<n> bytes of metadata at the end of each, which a plain read would take
+for data`, `... in a buffer of their own, which the kernel does not
+give`, `protection information of type <n> is enabled, which the kernel
+does not check`); `BISMUTH KERNEL NVME IO ERROR: <ssss:bb:dd.f> ` (`Set
+Features, Number of Queues: `, `Create I/O Completion Queue: ` or `Create
+I/O Submission Queue: ` and the command's words; the frames' words; `its
+I/O queues' sizes were refused, <n> and <n> entries`); and `BISMUTH
+KERNEL GPT ERROR: <ssss:bb:dd.f> ` (`reading from block <n>: ` and the
+command's words; `the namespace cannot hold a table: <word>`; `its
+largest transfer, <n> bytes, holds no whole block`; `the table asks for
+<n> blocks from block <n>, past the namespace or more than the 16384
+bytes the kernel reads`; `the reader refused the blocks it was given:
+<word>`; `the reader asked for more than 9 runs of blocks`). A failure
+that sends nothing more (a refusal of the disk's or of the reader's)
+leaves it enabled with both pairs. Each is tested on the development
+machine over a fake controller that serves blocks from an image (the
+two tables `sfdisk` made for the GPT reader's tests, on 512- and
+4096-byte blocks, and the boot test's) and completes late, never, with
+errors, for another command, with short data (half a block: block 0
+then reads blank) and wrong data (a byte of the primary's array turned
+over: the backup is used); over the longest reading the reader asks for
+(eight runs: the copy where the primary says damaged, the last block's
+used, the primary's array damaged and the backup's read again) and runs
+that are not whole pages (a 25-block array: three reads of eight blocks
+and one of one); and it checks that no buffer is read while a command is
+outstanding, on either pair. QEMU's machines give none of the error
+lines.
+
+**Limits of the first read.** No boot scenario dirties the frames the
+I/O queues take: `nvme-stale-frames` fills only the three the admin
+queues take, so no boot shows that the I/O frames were cleared (the
+lend and its read-back are the same code as for the admin frames). Two paths in
+`storage.rs` that QEMU never takes are noticed by no test, since that
+file has none and no scenario reaches them: the condition before
+`read_disk` (that the bring-up left the controller enabled and said who
+it is), and printing the reset line after the read step has reset the
+controller. The protective MBR of the boot test's image has an ending CHS
+of 0xFFFFFF, though a disk of 2048 blocks could be given in CHS (the
+verifier's reading of UEFI, from memory); the firmware accepts it, and the
+kernel's reader does not look at the CHS fields.
+
+**Where the rules come from, for the first read.** Checked against the
+NVM Express 1.4 text: the Identify command's single-page buffer, CNS
+00h and 02h and the 1.0/1.1 note (5.15.1, Figure 244); the active list's
+1,024 identifiers above NSID in increasing order (5.15.2.3) and the
+zeros for an inactive namespace (5.15.2.1); NSZE, NCAP, NLBAF
+(zero-based, at most 16), FLBAS (bits 3:0 the format, bit 4 metadata at
+the end of the block, bits 7:5 reserved), MC, DPC and DPS (bits 2:0 the
+protection type, bit 3 its place, bits 7:4 reserved) (Figure 245); LBADS
+(a power of two, not below 9, 0 for not available), MS, RP and the
+format's reserved bits 31:26 (Figure 246); the Metadata Pointer valid only for metadata not
+interleaved, and PRP2 reserved for a transfer that crosses no page
+(Figure 105); the PRP entry's offset and the PRP list (4.3); Number of
+Queues, its zero-based counts in CDW11 and DW0, and its being issued
+before any I/O queue is created (5.21.1.7); Set Features' FID in CDW10
+(5.21); Create I/O Completion Queue's PRP1, QSIZE, QID, IV, IEN and PC,
+and the identifier's bound by Number of Queues (5.3); Create I/O
+Submission Queue's PRP1, QSIZE, QID, CQID, QPRIO and PC, PC 0 refused
+with CAP.CQR set (5.4); the admin opcodes 01h, 05h, 06h and 09h (Figure
+139) and Read's 02h (Figure 346); Read's SLBA, NLB zero-based, PRINFO,
+FUA, LR and DSM (6.9); the initialisation's steps 7 to 10 (7.6.1); and
+MDTS in units of CAP.MPSMIN (Figure 247). Read in the library's
+documents, not in the UEFI specification itself here: the GPT's layout
+and checks (UEFI 2.10, chapter 5, as `gpt/src/lib.rs` cites it section
+by section). Written from memory and not checked: that a Controller
+Reset leaves the Number of Queues feature to be set again (7.3.2 says
+the I/O queues are deleted; that the feature's value goes back to its
+default was not read); that the firmware's partition driver mends a
+damaged primary from the backup (seen under QEMU, as above; its rule
+not read); that QEMU names the drive given with `drive=` namespace 1;
+and, as for the bring-up, the order of the device's writes, the
+caches' coherence and the IOMMU.
 
 **Where the rules come from.** PCI Local Bus Specification 3.0, chapter
 6, "Configuration Space": "Configuration Space Organization" for the

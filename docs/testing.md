@@ -59,7 +59,7 @@ The `top-page` scenario puts one byte of zero-filled memory on the last
 page of the address range. The ELF reader accepts the file, then the
 placement check refuses the last segment for using that page.
 
-There are fifty-five scenarios: the forty-three rows of the table in
+There are fifty-seven scenarios: the forty-five rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -78,11 +78,14 @@ interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
 before reading the good one, one whose table of tables names nine tables
 the kernel may not read, of which it prints eight skip lines and then
-the count of the rest, four with devices added
+the count of the rest, six with devices added
 to the machine (an
-NVMe and a USB controller; the same with the frames the NVMe driver
+NVMe and a USB controller, the NVMe controller's disk a partition table
+the test writes; the same with the frames the NVMe driver
 takes next filled first with a stale completion queue's entries, by the
-kernel's `nvme-stale-frames` feature; a USB controller behind a bridge
+kernel's `nvme-stale-frames` feature; the same with the table's primary
+header damaged, so the kernel uses the backup, and with a blank disk,
+both read-only; a USB controller behind a bridge
 behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots), a good boot on a machine with no display
 device, one whose only display is a frame buffer the kernel refuses,
@@ -147,11 +150,17 @@ and left enabled (`docs/kernel.md`, "Reaching a device", "What the boot
 test holds them to"); each wait held
 from 1 us to CAP.TO's 7.5 s, which the kernel enforces itself, so that
 a loaded host cannot fail it (8 to 12 us for ready and 52 to 57 us for
-the completion on the boots read); then its
+the completion on the boots read); then its first read's lines, held
+exactly where the kernel or the disk image decides (the blocks, 2048 of
+512 bytes, the test giving `logical_block_size=512`; the queues'
+entries; the table, its partitions and the reads) and to a range where
+the value is QEMU's own (the namespace's identifier and capacity, the
+queues granted), with three frames more in use (`docs/kernel.md`,
+"Reaching a device", "The first read"); then its
 screen's line, with the frame
 buffer's place in the device area and its table frames worked out from
 what was mapped there before it (the NVMe controller's 16 KiB among it)
-and held to the tracker's counts as well (with the NVMe driver's three
+and held to the tracker's counts as well (with the NVMe driver's six
 frames on `pci-devices`); and every scenario that
 reaches the kernel expects the boot stage's display line, whose
 resolution the screen's line repeats. `docs/boot.md`, "How it is
