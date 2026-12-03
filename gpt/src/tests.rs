@@ -1174,6 +1174,38 @@ fn uses_the_backup_when_the_primary_array_is_damaged() {
 }
 
 #[test]
+fn refuses_a_backup_array_that_changes_on_the_final_read() {
+    let mut image = Image::new(512, 2048, 128, &three());
+    let primary = image.primary_array_at();
+    image.bytes[primary] ^= 1;
+
+    let mut reader = Reader::new(image.disk(), 16384);
+    for blocks in runs(&[(0, 1), (1, 1), (2047, 1), (2015, 32), (2, 32)]) {
+        assert_eq!(reader.step(), Step::Read(blocks));
+        let at = blocks.first as usize * image.block;
+        let len = blocks.count as usize * image.block;
+        reader.give(&image.bytes[at..at + len]).unwrap();
+    }
+
+    let backup = Blocks {
+        first: 2015,
+        count: 32,
+    };
+    assert_eq!(reader.step(), Step::Read(backup));
+    let at = image.backup_array_at();
+    let mut final_read = image.bytes[at..at + backup.count as usize * image.block].to_vec();
+    final_read[0] ^= 1;
+    assert!(matches!(
+        reader.give(&final_read).unwrap(),
+        Step::Done(Outcome::Damaged {
+            primary: Error::EntryChecksum,
+            backup: Error::EntryChecksum,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn uses_the_primary_and_reports_a_damaged_backup() {
     // The backup header.
     let mut image = Image::new(512, 2048, 128, &three());
