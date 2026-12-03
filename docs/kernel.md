@@ -1982,7 +1982,8 @@ is the local controller's) and no directory, as the test of `pci::table_frames` 
 last-level tables and two directories wherever it starts. QEMU's machine
 has one bus in use. So the kernel maps one bus at a time, 1 MiB, 256
 pages, and only the buses it walks. Each entry's whole window is
-first held to `space::plan`'s rules without mapping anything (not in or
+checked for four-byte alignment, since the walk reads dwords, then
+held to `space::plan`'s rules without mapping anything (not in or
 beside memory the map covers, not past 2^52, fitting the device area),
 so a bad entry is refused before any of it is mapped; each bus is then
 mapped with the same checks and every one of its pages looked up again

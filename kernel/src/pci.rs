@@ -283,6 +283,14 @@ pub fn walk<S: Space>(
                 segment: entry.segment,
             });
         }
+        // Every configuration register the walk reads is a dword at a
+        // multiple of four from the start of the window.
+        if !start.is_multiple_of(4) {
+            return Err(PciError::Window {
+                index,
+                error: DeviceError::Unaligned(start),
+            });
+        }
         space
             .check(start, buses * BUS_BYTES)
             .map_err(|error| PciError::Window { index, error })?;
@@ -1429,6 +1437,29 @@ mod tests {
             } else {
                 self.1.read(offset)
             }
+        }
+    }
+
+    #[test]
+    fn an_ecam_window_must_allow_dword_reads_before_mapping() {
+        for remainder in 1..=3 {
+            let base = BASE + remainder;
+            let mut fake = Fake::new(base, &[]);
+            let (walked, _) = walk_lines(&mcfg(&[(base, 7, 1, 2)]), &mut fake);
+            assert!(fake.mapped.is_empty(), "mapped buses: {:?}", fake.mapped);
+            assert_eq!(
+                walked,
+                Err(PciError::Window {
+                    index: 0,
+                    error: DeviceError::Unaligned(base + BUS_BYTES),
+                })
+            );
+        }
+        for base in [BASE, BASE + 4] {
+            let mut fake = Fake::new(base, &[]);
+            let (walked, _) = walk_lines(&mcfg(&[(base, 7, 1, 2)]), &mut fake);
+            assert_eq!(walked.map(|result| result.buses), Ok(1));
+            assert_eq!(fake.mapped, [1]);
         }
     }
 
