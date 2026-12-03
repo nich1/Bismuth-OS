@@ -604,16 +604,36 @@ pub fn device_area() -> Option<&'static mut DeviceArea> {
     DEVICE_AREA.take()
 }
 
-/// A device range [`plan`] accepted.
+/// A device range [`plan`] accepted. Only this module can construct or
+/// change it; callers can read the validated values through its accessors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planned {
-    /// Where its pages go in the device area, the first page of the range,
-    /// and how many bytes of whole pages.
-    pub virtual_start: u64,
-    pub physical_start: u64,
-    pub length: u64,
-    /// The address of the first byte asked for.
-    pub address: u64,
+    virtual_start: u64,
+    physical_start: u64,
+    length: u64,
+    address: u64,
+}
+
+impl Planned {
+    /// Where the first page goes in the device area.
+    pub fn virtual_start(&self) -> u64 {
+        self.virtual_start
+    }
+
+    /// The physical address of the first whole page.
+    pub fn physical_start(&self) -> u64 {
+        self.physical_start
+    }
+
+    /// How many bytes of whole pages the range occupies.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
+    /// The device-area address of the first byte asked for.
+    pub fn address(&self) -> u64 {
+        self.address
+    }
 }
 
 /// A way a device range is refused, or its mapping failed.
@@ -641,6 +661,8 @@ pub enum DeviceError {
     /// The range, this many pages, does not fit what is left of the device
     /// area.
     NoRoom(u64),
+    /// Another plan advanced the device area after this plan was made.
+    StalePlan,
     /// The record of the kernel's table frames is full, this many runs,
     /// and the frame for a table joins none of them.
     TablesFull(u64),
@@ -686,6 +708,10 @@ pub fn device_reason(error: DeviceError) -> (&'static str, Option<Value>) {
         DeviceError::RecordFull(ranges) => (
             "the record of device mappings is full, ranges:",
             Some(Count(ranges)),
+        ),
+        DeviceError::StalePlan => (
+            "the device area has advanced since the mapping was planned",
+            None,
         ),
         DeviceError::NoRoom(pages) => (
             "the range does not fit what is left of the device area, pages:",
@@ -824,12 +850,13 @@ fn record_error<const N: usize>(refusal: Refusal, first: u64) -> DeviceError {
 /// Hands `planned`'s addresses out of `area` for good and records its
 /// physical pages as mapped, whether or not the mapping then succeeds, so
 /// a page mapped before a failure is never handed out or mapped again.
-/// Refuses, changing nothing, a plan that no longer fits `area`: one made
-/// before another was committed, whose addresses were handed out since
-/// ([`DeviceError::NoRoom`]) or whose pages were recorded since (as
-/// [`plan`] refuses them).
+/// Refuses a stale starting address before checking the remaining room or
+/// the physical range. A refusal leaves both the cursor and record unchanged.
 pub fn commit(area: &mut DeviceArea, planned: &Planned) -> Result<(), DeviceError> {
-    if planned.virtual_start != area.next || planned.length > DEVICE_END - area.next {
+    if planned.virtual_start != area.next {
+        return Err(DeviceError::StalePlan);
+    }
+    if planned.length > DEVICE_END - area.next {
         return Err(DeviceError::NoRoom(planned.length / PAGE_SIZE));
     }
     let end = planned
@@ -1278,6 +1305,23 @@ mod tests {
     }
 
     #[test]
+    fn plan_accessors_preserve_the_validated_range() {
+        let mut area = DeviceArea::new();
+        let first = plan_of(&area, 0xFEE0_0000, 0x400).unwrap();
+        assert_eq!(first.virtual_start(), DEVICE_BASE);
+        assert_eq!(first.physical_start(), 0xFEE0_0000);
+        assert_eq!(first.length(), PAGE_SIZE);
+        assert_eq!(first.address(), DEVICE_BASE);
+        commit(&mut area, &first).unwrap();
+
+        let across = plan_of(&area, 0xFEC0_0FF0, 0x20).unwrap();
+        assert_eq!(across.virtual_start(), DEVICE_BASE + PAGE_SIZE);
+        assert_eq!(across.physical_start(), 0xFEC0_0000);
+        assert_eq!(across.length(), 2 * PAGE_SIZE);
+        assert_eq!(across.address(), DEVICE_BASE + PAGE_SIZE + 0xFF0);
+    }
+
+    #[test]
     fn an_empty_wrapping_or_too_high_range_is_refused() {
         let area = DeviceArea::new();
         assert_eq!(
@@ -1507,11 +1551,20 @@ mod tests {
         let first = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
         let same = plan_of(&area, 0xFEE0_0000, 4096).unwrap();
         let other = plan_of(&area, 0xFEC0_0000, 4096).unwrap();
+        let whole = plan_of(&area, 1 << 40, TOP_SPAN).unwrap();
         commit(&mut area, &first).unwrap();
         // `DeviceArea` is not `Clone`: what it holds, copied by field.
         let recorded = (area.next, area.mapped.clone());
-        // Its addresses were handed out since.
-        assert_eq!(commit(&mut area, &other), Err(DeviceError::NoRoom(1)));
+        // Both starts are stale, even though the smaller plan still fits.
+        for stale in [&other, &whole] {
+            let error = commit(&mut area, stale).unwrap_err();
+            assert_eq!(error, DeviceError::StalePlan);
+            assert_eq!(
+                device_error_line(error).as_str(),
+                "BISMUTH KERNEL DEVICE ERROR: the device area has advanced since the mapping was planned"
+            );
+            assert_eq!((area.next, &area.mapped), (recorded.0, &recorded.1));
+        }
         // Its pages were recorded since, though its addresses are free.
         let moved = Planned {
             virtual_start: area.next,
@@ -1793,6 +1846,7 @@ mod tests {
             DeviceError::InMap(0),
             DeviceError::Mapped(0),
             DeviceError::RecordFull(0),
+            DeviceError::StalePlan,
             DeviceError::NoRoom(0),
             DeviceError::TablesFull(0),
             DeviceError::NoFrame,

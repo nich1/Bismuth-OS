@@ -34,6 +34,9 @@
 //!    aligns the stack down to 16 bytes, so the call pushes its return
 //!    address 8 below a 16-byte boundary as the convention requires, and
 //!    clears the direction flag, which the convention requires clear;
+//!    it captures the live flags immediately after `cld`, and if DF is
+//!    still set, poisons saved `rax` for the probe and clears DF before
+//!    Rust runs, so a missing production `cld` fails safely;
 //! 3. it calls [`interrupt`], then gives the nine registers it saved for
 //!    the call a pattern (all ones), so that a register it stopped saving
 //!    comes back wrong to the self-test below whatever the call left in it;
@@ -62,12 +65,13 @@
 //! stack, and is reported with the handler's `RIP`.
 //!
 //! The self-test, [`check_return_path`], loads every general register but
-//! `rsp` with a known value and sets every arithmetic flag, raises `int
+//! `rsp` with a known value and sets DF and every arithmetic flag, raises `int
 //! 255`, and requires all of them and the stack pointer back as they were,
 //! the spurious count one higher and no end of interrupt sent; the kernel
 //! runs it before interrupts are first turned on. [`check_tick_return`]
 //! does the same across a real tick, with `hlt`, once the ticks are
-//! counted.
+//! counted. Both set DF only inside assembly, capture the returned flags
+//! before clearing DF, and leave it clear on return to Rust.
 //!
 //! The block is in AT&T syntax, where `$` marks a number to push, so the
 //! loop's counter cannot be mistaken for a memory operand.
@@ -88,7 +92,9 @@ pub const VECTORS: usize = 256;
 // call may change, calls `interrupt` with the stack aligned and the
 // direction flag clear, restores them all and the stack pointer, drops the
 // one word its stub pushed and returns with `iretq`, so the code
-// interrupted goes on with every register and flag as it was.
+// interrupted goes on with every register and flag as it was. If the live
+// DF check fails, saved rax is deliberately poisoned for the self-test,
+// but the fallback cld still satisfies the Rust entry contract.
 global_asm!(
     ".pushsection .rodata.bismuth_returning_stubs, \"a\"",
     ".balign 8",
@@ -119,6 +125,17 @@ global_asm!(
     "movq %rsp, %rbp",
     "andq $-16, %rsp",
     "cld",
+    // Observe the production `cld` before any Rust runs. With ten saved
+    // registers, `rbp` points at saved rbp and saved rax is nine words up.
+    // Poison that register on failure so either probe rejects the return;
+    // the fallback `cld` keeps even that broken path safe to call Rust.
+    "pushfq",
+    "popq %rax",
+    "testq ${direction}, %rax",
+    "jz 2f",
+    "movq $-1, 72(%rbp)",
+    "cld",
+    "2:",
     "call {interrupt}",
     // Every register the path saved, but `rbp`, which holds the stack
     // pointer, given a pattern before it is restored: a safeguard, so that
@@ -150,6 +167,7 @@ global_asm!(
     timer = const TIMER_VECTOR,
     spurious = const SPURIOUS_VECTOR,
     interrupt = sym interrupt,
+    direction = const DIRECTION_FLAG,
     options(att_syntax),
 );
 
@@ -296,23 +314,28 @@ fn end_of_interrupt() {
 /// carry (4), zero (6), sign (7) and overflow (11) (SDM vol. 1, "EFLAGS
 /// Register").
 const ARITHMETIC_FLAGS: u64 = 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11;
+/// Direction flag, bit 10 (SDM vol. 1, "EFLAGS Register"). System V
+/// AMD64 psABI section 3.2.1 requires it clear at function entry and return.
+const DIRECTION_FLAG: u64 = 1 << 10;
+const RETURN_FLAGS: u64 = ARITHMETIC_FLAGS | DIRECTION_FLAG;
 
 /// How many words a probe sends and gets back: the sixteen general
 /// registers but `rsp`, in the order `rax`, `rbx`, `rcx`, `rdx`, `rsi`,
 /// `rdi`, `rbp`, `r8` to `r15`; then `RFLAGS` (sent as all its arithmetic
-/// flags set); then the stack pointer.
+/// flags and DF set); then the stack pointer.
 const PROBE_WORDS: usize = 17;
 /// Where `RFLAGS` and the stack pointer are among them.
 const PROBE_FLAGS: usize = 15;
 const PROBE_STACK: usize = 16;
 
 /// Loads every general register but `rsp` with a known value from the
-/// words at `rdi` and sets every arithmetic flag, records the stack
+/// words at `rdi` and sets DF and every arithmetic flag, records the stack
 /// pointer in the words' last slot, runs `$fire`, then stores every
 /// register, `RFLAGS` and the stack pointer as they came back into the
 /// words at `rsi`. `rbx` and `rbp` cannot be operands, so the block saves
 /// and restores them itself, on the stack, with the pointer for the words
-/// back; every other register is declared changed.
+/// back; every other register is declared changed. The returned flags are
+/// captured before `cld`, so DF restoration is tested while Rust sees DF clear.
 macro_rules! probe {
     ($fire:literal, $sent:expr, $back:expr) => {
         asm!(
@@ -340,6 +363,7 @@ macro_rules! probe {
             "mov rdi, [rdi + 40]",
             $fire,
             "pushfq",
+            "cld",
             "push rdi",
             "mov rdi, [rsp + 16]",
             "mov [rdi], rax",
@@ -364,7 +388,7 @@ macro_rules! probe {
             "add rsp, 8",
             "pop rbp",
             "pop rbx",
-            flags = const ARITHMETIC_FLAGS,
+            flags = const RETURN_FLAGS,
             inout("rdi") $sent => _,
             inout("rsi") $back => _,
             out("rax") _,
@@ -393,7 +417,7 @@ enum Fire {
 }
 
 /// Fires `fire` with a known value in every general register and every
-/// arithmetic flag set, and says whether all of them and the stack pointer
+/// arithmetic flag and DF set, and says whether all of them and the stack pointer
 /// came back as they were.
 fn registers_survive(fire: Fire) -> bool {
     let mut sent: [u64; PROBE_WORDS] =
@@ -407,7 +431,11 @@ fn registers_survive(fire: Fire) -> bool {
     // spurious interrupt's gate and `hlt` lets the next interrupt in; both
     // lead to the returning path, which saves and restores what it or its
     // call may change and comes back here with `iretq`, flags as they
-    // were. Not `nostack`: the block pushes, the processor pushes its frame
+    // were (SDM vol. 3A sections 7.12.1 and 7.12.1.3). DF is set only
+    // within assembly; the returning path checks and clears it before its
+    // Rust call. This block captures the restored flags, then clears DF
+    // before leaving assembly, as System V AMD64 psABI section 3.2.1
+    // requires. Not `nostack`: the block pushes, the processor pushes its frame
     // below the stack pointer, and the path pushes more.
     unsafe {
         match fire {
@@ -416,13 +444,13 @@ fn registers_survive(fire: Fire) -> bool {
         }
     }
     let registers = back[..PROBE_FLAGS] == sent[..PROBE_FLAGS];
-    let flags = back[PROBE_FLAGS] & ARITHMETIC_FLAGS == ARITHMETIC_FLAGS;
+    let flags = back[PROBE_FLAGS] & RETURN_FLAGS == RETURN_FLAGS;
     let stack = back[PROBE_STACK] == sent[PROBE_STACK];
     registers && flags && stack
 }
 
 /// Raises `int 255` with a known value in every general register and
-/// every arithmetic flag set, and says whether it came back with the
+/// every arithmetic flag and DF set, and says whether it came back with the
 /// spurious count one higher, every register, the stack pointer and the
 /// flags as they were, and no end of interrupt sent (the controller sets no
 /// in-service bit for a spurious interrupt, so one would end another
@@ -438,7 +466,7 @@ pub fn check_return_path() -> bool {
 }
 
 /// Waits with `hlt` for the next interrupt with a known value in every
-/// general register and every arithmetic flag set, and says whether a tick
+/// general register and every arithmetic flag and DF set, and says whether a tick
 /// came and the code it interrupted got every register, the stack pointer
 /// and the flags back. Call it only with interrupts on and the periodic
 /// timer running: with no interrupt to come, it never returns.
