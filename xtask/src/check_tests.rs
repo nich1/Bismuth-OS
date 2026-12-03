@@ -647,6 +647,13 @@ fn a_passing_scenario_shows_the_lines_the_boot_printed() {
     );
 }
 
+// The test executable is a file, so this path cannot name a program.
+fn missing_qemu_path() -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .join("missing QEMU with spaces")
+}
+
 /// Re-executed alone: check changes the panic hook and exits the process.
 #[test]
 #[ignore = "subprocess helper for check's environment forwarding"]
@@ -655,6 +662,10 @@ fn check_environment_helper() {
         std::env::var("BISMUTH_CHECK_ENV_HELPER").as_deref(),
         Ok("run")
     );
+    // Exercise discovery directly. The controlled boot step below only
+    // checks how check() handles the separate requirement variable.
+    let selected = (RULES.look_for_qemu)().expect("explicit QEMU override");
+    assert_eq!(selected.as_os_str(), missing_qemu_path().as_os_str());
     crate::CHECK_STEPS_OVERRIDE.with(|steps| {
         *steps.borrow_mut() = Some(vec![
             ("environment probe", Box::new(|| Ok(String::new()))),
@@ -704,6 +715,7 @@ fn check_forwards_the_real_qemu_environment() {
                 "--test-threads=1",
             ])
             .env("BISMUTH_CHECK_ENV_HELPER", "run")
+            .env("BISMUTH_QEMU", missing_qemu_path())
             .env_remove("BISMUTH_REQUIRE_QEMU")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
