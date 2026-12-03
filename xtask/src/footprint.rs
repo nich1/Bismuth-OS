@@ -121,6 +121,8 @@ fn continues_word(c: char) -> bool {
 
 /// Splits Rust source into tokens, dropping whitespace and comments.
 fn tokens(source: &str) -> Result<Vec<Token>> {
+    // Rust Reference, Input format: remove one initial byte order mark.
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let chars: Vec<char> = source.chars().collect();
     let at = |i: usize| chars.get(i).copied();
     let mut out = Vec::new();
@@ -523,6 +525,22 @@ mod tests {
                 "{name:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_one_initial_byte_order_mark_is_removed() {
+        for prefix in ["", "\u{feff}"] {
+            assert_eq!(counts(&format!("{prefix}unsafe fn witness() {{}}")), (0, 1));
+        }
+        // Scanner controls, not valid Rust separators. A second or later
+        // mark stays part of the scanner's approximate word.
+        for prefix in ["\u{feff}\u{feff}", " \u{feff}"] {
+            assert_eq!(
+                tokens(&format!("{prefix}unsafe")).unwrap(),
+                [Token::Ident("\u{feff}unsafe".into())]
+            );
+        }
+        assert_eq!(counts("let s = \"\u{feff}unsafe fn hidden() {}\";"), (0, 0));
     }
 
     #[test]
