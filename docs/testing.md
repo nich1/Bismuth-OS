@@ -55,6 +55,10 @@ interrupt hardware its ACPI tables describe, what its interrupt
 controllers read back, and its timer's rate within a tolerance chosen
 from measured runs.
 
+The `top-page` scenario puts one byte of zero-filled memory on the last
+page of the address range. The ELF reader accepts the file, then the
+placement check refuses the last segment for using that page.
+
 There are fifty-three scenarios: the forty-one rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
