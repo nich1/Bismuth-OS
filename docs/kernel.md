@@ -3210,9 +3210,15 @@ seven reads (block 0, block 1, the backup's header and its array). The
 kernel never writes the disk. `nvme-no-table` gives a blank 1 MiB, read
 only as well: `none: block 0 is blank`, one read.
 
+The `nvme-4k` boot gives the same controller a read-only disk rebuilt
+from `gpt/tests/data/sfdisk-4096.bin`. The independent `sfdisk` dump in
+`gpt/tests/data/sfdisk.md` gives the expected disk ID and both partitions.
+Each Read takes one 4096-byte block. Block zero, two headers and four
+blocks per entry array still take eleven reads.
+
 **What the boot test holds them to.** Exactly where the kernel or the
-image decides: the blocks (2048 of 512 bytes, the image's size and the
-`logical_block_size=512` the test gives on QEMU's command line), the
+image decides: the blocks (2048 of 512 bytes, or 256 of 4096 bytes on
+`nvme-4k`, which sets both logical and physical block sizes), the
 queues' entries (the kernel's, from CAP, which the controller's line
 already holds), the table and its partitions (the image's), the reads,
 the frames kept and the state left, and the frames in use. To a range

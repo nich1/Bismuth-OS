@@ -243,6 +243,21 @@ pub fn shown(name: &str) -> String {
         .collect()
 }
 
+/// Rebuild the independent 1 MiB sfdisk image on 4 KiB blocks. The
+/// checked-in records are byte offset, length and data, with zeroes in
+/// the gaps (see `gpt/tests/data/sfdisk.md`).
+pub fn sfdisk_4k() -> Vec<u8> {
+    let mut disk = vec![0; 1 << 20];
+    let mut records = include_bytes!("../../gpt/tests/data/sfdisk-4096.bin").as_slice();
+    while !records.is_empty() {
+        let offset = u64::from_le_bytes(records[..8].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(records[8..12].try_into().unwrap()) as usize;
+        disk[offset..offset + length].copy_from_slice(&records[12..12 + length]);
+        records = &records[12 + length..];
+    }
+    disk
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

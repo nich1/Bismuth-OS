@@ -3217,8 +3217,9 @@ fn stale_frames_scenario(stale: &[u8]) -> Result<Scenario> {
 /// bit of its primary header's checksum turned over, whose table the
 /// kernel reads from the backup, saying the primary's header checksum is
 /// wrong; and `nvme-no-table`, a blank 1 MiB, whose block 0 the kernel
-/// finds blank and goes on. Each has the same lines but for the table's.
-fn table_scenarios(kernel: &[u8]) -> Result<(Scenario, Scenario)> {
+/// finds blank and goes on. The third disk is the independent sfdisk
+/// image, with 256 blocks of 4096 bytes and two partitions.
+fn table_scenarios(kernel: &[u8]) -> Result<[Scenario; 3]> {
     let with_disk = |name: &'static str, contents: fn() -> Vec<u8>, table| -> Result<Scenario> {
         let mut scenario = pci_scenarios(kernel)?.remove(0);
         scenario.name = name;
@@ -3242,14 +3243,44 @@ fn table_scenarios(kernel: &[u8]) -> Result<(Scenario, Scenario)> {
             .splice(first..=last, lines[2..].iter().cloned());
         Ok(scenario)
     };
-    Ok((
+    // Keep the queue and final state lines of the sound 512-byte disk.
+    // The geometry and partition lines come from the sfdisk dump.
+    let mut large = with_disk("nvme-4k", gpt_image::sfdisk_4k, Table::Primary)?;
+    for device in &mut large.devices {
+        if device.starts_with("nvme,") {
+            *device = device.replace(
+                "logical_block_size=512",
+                "logical_block_size=4096,physical_block_size=4096",
+            );
+        }
+    }
+    let namespace = line_starting(&large, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    large.lines[namespace] = "BISMUTH KERNEL NVME NAMESPACE 0000:00:05.0 id=[1..=4294967293] \
+        blocks=256 capacity=[1..=256] block=4096"
+        .to_string();
+    let first = line_starting(&large, "BISMUTH KERNEL GPT ")?;
+    let left = line_starting(&large, "BISMUTH KERNEL NVME LEFT ")?;
+    large.lines.splice(
+        first..left,
+        [
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective \
+         disk=6C2E4F8B-AD30-4F72-9B1C-2D3E4F506172 entries=128 used=2 primary=ok backup=ok",
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=0 \
+         type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B first=6 last=69 name=\"EFI system\"",
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=1 \
+         type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 first=70 last=219 name=\"Bismuth data\"",
+        ]
+        .map(str::to_string),
+    );
+    Ok([
         with_disk(
             "nvme-gpt-backup",
             gpt_image::image_with_bad_primary,
             Table::Backup,
         )?,
         with_disk("nvme-no-table", || vec![0u8; 1 << 20], Table::Blank)?,
-    ))
+        large,
+    ])
 }
 
 /// The kernel file built with its `frames-no-room` feature, `cut`, which
@@ -3426,8 +3457,7 @@ fn boot_scenarios(update: bool) -> Result<()> {
     all.push(hpet_refused_scenario(&kernel, damaged_hpet)?);
     all.push(no_clock_scenario(&kernel)?);
     all.extend(pci_scenarios(&kernel)?);
-    let (backup, blank) = table_scenarios(&kernel)?;
-    all.extend([backup, blank]);
+    all.extend(table_scenarios(&kernel)?);
     all.push(no_display_scenario(&kernel)?);
     all.push(ramfb_scenario(&kernel)?);
     let waiting = build_kernel(&["qemu-exit", "wait-at-end"])?;
@@ -7116,6 +7146,51 @@ mod tests {
         assert_eq!(stale.exit_code, devices.exit_code);
     }
     #[test]
+    fn nvme_4k_boot_uses_the_independent_sfdisk_layout() {
+        let kernel = two_segment_kernel();
+        let case = super::table_scenarios(&kernel)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.name == "nvme-4k")
+            .expect("4 KiB boot");
+        assert_eq!(case.exit_code, KERNEL_SUCCESS_EXIT);
+        assert_eq!(
+            case.image.as_deref(),
+            Some("target/boot-scenarios/nvme-4k.img")
+        );
+        assert!(
+            case.devices.contains(
+                &"if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-4k.img"
+                    .to_string()
+            )
+        );
+        assert!(case.devices.contains(&"nvme,serial=bismuth0,mdts=7,logical_block_size=4096,physical_block_size=4096,drive=nv0,addr=0x5".to_string()));
+        let disk = (case.contents.unwrap())();
+        assert_eq!(disk.len(), 1 << 20);
+        // CRC-32 of the independently reconstructed raw image.
+        assert_eq!(bismuth_gpt::crc32(&disk), 0x2E5DBA4A);
+        assert_eq!(&disk[4096..4104], b"EFI PART");
+        assert_eq!(&disk[255 * 4096..255 * 4096 + 8], b"EFI PART");
+        let at = super::line_starting(&case, "BISMUTH KERNEL NVME NAMESPACE ").unwrap();
+        let lines = &case.lines[at..at + 6];
+        assert!(lines[0].ends_with(" blocks=256 capacity=[1..=256] block=4096"));
+        assert!(lines[1].starts_with("BISMUTH KERNEL NVME IO "));
+        assert_eq!(
+            lines[2],
+            "BISMUTH KERNEL GPT 0000:00:05.0 copy=primary mbr=protective disk=6C2E4F8B-AD30-4F72-9B1C-2D3E4F506172 entries=128 used=2 primary=ok backup=ok"
+        );
+        assert_eq!(
+            lines[3],
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=0 type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B first=6 last=69 name=\"EFI system\""
+        );
+        assert_eq!(
+            lines[4],
+            "BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=1 type=0FC63DAF-8483-4772-8E79-3D69D8477DE4 first=70 last=219 name=\"Bismuth data\""
+        );
+        assert!(lines[5].contains(" reads=11 kept=6;"));
+    }
+
+    #[test]
     fn the_nvme_scenarios_read_a_partition_table_from_the_image_written() {
         let kernel = two_segment_kernel();
         let devices = pci_scenarios(&kernel).expect("scenarios").remove(0);
@@ -7154,7 +7229,7 @@ mod tests {
         ));
         // The backup used when the primary header's checksum is wrong, and
         // a blank disk.
-        let (backup, blank) = super::table_scenarios(&kernel).expect("scenarios");
+        let [backup, blank, _] = super::table_scenarios(&kernel).expect("scenarios");
         assert_eq!(backup.name, "nvme-gpt-backup");
         assert_eq!(
             (backup.contents.expect("contents"))(),
