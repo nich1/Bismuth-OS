@@ -3087,18 +3087,19 @@ fn pci_scenario(
 
 /// The scenarios that add devices to the machine, checked against what
 /// QEMU's monitor lists for it (`info pci`): an NVMe controller (class 01,
-/// subclass 08, interface 02) over an empty 1 MiB image the test makes, and
+/// subclass 08, interface 02) over a 1 MiB GPT image the test makes, and
 /// a USB controller, xHCI (0c, 03, 30), at the slots `pci/tests/data/qemu-q35.md`
 /// used, both on bus 0; and a PCI Express root port in slot 2 with a PCI
 /// Express to PCI bridge behind it and the USB controller behind that, so
 /// the walk follows a bridge and a bridge behind it, to buses 1 and 2. Bus
 /// 0's MiB fits in the device area's first last-level table; bus 1's
 /// crosses into a second, which bus 2's shares, so the three buses take one
-/// frame. Last, a second host bridge (QEMU's `pxb-pcie`, `1b36:000b`, in
+/// frame. Then a second host bridge (QEMU's `pxb-pcie`, `1b36:000b`, in
 /// slot 9) rooting bus 0x80, with a PCI Express root port there to bus
 /// 0x81 and an NVMe controller behind it, as QEMU's monitor lists them: the
 /// kernel cannot find root buses yet, so it names that host bridge on a
-/// line of its own and walks neither bus. As everywhere, the address
+/// line of its own and walks neither bus. Last, two sibling root ports
+/// with NVMe on the first bus and USB on the second. The address
 /// registers' addresses are any.
 fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     let image = format!("{SCENARIO_DISKS}/pci-devices.img");
@@ -3186,7 +3187,55 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         0,
     )?;
     host.image = Some(host_image);
-    Ok(vec![devices, bridge, host])
+    Ok(vec![devices, bridge, host, nvme_middle_bus(kernel)?])
+}
+
+/// Walk the USB controller on bus two last. The driver must still reach
+/// NVMe through its own mapping on bus one, not the first or last bus.
+fn nvme_middle_bus(kernel: &[u8]) -> Result<Scenario> {
+    let image = format!("{SCENARIO_DISKS}/nvme-middle-bus.img");
+    let drive = format!("if=none,id=nv0,format=raw,readonly=on,file={image}");
+    let mut run = pci_scenario(
+        "nvme-middle-bus",
+        kernel,
+        &[
+            "-device",
+            "pcie-root-port,id=rp1,chassis=1,addr=0x2",
+            "-device",
+            "pcie-root-port,id=rp2,chassis=2,addr=0x3",
+            "-drive",
+            &drive,
+            "-device",
+            "nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,bus=rp1,addr=0x0",
+            "-device",
+            "qemu-xhci,bus=rp2,addr=0x0",
+        ],
+        &[
+            DEFAULT_FUNCTIONS[0],
+            DEFAULT_FUNCTIONS[1],
+            "0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 \
+             secondary=01 subordinate=01 bar0=m32:[hex]",
+            "0000:00:03.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 \
+             secondary=02 subordinate=02 bar0=m32:[hex]",
+            DEFAULT_FUNCTIONS[2],
+            DEFAULT_FUNCTIONS[3],
+            DEFAULT_FUNCTIONS[4],
+            "0000:01:00.0 vendor=0x1b36 device=0x0010 class=0x010802 header=0x00 bar0=m64:[hex]",
+            "0000:02:00.0 vendor=0x1b36 device=0x000d class=0x0c0330 header=0x00 bar0=m64:[hex]",
+        ],
+        3,
+        1,
+    )?;
+    with_nvme(&mut run, true, 3, 1)?;
+    // Keep the root-bus boot's register, queue and GPT expectations.
+    for line in &mut run.lines {
+        if line.starts_with("BISMUTH KERNEL NVME ") || line.starts_with("BISMUTH KERNEL GPT ") {
+            *line = line.replace("0000:00:05.0", "0000:01:00.0");
+        }
+    }
+    run.image = Some(image);
+    run.contents = Some(gpt_image::image);
+    Ok(run)
 }
 
 /// The ordinary PCI disk boot, with stale completion entries written to
@@ -3537,10 +3586,16 @@ fn boot_scenarios(update: bool) -> Result<()> {
         )?;
         if matches!(
             scenario.name,
-            "nvme-file-error" | "nvme-file-bad-primary" | "nvme-file-bad-backup"
+            "nvme-file-error"
+                | "nvme-file-bad-primary"
+                | "nvme-file-bad-backup"
+                | "nvme-middle-bus"
         ) {
-            let path = scenario.image.as_ref().ok_or("missing error test disk")?;
-            let original = scenario.contents.ok_or("missing error test contents")?();
+            let path = scenario
+                .image
+                .as_ref()
+                .ok_or("missing read-only test disk")?;
+            let original = scenario.contents.ok_or("missing read-only test contents")?();
             if fs::read(root().join(path)).map_err(|e| format!("could not check {path}: {e}"))?
                 != original
             {
@@ -6489,12 +6544,79 @@ mod tests {
     }
 
     #[test]
+    fn pci_middle_bus_keeps_the_nvme_address_after_walking_usb() {
+        let cases = pci_scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|case| case.name == "nvme-middle-bus")
+            .expect("missing middle bus boot");
+        assert_eq!(
+            run.devices,
+            [
+                "-device",
+                "pcie-root-port,id=rp1,chassis=1,addr=0x2",
+                "-device",
+                "pcie-root-port,id=rp2,chassis=2,addr=0x3",
+                "-drive",
+                "if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-middle-bus.img",
+                "-device",
+                "nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,bus=rp1,addr=0x0",
+                "-device",
+                "qemu-xhci,bus=rp2,addr=0x0"
+            ]
+        );
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-middle-bus.img")
+        );
+        assert_eq!(run.contents.unwrap()(), crate::gpt_image::image());
+        // Only the two ports replace the root-bus control's endpoints.
+        assert_eq!(run.lines[24..26], cases[0].lines[24..26]);
+        assert_eq!(run.lines[28..31], cases[0].lines[28..31]);
+        assert!(run.lines[26].contains(" 0000:00:02.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=01 subordinate=01 "));
+        assert!(run.lines[27].contains(" 0000:00:03.0 vendor=0x1b36 device=0x000c class=0x060400 header=0x01 secondary=02 subordinate=02 "));
+        assert!(
+            run.lines[31].contains(" 0000:01:00.0 vendor=0x1b36 device=0x0010 class=0x010802 ")
+        );
+        assert!(
+            run.lines[32].contains(" 0000:02:00.0 vendor=0x1b36 device=0x000d class=0x0c0330 ")
+        );
+        assert_eq!(
+            run.lines[33],
+            "BISMUTH KERNEL PCI WALK entries=1 buses=3 functions=9 skipped=0 hosts=0 frames=1 in-use=[=inuse+5] stack=[1..=32768]"
+        );
+        // The same storage evidence as the root-bus control, with the
+        // controller on bus one and one extra table frame throughout.
+        for (line, ordinary) in run.lines[34..45].iter().zip(&cases[0].lines[32..43]) {
+            assert!(line.contains(" 0000:01:00.0 "));
+            assert_eq!(
+                *line,
+                ordinary
+                    .replace("0000:00:05.0", "0000:01:00.0")
+                    .replace("inuse+4]", "inuse+5]")
+                    .replace("inuse+7]", "inuse+8]")
+                    .replace("inuse+10]", "inuse+11]")
+            );
+        }
+        assert!(run.lines[44].contains(" reads=11 kept=6;"));
+        assert!(run.lines[45].contains("at=0xffff808000307000 frames=2 in-use=[=inuse+13]"));
+    }
+
+    #[test]
     fn the_pci_scenarios_add_their_devices_and_expect_their_functions() {
         let kernel = two_segment_kernel();
         let normal = &scenarios(&kernel).expect("scenarios")[0];
         let all = pci_scenarios(&kernel).expect("scenarios");
         let names: Vec<_> = all.iter().map(|s| s.name).collect();
-        assert_eq!(names, ["pci-devices", "pci-bridge", "pci-host-bridge"]);
+        assert_eq!(
+            names,
+            [
+                "pci-devices",
+                "pci-bridge",
+                "pci-host-bridge",
+                "nvme-middle-bus"
+            ]
+        );
         let (devices, bridge, host) = (&all[0], &all[1], &all[2]);
         assert_eq!(
             devices.devices,
