@@ -693,6 +693,29 @@ the actual rule bodies, command-line command selection, or the external
 programs those steps would start. The initial probe cannot prevent a fault
 that bypasses the replacement selectively after the probe.
 
+A separate host test calls `check_snapshot()` itself. Each call takes a
+report result and a private file path from that test thread. It checks
+matching reports with different line endings, the stored and current
+values in a mismatch, a missing file and a failed measurement. It uses
+the real file reader and comparison. Only the full check builds the image
+and compares its measured report with the repository snapshot.
+
+The kernel file rule also has a host test. It calls `check_kernel()` with
+two private paths supplied once per call on the test thread. The real
+reader and page comparison accept the distinct full and lean fixtures.
+Changing a loaded byte in the still-valid full file must report different
+pages. Removing the full file must name its path in the read error.
+This test exercises neither the build nor the choice of production paths.
+
+A host test of `check_reproducible()` supplies private source and copy
+folders and a stand-in for the two kernel builds. The rule copies a
+source marker, reads the three outputs from each folder, compares their
+bytes and removes the copy. The test checks the ordered summary for equal
+files, a one-byte change without a size change in each output separately,
+a failed second build and a missing file in the copy. It requires cleanup
+in every case. Only the real builds check compiler reproducibility and
+the remapping of build paths.
+
 A separate bounded subprocess calls actual `check()` with a passing step
 then a named panicking step. The latter registers a waiting `git hash-object
 --stdin` child in actual `CHILDREN` and observes that exact process ID (PID) still live.
