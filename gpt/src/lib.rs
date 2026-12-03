@@ -1114,10 +1114,9 @@ enum Stage {
 /// array is enough, and after [`Outcome::Found`] it holds the used copy's
 /// entries.
 ///
-/// At most eight runs are asked for before [`Step::Done`]: block 0, block
-/// 1, the header where the primary says and its array, the header in the
-/// last block and its array, the primary's array, and the last block's
-/// array again.
+/// At most eight runs are asked for before [`Step::Done`]: block 0, the
+/// primary header and array, at most two backup headers and their arrays,
+/// and one reread of a backup array.
 #[derive(Debug, Clone, Copy)]
 pub struct Reader {
     disk: Disk,
@@ -1224,7 +1223,7 @@ impl Reader {
             Stage::BackupArrayAgain(mbr, primary, search, backup) => {
                 match check_entries(&backup, data) {
                     Ok(()) => found_backup(mbr, backup, Err(primary), search),
-                    Err(again) => damaged(mbr, primary, again, search),
+                    Err(again) => self.unusable(mbr, Err(primary), search, again),
                 }
             }
             Stage::Done(_) => return Err(Error::Finished),

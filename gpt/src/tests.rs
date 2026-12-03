@@ -1421,6 +1421,96 @@ fn grown_with_a_copy_at_the_end() -> Image {
     image
 }
 
+/// The primary's first partition is reversed, and the backup array at
+/// 2015 changes between its successful check and its required reread.
+fn changed_backup_reread(image: &mut Image) -> Reader {
+    put_u64(&mut image.bytes, 2 * 512 + 40, 0);
+    let crc = crc32(&image.bytes[2 * 512..34 * 512]);
+    put_u32(image.block_mut(1), 88, crc);
+    seal(image.block_mut(1));
+
+    let mut reader = Reader::new(image.disk(), 16384);
+    for blocks in runs(&[(0, 1), (1, 1), (2047, 1), (2015, 32), (2, 32)]) {
+        assert_eq!(reader.step(), Step::Read(blocks));
+        let start = blocks.first as usize * 512;
+        let len = blocks.count as usize * 512;
+        reader.give(&image.bytes[start..start + len]).unwrap();
+    }
+    assert_eq!(
+        reader.step(),
+        Step::Read(Blocks {
+            first: 2015,
+            count: 32
+        })
+    );
+    image.bytes[2015 * 512 + 40] ^= 1;
+    reader.give(&image.bytes[2015 * 512..2047 * 512]).unwrap();
+    reader
+}
+
+#[test]
+fn tries_the_last_block_when_an_interior_backup_changes_on_reread() {
+    let mut image = grown_with_a_copy_at_the_end();
+    let mut reader = changed_backup_reread(&mut image);
+    assert_eq!(
+        reader.step(),
+        Step::Read(Blocks {
+            first: 4095,
+            count: 1
+        })
+    );
+
+    // The same first six reads, followed by a missing final header.
+    let mbr = read_mbr(&image.bytes[..512]).unwrap();
+    let alternate = Some((2047, Error::EntryChecksum));
+    let mut missing = reader;
+    assert_eq!(
+        missing.give(&[0; 512]).unwrap(),
+        Step::Done(Outcome::Damaged {
+            mbr,
+            primary: Error::Reversed(0),
+            backup: Error::Signature,
+            backup_lba: 4095,
+            alternate,
+        })
+    );
+
+    assert_eq!(
+        reader.give(&image.bytes[4095 * 512..]).unwrap(),
+        Step::Read(Blocks {
+            first: 4063,
+            count: 32
+        })
+    );
+    let buffer = &image.bytes[4063 * 512..4095 * 512];
+    let Step::Done(Outcome::Found(table)) = reader.give(buffer).unwrap() else {
+        panic!("the valid final backup was not used");
+    };
+    assert_eq!(table.copy, TableCopy::Backup);
+    assert_eq!(table.header.my_lba(), 4095);
+    assert_eq!(table.backup_lba, 4095);
+    assert_eq!(table.primary, Err(Error::Reversed(0)));
+    assert_eq!(table.backup, Ok(()));
+    assert_eq!(table.alternate, alternate);
+    assert_eq!(names(&table, buffer), ["boot", "data", "more"]);
+}
+
+#[test]
+fn stops_when_the_changed_backup_is_already_at_the_last_block() {
+    let mut image = Image::new(512, 2048, 128, &three());
+    let mbr = read_mbr(&image.bytes[..512]).unwrap();
+    assert_eq!(
+        changed_backup_reread(&mut image).step(),
+        Step::Done(Outcome::Damaged {
+            mbr,
+            primary: Error::Reversed(0),
+            backup: Error::EntryChecksum,
+            backup_lba: 2047,
+            alternate: None,
+        })
+    );
+}
+
 /// The copy where the primary says (2047) can be damaged in its header or
 /// its array; for each, what is read and reported when the copy in the
 /// last block (4095) is sound or not, and the primary's array is sound or
