@@ -3406,9 +3406,9 @@ the listed file's allocation.
 On `nvme-file` the kernel prints the listing before the file contents.
 
 ```text
-BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=19
-BISMUTH KERNEL DIRECTORY partition=1 name=EXTRA.BIN bytes=7
-BISMUTH KERNEL DIRECTORY partition=1 files=2
+BISMUTH KERNEL DIR HELLO.TXT bytes=19
+BISMUTH KERNEL DIR EXTRA.BIN bytes=7
+BISMUTH KERNEL DIR partition=1 files=2
 ```
 
 The empty root gives just the count line with `files=0`. A damaged GPT

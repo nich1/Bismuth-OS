@@ -83,7 +83,7 @@ fn damaged_header(lba: u64) -> Vec<u8> {
 }
 
 pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
-    let two = &["name=HELLO.TXT bytes=19", "name=EXTRA.BIN bytes=7"];
+    let two = &["HELLO.TXT bytes=19", "EXTRA.BIN bytes=7"];
     let case = |name: &'static str,
                 contents: fn() -> Vec<u8>,
                 directory: Option<&[&str]>,
@@ -128,10 +128,10 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
         if let Some(entries) = directory {
             let mut listing = entries
                 .iter()
-                .map(|entry| format!("BISMUTH KERNEL DIRECTORY partition=1 {entry}"))
+                .map(|entry| format!("BISMUTH KERNEL DIR {entry}"))
                 .collect::<Vec<_>>();
             listing.push(format!(
-                "BISMUTH KERNEL DIRECTORY partition=1 files={}",
+                "BISMUTH KERNEL DIR partition=1 files={}",
                 entries.len()
             ));
             run.lines.splice(left..left, listing);
@@ -167,7 +167,7 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
         case(
             "nvme-file-moved",
             || image(Some((3, 19, b"Moved on disk!"))),
-            Some(&["name=HELLO.TXT bytes=14"]),
+            Some(&["HELLO.TXT bytes=14"]),
             "partition=1 name=HELLO.TXT bytes=14 text=\"Moved on disk!\"",
             16,
         )?,

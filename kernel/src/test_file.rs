@@ -85,11 +85,6 @@ fn name_part(field: &[u8]) -> Option<&str> {
 // List metadata from the root already in memory. No file's size here
 // authorizes a read. The HELLO.TXT lookup checks its own limits below.
 fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
-    let header = || {
-        let mut line = Line::new("BISMUTH KERNEL DIRECTORY partition=");
-        line.push_decimal(index.into());
-        line
-    };
     let mut count = 0;
     for entry in root.chunks_exact(32) {
         if entry[0] == 0 {
@@ -105,8 +100,8 @@ fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
         if base.is_empty() {
             continue;
         }
-        let mut line = header();
-        line.push(" name=").push(base);
+        let mut line = Line::new("BISMUTH KERNEL DIR ");
+        line.push(base);
         if !extension.is_empty() {
             line.push(".").push(extension);
         }
@@ -115,8 +110,10 @@ fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
         emit(&line);
         count += 1;
     }
-    let mut line = header();
-    line.push(" files=").push_decimal(count);
+    let mut line = Line::new("BISMUTH KERNEL DIR partition=");
+    line.push_decimal(index.into())
+        .push(" files=")
+        .push_decimal(count);
     emit(&line);
 }
 
@@ -309,10 +306,10 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "BISMUTH KERNEL DIRECTORY partition=1 name=Z9 bytes=0",
-                "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=5",
-                "BISMUTH KERNEL DIRECTORY partition=1 name=ABCDEFGH.XYZ bytes=4294967295",
-                "BISMUTH KERNEL DIRECTORY partition=1 files=3",
+                "BISMUTH KERNEL DIR Z9 bytes=0",
+                "BISMUTH KERNEL DIR HELLO.TXT bytes=5",
+                "BISMUTH KERNEL DIR ABCDEFGH.XYZ bytes=4294967295",
+                "BISMUTH KERNEL DIR partition=1 files=3",
             ]
         );
         assert!(file.unwrap().ends_with("text=\"hello\""));
@@ -332,8 +329,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "BISMUTH KERNEL DIRECTORY partition=42 name=X-_0.A2 bytes=67305985",
-                "BISMUTH KERNEL DIRECTORY partition=42 files=1",
+                "BISMUTH KERNEL DIR X-_0.A2 bytes=67305985",
+                "BISMUTH KERNEL DIR partition=42 files=1",
             ]
         );
     }
@@ -347,8 +344,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=1",
-                "BISMUTH KERNEL DIRECTORY partition=1 files=1",
+                "BISMUTH KERNEL DIR HELLO.TXT bytes=1",
+                "BISMUTH KERNEL DIR partition=1 files=1",
             ]
         );
         disk[7][0] = 0;
@@ -357,7 +354,7 @@ mod tests {
             observe(&disk, |line| lines.push(line.as_str().to_owned())),
             (Err(Error::Missing), vec![576, 583])
         );
-        assert_eq!(lines, ["BISMUTH KERNEL DIRECTORY partition=1 files=0"]);
+        assert_eq!(lines, ["BISMUTH KERNEL DIR partition=1 files=0"]);
     }
 
     #[test]
