@@ -136,6 +136,69 @@ pub fn map(
     )
 }
 
+/// Why [`map_user_page`] refused a mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserError {
+    /// Page zero or outside the canonical lower half.
+    OutsideUser,
+    /// A page cannot be both writable and executable.
+    WritableCode,
+    /// A parent would have to grant more access than it does now.
+    RestrictedParent,
+    /// A rule shared with the supervisor mapper.
+    Mapping(Error),
+}
+
+/// Map one 4 KiB write-back page in a private, inactive address space.
+/// The caller owns the page and all lower-half tables, keeps page frames
+/// distinct from tables and other mappings, and enables NX before use.
+/// Never promote a supervisor entry or widen a parent's permissions.
+/// As with [`map`], failure can leave empty tables. Discard the unfinished
+/// root and reclaim its frames before making it visible to a program.
+pub fn map_user_page(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    page: u64,
+    physical: u64,
+    permissions: Permissions,
+) -> Result<(), UserError> {
+    if !(PAGE_SIZE..1 << 47).contains(&page) {
+        return Err(UserError::OutsideUser);
+    }
+    if permissions.write && permissions.execute {
+        return Err(UserError::WritableCode);
+    }
+    check_arguments(page, physical, PAGE_SIZE, PAGE_SIZE).map_err(UserError::Mapping)?;
+    let mut table = root;
+    for shift in [39, 30, 21] {
+        let current = *entry(memory.table(table), page, shift);
+        table = if current & PRESENT == 0 {
+            let frame = memory
+                .allocate_frame()
+                .ok_or(UserError::Mapping(Error::OutOfFrames))?;
+            *memory.table(frame) = [0; 512];
+            *entry(memory.table(table), page, shift) =
+                PRESENT | WRITABLE | USER | (frame & ADDRESS);
+            frame
+        } else if current & PAGE_SIZE_BIT != 0 {
+            return Err(UserError::Mapping(Error::LargePage(page)));
+        } else if current & USER == 0
+            || (permissions.write && current & WRITABLE == 0)
+            || (permissions.execute && current & NO_EXECUTE != 0)
+        {
+            return Err(UserError::RestrictedParent);
+        } else {
+            current & ADDRESS
+        };
+    }
+    let leaf = entry(memory.table(table), page, 12);
+    if *leaf & PRESENT != 0 {
+        return Err(UserError::Mapping(Error::AlreadyMapped(page)));
+    }
+    *leaf = physical | USER | leaf_flags(permissions);
+    Ok(())
+}
+
 /// How the processor may cache a 4 KiB page that [`map_with_caching`]
 /// maps, through the page entry's write-through (PWT, bit 3), cache-disable
 /// (PCD, bit 4) and PAT (bit 7) bits (SDM vol. 3A ch. 4, the table "Format
@@ -358,7 +421,31 @@ pub fn translate_caching(
     root: u64,
     address: u64,
 ) -> Option<(u64, Permissions, Option<Caching>)> {
+    walk_access(memory, root, address).map(|w| (w.physical, w.permissions, w.caching))
+}
+
+/// As [`translate`], with a final boolean giving effective user access.
+/// Every entry through the leaf must have U/S set (SDM vol. 3A ch. 4,
+/// "Access Rights"). This reports table bits, not processor controls or
+/// frame ownership.
+pub fn translate_access(
+    memory: &mut impl PhysicalMemory,
+    root: u64,
+    address: u64,
+) -> Option<(u64, Permissions, bool)> {
+    walk_access(memory, root, address).map(|w| (w.physical, w.permissions, w.user))
+}
+
+struct Walk {
+    physical: u64,
+    permissions: Permissions,
+    caching: Option<Caching>,
+    user: bool,
+}
+
+fn walk_access(memory: &mut impl PhysicalMemory, root: u64, address: u64) -> Option<Walk> {
     half(address)?;
+    let mut user = true;
     let mut permissions = Permissions {
         write: true,
         execute: true,
@@ -372,6 +459,7 @@ pub fn translate_caching(
         if current & PRESENT == 0 {
             return None;
         }
+        user &= current & USER != 0;
         permissions.write &= current & WRITABLE != 0;
         permissions.execute &= current & NO_EXECUTE == 0;
         // In a page entry, bit 7 is a caching bit, not the page size.
@@ -385,11 +473,12 @@ pub fn translate_caching(
                 bits if bits == WRITE_THROUGH | CACHE_DISABLE => Some(Caching::Uncached),
                 _ => None,
             };
-            return Some((
-                (current & ADDRESS & !in_page) | (address & in_page),
+            return Some(Walk {
+                physical: (current & ADDRESS & !in_page) | (address & in_page),
                 permissions,
                 caching,
-            ));
+                user,
+            });
         }
         table = current & ADDRESS;
     }
@@ -404,6 +493,8 @@ pub fn translate_caching(
 const PRESENT: u64 = 1 << 0;
 /// Read/write: writes are allowed (in an upper-level entry, below it).
 const WRITABLE: u64 = 1 << 1;
+/// User/supervisor: user access requires this bit at every level.
+const USER: u64 = 1 << 2;
 /// Page-level write-through (PWT): with [`CACHE_DISABLE`] and the PAT bit,
 /// picks the page's entry of the page attribute table; in an upper-level
 /// entry, how the next table is read.

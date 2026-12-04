@@ -30,6 +30,8 @@ mod mutate;
 mod screen;
 #[cfg(test)]
 mod skills;
+#[cfg(test)]
+mod user_image;
 
 // The boot stage's report text has no firmware code, so its unit tests run
 // here, on the development machine, where the boot stage itself cannot.
