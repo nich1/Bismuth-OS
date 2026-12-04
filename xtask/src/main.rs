@@ -3940,6 +3940,7 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
                 || (scenario.name == file_image::CONSOLE
                     && (line.starts_with("BISMUTH KERNEL CONSOLE ")
                         || line.starts_with("BISMUTH KERNEL FILE partition=")
+                        || line.starts_with("BISMUTH KERNEL FILE DATA ")
                         || line.starts_with("BISMUTH KERNEL FILE ERROR:")))
         };
         let listed = serial
@@ -7933,6 +7934,7 @@ mod tests {
                 b"cat EXTRA.BIN\n",
                 b"cat STALE.TXT\n",
                 b"cat HELLO.TXT\n",
+                b"cat LONG.TXT\n",
                 b"exit\n"
             ]
         );
@@ -7964,11 +7966,37 @@ mod tests {
             Some("target/boot-scenarios/nvme-file-console.img")
         );
         assert!(run.devices.windows(2).any(|p| p==["-drive","if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-file-console.img"]));
-        let ordinary = super::file_image::scenarios(&kernel).unwrap();
-        assert_eq!(run.contents.unwrap()(), ordinary[0].contents.unwrap()());
+        let disk = run.contents.unwrap()();
+        let root = &disk[583 * 512..584 * 512];
+        assert_eq!(root[32], 0xe5);
+        assert_eq!(&root[96..108], b"LONG    TXT\x20");
+        assert_eq!(&root[122..128], &[7, 0, 8, 2, 0, 0]);
+        assert_eq!(root[128], 0);
+        assert_eq!(&root[160..171], b"STALE   TXT");
+        for fat in [577 * 512, 580 * 512] {
+            assert_eq!(&disk[fat + 10..fat + 12], &[0x50, 1]);
+            assert_eq!(&disk[fat + 31..fat + 33], &[0xf0, 0xff]);
+        }
+        let mut text = disk[589 * 512..590 * 512].to_vec();
+        text.extend_from_slice(&disk[603 * 512..603 * 512 + 8]);
+        assert_eq!(
+            &text[..52],
+            b"BISMUTH KERNEL CONSOLE ready !!!! X64 Exception Type"
+        );
+        assert_eq!(&text[52..504], &[b'.'; 452]);
+        assert_eq!(&text[504..], b"Bismuth on disk!");
+        assert_ne!(&disk[590 * 512..590 * 512 + 8], &text[512..]);
+        assert_eq!(disk[603 * 512 + 8], 0xff);
+        let data = format!(
+            r#"BISMUTH KERNEL FILE DATA text="{}""#,
+            String::from_utf8(text).unwrap()
+        );
+        let quoted = format!("{data}\r\n");
+        assert!(!super::file_image::prompted(quoted.as_bytes(), 0));
+        assert!(super::firmware_exception(quoted.as_bytes()).is_none());
         let start = super::line_starting(&run, "BISMUTH KERNEL CONSOLE ").unwrap();
         let left = super::line_starting(&run, "BISMUTH KERNEL NVME LEFT ").unwrap();
-        assert!(run.lines[left].contains(" reads=25 kept=6;"));
+        assert!(run.lines[left].contains(" reads=33 kept=6;"));
         run.lines = run.lines[start..left].to_vec();
         let file =
             "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"";
@@ -7979,7 +8007,8 @@ mod tests {
             ready,
             "BISMUTH KERNEL DIR HELLO.TXT bytes=19",
             "BISMUTH KERNEL DIR EXTRA.BIN bytes=7",
-            "BISMUTH KERNEL DIR partition=1 files=2",
+            "BISMUTH KERNEL DIR LONG.TXT bytes=520",
+            "BISMUTH KERNEL DIR partition=1 files=3",
             ready,
             "BISMUTH KERNEL CONSOLE rejected",
             ready,
@@ -7988,6 +8017,9 @@ mod tests {
             missing,
             ready,
             file,
+            ready,
+            "BISMUTH KERNEL FILE partition=1 name=LONG.TXT bytes=520 fnv1a=0xc40e39ef8d53762",
+            &data,
             ready,
             "BISMUTH KERNEL CONSOLE exit",
         ]
@@ -8001,6 +8033,12 @@ mod tests {
             good.replace(missing, extra),
             good.replace("STALE.TXT", "HELLO.TXT"),
             format!("{good}\n{missing}"),
+            format!("{good}\n{data}"),
+            format!("{data}\n{good}"),
+            good.replace(&data, ""),
+            good.replace("on disk!", "not here"),
+            good.replace("disk!", "disk"),
+            good.replace("c40e39ef8d53762", "c40e39ef8d53763"),
             good.replacen(ready, "", 1),
             good.replace("bytes=7", "bytes=8"),
         ] {

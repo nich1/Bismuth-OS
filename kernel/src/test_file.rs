@@ -22,6 +22,36 @@ const FAT_SECTORS: u64 = 3;
 const ROOT: u64 = 1 + 2 * FAT_SECTORS;
 const DATA: u64 = ROOT + 1;
 const MAX_QUOTED: usize = 64;
+const MAX_FILE: usize = 1024;
+
+/// Space supplied only by the interactive console. No bytes are visible
+/// until the entire file, including the last sector, has been checked.
+pub struct Contents {
+    bytes: [u8; MAX_FILE],
+    ready: usize,
+}
+
+#[cfg_attr(not(test), cfg(feature = "nvme-test-console"))]
+impl Contents {
+    pub fn new() -> Self {
+        Self {
+            bytes: [0; MAX_FILE],
+            ready: 0,
+        }
+    }
+
+    /// A printable file has no quotes or line breaks. Send it directly to
+    /// COM1 without squeezing it into a boot line or the screen replay.
+    pub fn write(&self, mut send: impl FnMut(&str)) {
+        if self.ready != 0
+            && let Ok(text) = core::str::from_utf8(&self.bytes[..self.ready])
+        {
+            send("BISMUTH KERNEL FILE DATA text=\"");
+            send(text);
+            send("\"\n");
+        }
+    }
+}
 
 type Sector = [u8; 512];
 
@@ -179,7 +209,7 @@ fn find(root: &Sector, name: ShortName) -> Result<(u64, usize), Error> {
             || entry[11] != 0x20
             || word(entry, 20) != 0
             || !(2..2 + SECTORS - DATA).contains(&cluster)
-            || !(1..=1024).contains(&length)
+            || !(1..=MAX_FILE).contains(&length)
         {
             return Err(Error::Entry);
         }
@@ -219,11 +249,15 @@ fn fat_entry(
 /// read. Locations below are partition-relative until the call to read.
 pub fn access(
     target: Option<ShortName>,
+    mut contents: Option<&mut Contents>,
     entries: impl Iterator<Item = (u32, Guid, u64, u64)>,
     blocks: u64,
     emit: impl FnMut(&Line),
     mut read: impl FnMut(u64, &mut Sector) -> Result<(), Error>,
 ) -> Result<Option<Line>, Error> {
+    if let Some(data) = contents.as_deref_mut() {
+        data.ready = 0;
+    }
     let mut matching = entries.filter(|e| e.1 == ID);
     let (index, _, first, last) = matching.next().ok_or(Error::Partition)?;
     if matching.next().is_some() || first != FIRST || last != FIRST + SECTORS - 1 || last >= blocks
@@ -291,11 +325,18 @@ pub fn access(
                 .push("\"");
         } else {
             hash.add(bytes);
+            if let Some(data) = contents.as_deref_mut() {
+                let offset = length - remaining;
+                data.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+            }
         }
         remaining -= bytes.len();
     }
     if length > MAX_QUOTED {
         line.push(" fnv1a=").push_hex(hash.value());
+        if let Some(data) = contents {
+            data.ready = length;
+        }
     }
     Ok(Some(line))
 }
@@ -356,6 +397,7 @@ mod tests {
         let mut reads = Vec::new();
         let result = access(
             Some(ShortName::parse(name).unwrap()),
+            None,
             [(0, Guid::ZERO, 64, 575), PART].into_iter(),
             2048,
             emit,
@@ -437,6 +479,7 @@ mod tests {
         let mut lines = Vec::new();
         let mut reads = Vec::new();
         let result = access(
+            None,
             None,
             [PART].into_iter(),
             1536,
@@ -570,6 +613,7 @@ mod tests {
             assert_eq!(
                 access(
                     ShortName::parse(b"HELLO.TXT"),
+                    None,
                     entries.into_iter(),
                     blocks,
                     |_| panic!("unexpected listing"),
@@ -675,6 +719,82 @@ mod tests {
     }
 
     #[test]
+    fn console_prints_only_complete_long_files_and_does_not_reread_them() {
+        let mut data = Contents::new();
+        for length in [1024, 64, 65, 512, 513] {
+            let disk = if length <= 512 {
+                image(2, 0, &vec![b'A'; length])
+            } else {
+                chain(length)
+            };
+            let (header, reads) = run(&disk);
+            let mut seen = Vec::new();
+            let result = access(
+                ShortName::parse(b"HELLO.TXT"),
+                Some(&mut data),
+                [PART].into_iter(),
+                1536,
+                |_| {},
+                |at, bytes| {
+                    seen.push(at);
+                    *bytes = disk[at as usize - 576];
+                    Ok(())
+                },
+            );
+            assert_eq!(result.unwrap().unwrap().as_str(), header.unwrap());
+            assert_eq!(seen, reads);
+            let mut serial = String::new();
+            data.write(|s| serial.push_str(s));
+            if length == 64 {
+                assert!(serial.is_empty());
+            } else {
+                let text = "A".repeat(length.min(512)) + &"B".repeat(length.saturating_sub(512));
+                assert_eq!(
+                    serial,
+                    format!("BISMUTH KERNEL FILE DATA text=\"{text}\"\n")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_partial_or_previous_console_text_survives_a_failed_request() {
+        let mut data = Contents::new();
+        let read = |data: &mut Contents, disk: &[Sector], fail| {
+            access(
+                ShortName::parse(b"HELLO.TXT"),
+                Some(data),
+                [PART].into_iter(),
+                1536,
+                |_| {},
+                |at, bytes| {
+                    if fail && at == 590 {
+                        return Err(Error::Read);
+                    }
+                    *bytes = disk[at as usize - 576];
+                    Ok(())
+                },
+            )
+        };
+        for error in [Error::Read, Error::Text, Error::Chain, Error::Missing] {
+            let mut disk = chain(520);
+            assert!(read(&mut data, &disk, false).unwrap().is_some());
+            assert_eq!(data.ready, 520);
+            match error {
+                Error::Text => disk[14][7] = b'"',
+                Error::Chain => disk[4][12] = 0,
+                Error::Missing => disk[7][0] = 0,
+                _ => {}
+            }
+            assert_eq!(
+                read(&mut data, &disk, error == Error::Read).err(),
+                Some(error)
+            );
+            data.write(|_| panic!("published text after {error:?}"));
+        }
+    }
+
+    #[test]
     fn checksum_covers_exactly_the_declared_bytes_in_chain_order() {
         for length in [64, 65, 512, 513, 1024] {
             let mut disk = if length <= 512 {
@@ -738,6 +858,7 @@ mod tests {
             let mut listing = Vec::new();
             let result = access(
                 ShortName::parse(b"HELLO.TXT"),
+                None,
                 [PART].into_iter(),
                 1536,
                 |line| listing.push(line.as_str().to_owned()),
