@@ -450,7 +450,7 @@ fn read_disk(
             && let Some((frames, pair)) = io.as_mut()
         {
             let line = test_file_line(
-                &mut read, buffer, frames, pair, admin, config, reached, clock,
+                &mut read, buffer, frames, pair, admin, config, reached, clock, serial,
             );
             crate::print_line(serial, &line);
         }
@@ -526,6 +526,7 @@ fn test_file_line(
     config: &mut ecam::Config<'_>,
     reached: &Reached,
     clock: &Timekeeper,
+    serial: &serial::Com1,
 ) -> crate::acpi::Line {
     use crate::test_file::{self, Error};
     use bismuth_nvme::{BlockCount, DataPointer, Io, Transfer};
@@ -544,7 +545,8 @@ fn test_file_line(
         .map(|p| (p.index, p.unique_guid, p.first, p.last));
     let mut controller = Controller(&admin.registers);
     let capabilities = reached.values.capabilities;
-    let result = test_file::hello(entries, ns.blocks, |start, sector| {
+    let show = |line: &crate::acpi::Line| crate::print_line(serial, line);
+    let result = test_file::hello(entries, ns.blocks, show, |start, sector| {
         let command = Io::Read(Transfer {
             namespace: ns.id,
             start,

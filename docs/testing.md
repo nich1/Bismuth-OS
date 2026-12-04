@@ -61,10 +61,16 @@ placement check refuses the last segment for using that page.
 
 The six `nvme-test-file` boots use read-only copies of the
 synthetic 1 MiB disk. The host writes a controlled FAT12 volume at LBA
-576. Its root is at 583. The first boot reads `HELLO.TXT` from cluster 5
-(LBA 587). The next moves the entry from slot 0 to slot 3, after three
+576. Its root is at 583. The first boot lists `HELLO.TXT` (19 bytes) and
+`EXTRA.BIN` (7 bytes) in slot order, skipping a deleted slot between them
+and stopping at a zero entry before a stale `STALE.TXT` record. It reads
+only the contents of `HELLO.TXT`, from cluster 5 (LBA 587). The second
+file occupies cluster 19 (LBA 601). The next disk has only `HELLO.TXT`.
+It moves the entry from slot 0 to slot 3, after three
 deleted entries, and puts different, shorter text in cluster 19 (LBA
-601). The third has an empty directory. The test checks the messages in
+601). The third has an empty directory. The runner checks every directory
+line in order, including the count, and rejects extra lines even on a
+refused volume. Listing reuses the root sector. The test checks the messages in
 `docs/boot.md` and the number of reads. The first two add five reads to
 the GPT's eleven (volume header, directory, both FAT entries and data).
 The third stops after the directory. The host tests check absolute byte

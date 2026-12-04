@@ -1,4 +1,4 @@
-//! Read one short file from the generated QEMU test volume only.
+//! List short names and read one file from the generated QEMU test volume only.
 //! This is a fixed FAT12 subset, not a parser for arbitrary media.
 //! The caller supplies copies of individual sectors, never device memory.
 
@@ -73,6 +73,53 @@ fn volume(b: &Sector) -> bool {
         && b[510..] == [0x55, 0xaa]
 }
 
+// The controlled images use uppercase short names, padded on the right.
+// Keep arbitrary disk bytes out of both the serial and screen output.
+fn name_part(field: &[u8]) -> Option<&str> {
+    let text = core::str::from_utf8(field).ok()?.trim_end_matches(' ');
+    text.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        .then_some(text)
+}
+
+// List metadata from the root already in memory. No file's size here
+// authorizes a read. The HELLO.TXT lookup checks its own limits below.
+fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
+    let header = || {
+        let mut line = Line::new("BISMUTH KERNEL DIRECTORY partition=");
+        line.push_decimal(index.into());
+        line
+    };
+    let mut count = 0;
+    for entry in root.chunks_exact(32) {
+        if entry[0] == 0 {
+            break;
+        }
+        if entry[0] == 0xe5 || entry[11] != 0x20 {
+            continue;
+        }
+        let (Some(base), Some(extension)) = (name_part(&entry[..8]), name_part(&entry[8..11]))
+        else {
+            continue;
+        };
+        if base.is_empty() {
+            continue;
+        }
+        let mut line = header();
+        line.push(" name=").push(base);
+        if !extension.is_empty() {
+            line.push(".").push(extension);
+        }
+        let size = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
+        line.push(" bytes=").push_decimal(size.into());
+        emit(&line);
+        count += 1;
+    }
+    let mut line = header();
+    line.push(" files=").push_decimal(count);
+    emit(&line);
+}
+
 // FAT short directory entries. A zero first byte ends the directory,
 // even if bytes resembling another live entry follow it.
 fn find(root: &Sector) -> Result<(u64, usize), Error> {
@@ -131,6 +178,7 @@ fn fat_entry(
 pub fn hello(
     entries: impl Iterator<Item = (u32, Guid, u64, u64)>,
     blocks: u64,
+    emit: impl FnMut(&Line),
     mut read: impl FnMut(u64, &mut Sector) -> Result<(), Error>,
 ) -> Result<Line, Error> {
     let mut matching = entries.filter(|e| e.1 == ID);
@@ -152,6 +200,7 @@ pub fn hello(
         return Err(Error::Volume);
     }
     get(ROOT, &mut sector)?;
+    list(&sector, index, emit);
     let (cluster, length) = find(&sector)?;
     let first_end = fat_entry(1, cluster, &mut sector, &mut get)?;
     let second_end = fat_entry(1 + FAT_SECTORS, cluster, &mut sector, &mut get)?;
@@ -217,10 +266,15 @@ mod tests {
     }
 
     fn run(disk: &[Sector]) -> (Result<String, Error>, Vec<u64>) {
+        observe(disk, |_| {})
+    }
+
+    fn observe(disk: &[Sector], emit: impl FnMut(&Line)) -> (Result<String, Error>, Vec<u64>) {
         let mut reads = Vec::new();
         let result = hello(
             [(0, Guid::ZERO, 64, 575), PART].into_iter(),
             2048,
+            emit,
             |at, bytes| {
                 assert!((576..=1535).contains(&at));
                 reads.push(at);
@@ -229,6 +283,81 @@ mod tests {
             },
         );
         (result.map(|line| line.as_str().to_owned()), reads)
+    }
+
+    fn put(root: &mut Sector, slot: usize, name: &[u8; 11], attr: u8, size: u32) {
+        let entry = &mut root[slot * 32..][..32];
+        entry[..11].copy_from_slice(name);
+        entry[11] = attr;
+        entry[28..].copy_from_slice(&size.to_le_bytes());
+    }
+
+    #[test]
+    fn directory_lists_regular_names_and_sizes_in_disk_order_without_extra_reads() {
+        let mut disk = image(5, 2, b"hello");
+        let root = &mut disk[7];
+        put(root, 0, b"Z9         ", 0x20, 0);
+        put(root, 1, b"\xe5ELETED TXT", 0x20, 7);
+        put(root, 3, b"FOLDER     ", 0x10, 0);
+        put(root, 4, b"LABEL      ", 8, 0);
+        put(root, 5, b"LONGNAME   ", 15, 0);
+        put(root, 6, b"BAD\n    TXT", 0x20, 1);
+        put(root, 7, b"ABCDEFGHXYZ", 0x20, u32::MAX);
+        put(root, 9, b"STALE   TXT", 0x20, 1);
+        let mut lines = Vec::new();
+        let (file, reads) = observe(&disk, |line| lines.push(line.as_str().to_owned()));
+        assert_eq!(
+            lines,
+            [
+                "BISMUTH KERNEL DIRECTORY partition=1 name=Z9 bytes=0",
+                "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=5",
+                "BISMUTH KERNEL DIRECTORY partition=1 name=ABCDEFGH.XYZ bytes=4294967295",
+                "BISMUTH KERNEL DIRECTORY partition=1 files=3",
+            ]
+        );
+        assert!(file.unwrap().ends_with("text=\"hello\""));
+        assert_eq!(reads, [576, 583, 577, 580, 587]);
+    }
+
+    #[test]
+    fn directory_uses_the_partition_number_and_only_controlled_short_names() {
+        let mut root = [0; 512];
+        put(&mut root, 0, b"        TXT", 0x20, 99);
+        put(&mut root, 1, b"A B     TXT", 0x20, 98);
+        put(&mut root, 2, b"LOWER   txt", 0x20, 97);
+        put(&mut root, 3, b"NOPE    \xff  ", 0x20, 96);
+        put(&mut root, 4, b"X-_0    A2 ", 0x20, 0x04030201);
+        let mut lines = Vec::new();
+        list(&root, 42, |line| lines.push(line.as_str().to_owned()));
+        assert_eq!(
+            lines,
+            [
+                "BISMUTH KERNEL DIRECTORY partition=42 name=X-_0.A2 bytes=67305985",
+                "BISMUTH KERNEL DIRECTORY partition=42 files=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn directory_reports_empty_and_reaches_the_last_slot() {
+        let mut disk = image(2, 15, b"x");
+        let mut lines = Vec::new();
+        let (file, _) = observe(&disk, |line| lines.push(line.as_str().to_owned()));
+        assert!(file.is_ok());
+        assert_eq!(
+            lines,
+            [
+                "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=1",
+                "BISMUTH KERNEL DIRECTORY partition=1 files=1",
+            ]
+        );
+        disk[7][0] = 0;
+        lines.clear();
+        assert_eq!(
+            observe(&disk, |line| lines.push(line.as_str().to_owned())),
+            (Err(Error::Missing), vec![576, 583])
+        );
+        assert_eq!(lines, ["BISMUTH KERNEL DIRECTORY partition=1 files=0"]);
     }
 
     #[test]
@@ -265,9 +394,12 @@ mod tests {
             (vec![PART], 1535),
         ] {
             assert_eq!(
-                hello(entries.into_iter(), blocks, |_, _| panic!(
-                    "unexpected read"
-                ))
+                hello(
+                    entries.into_iter(),
+                    blocks,
+                    |_| panic!("unexpected listing"),
+                    |_, _| panic!("unexpected read")
+                )
                 .err(),
                 Some(Error::Partition)
             );
@@ -358,16 +490,23 @@ mod tests {
         let disk = image(5, 0, b"x");
         for fail in 0..5 {
             let mut calls = 0;
-            let result = hello([PART].into_iter(), 1536, |at, bytes| {
-                calls += 1;
-                if calls == fail + 1 {
-                    return Err(Error::Read);
-                }
-                *bytes = disk[at as usize - 576];
-                Ok(())
-            });
+            let mut listing = Vec::new();
+            let result = hello(
+                [PART].into_iter(),
+                1536,
+                |line| listing.push(line.as_str().to_owned()),
+                |at, bytes| {
+                    calls += 1;
+                    if calls == fail + 1 {
+                        return Err(Error::Read);
+                    }
+                    *bytes = disk[at as usize - 576];
+                    Ok(())
+                },
+            );
             assert_eq!(result.err(), Some(Error::Read));
             assert_eq!(calls, fail + 1);
+            assert_eq!(listing.len(), if fail < 2 { 0 } else { 2 });
         }
     }
 }

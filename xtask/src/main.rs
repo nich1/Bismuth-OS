@@ -3922,6 +3922,23 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
     if let Err(reason) = seen_lines_named(&scenario.lines, evidence, &mut named) {
         return Some(reason);
     }
+    // The ordered matcher allows intervening output. A directory listing
+    // must also exclude any extra entries, even when the disk was refused.
+    if scenario.name.starts_with("nvme-file") {
+        let prefix = "BISMUTH KERNEL DIRECTORY ";
+        let listed = serial
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| line.starts_with(prefix));
+        let expected = scenario
+            .lines
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with(prefix));
+        if listed.ne(expected) {
+            return Some("unexpected directory listing on the test disk".into());
+        }
+    }
     let mut all = serial.lines().map(|line| line.trim_end_matches('\r'));
     if let Some(line) = all.find(|line| {
         scenario.absent.iter().any(|absent| absent == line)
@@ -7834,7 +7851,7 @@ mod tests {
         assert!(run.devices.windows(2).any(|pair| pair == ["-blockdev", r#"{"driver":"blkdebug","node-name":"nv0","read-only":true,"image":{"driver":"file","filename":"target/boot-scenarios/nvme-file-error.img","read-only":true},"inject-error":[{"event":"none","iotype":"read","sector":587,"once":false}]}"#]));
         let left = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap();
         assert!(
-            run.lines[left - 2].starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
+            run.lines[left - 5].starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
         );
         let mut check = Scenario::new("error", None, run.lines[left - 1].clone(), 65);
         check.lines = run.lines[left - 1..=left + 1].to_vec();
@@ -7861,6 +7878,41 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn file_image_directory_lines_are_exact_even_when_other_output_is_allowed() {
+        let cases = super::file_image::scenarios(&two_segment_kernel()).unwrap();
+        let two = [
+            "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=19",
+            "BISMUTH KERNEL DIRECTORY partition=1 name=EXTRA.BIN bytes=7",
+            "BISMUTH KERNEL DIRECTORY partition=1 files=2",
+        ];
+        let moved = [
+            "BISMUTH KERNEL DIRECTORY partition=1 name=HELLO.TXT bytes=14",
+            "BISMUTH KERNEL DIRECTORY partition=1 files=1",
+        ];
+        let empty = ["BISMUTH KERNEL DIRECTORY partition=1 files=0"];
+        for (run, expected) in cases.iter().zip([&two[..], &moved, &empty, &two, &[], &[]]) {
+            let file = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap() - 1;
+            let start = file - expected.len();
+            assert!(
+                run.lines[start - 1]
+                    .starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
+            );
+            assert_eq!(&run.lines[start..file], expected);
+            let mut check = Scenario::new(run.name, None, run.lines[file].clone(), 65);
+            check.lines = run.lines[start..=file].to_vec();
+            let good = format!("{}\n", check.lines.join("\n"));
+            assert_eq!(crate::boot_failure(&check, Some(65), &good), None);
+            let stale =
+                format!("BISMUTH KERNEL DIRECTORY partition=1 name=STALE.TXT bytes=7\n{good}");
+            assert!(crate::boot_failure(&check, Some(65), &stale).is_some());
+            if let Some(first) = expected.first() {
+                let duplicate = format!("{good}{first}\n");
+                assert!(crate::boot_failure(&check, Some(65), &duplicate).is_some());
+            }
+        }
+    }
+
     #[test]
     fn nvme_file_images_bind_the_disk_and_serial_oracles() {
         let kernel = two_segment_kernel();
@@ -7905,8 +7957,9 @@ mod tests {
             let disk = run.contents.unwrap()();
             assert_eq!(&disk[sector * 512..sector * 512 + text.len()], text);
             let left = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap();
+            let directory = super::line_starting(run, "BISMUTH KERNEL DIRECTORY ").unwrap();
             assert!(
-                run.lines[left - 2]
+                run.lines[directory - 1]
                     .starts_with("BISMUTH KERNEL GPT PARTITION 0000:00:05.0 index=3 ")
             );
             assert_eq!(run.lines[left - 1], expected);
