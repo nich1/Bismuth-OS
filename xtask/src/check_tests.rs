@@ -1263,6 +1263,7 @@ fn boot_stops_only_on_a_firmware_exception_at_line_start() {
             None,
             None,
             &[],
+            false,
         )
         .unwrap();
         assert!(crate::CHILDREN.list().is_empty());
@@ -1403,6 +1404,7 @@ fn boot_registration_helper() {
         None,
         None,
         &[],
+        false,
     );
     // stop_all removed the child before boot's ordinary wait, so this error
     // is expected. The observer's proof must precede any fallback cleanup.

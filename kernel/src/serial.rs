@@ -1,4 +1,4 @@
-//! Output on the first serial port (COM1), a 16550-compatible UART at I/O
+//! The first serial port (COM1), a 16550-compatible UART at I/O
 //! port 0x3F8 on PC-compatible machines. The registers and bits are those
 //! of the PC16550D data sheet.
 //!
@@ -71,6 +71,32 @@ impl Com1 {
             self.write_byte(byte);
         }
         crate::mirror::text(text);
+    }
+
+    /// Poll once, without waiting for input. PC16550D line status bit 0
+    /// means a byte is ready. An overrun, parity, framing or break error
+    /// (bits 1..4) poisons this command with a non-printable byte.
+    #[cfg(feature = "nvme-test-console")]
+    pub fn read_byte(&self) -> Option<u8> {
+        // SAFETY: this handle is for initialized COM1. Reading line status
+        // acknowledges errors. With the divisor latch closed, a data read
+        // consumes one received byte, only when the UART reports it ready.
+        unsafe {
+            let status = port::read_u8(COM1 + LINE_STATUS);
+            let byte = (status & 1 != 0).then(|| port::read_u8(COM1 + DATA));
+            if status & 0x1e != 0 { Some(0) } else { byte }
+        }
+    }
+
+    /// Keep the interactive transcript out of the boot screen replay.
+    #[cfg(feature = "nvme-test-console")]
+    pub fn write_serial(&self, text: &str) {
+        for byte in text.bytes() {
+            if byte == b'\n' {
+                self.write_byte(b'\r');
+            }
+            self.write_byte(byte);
+        }
     }
 
     /// Sends `value` as `0x` and 16 hexadecimal digits.

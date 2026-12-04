@@ -6,7 +6,7 @@
 
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitCode, ExitStatus, Stdio};
@@ -145,6 +145,9 @@ mod kernel_nvme;
 #[cfg(test)]
 #[path = "../../kernel/src/disk.rs"]
 mod kernel_disk;
+#[cfg(test)]
+#[path = "../../kernel/src/test_console.rs"]
+mod test_console;
 #[cfg(test)]
 #[path = "../../kernel/src/test_file.rs"]
 mod test_file;
@@ -3631,6 +3634,10 @@ fn boot_scenarios(update: bool) -> Result<()> {
     let file = fs::read(&file)
         .map_err(|error| format!("could not read the nvme-test-file kernel file: {error}"))?;
     all.extend(file_image::scenarios(&file)?);
+    let console = build_kernel(&["nvme-test-console"])?;
+    let console = fs::read(console)
+        .map_err(|error| format!("could not read the nvme-test-console kernel file: {error}"))?;
+    all.push(file_image::console(&console)?);
     let cut = build_kernel(&["qemu-exit", "frames-no-room"])?;
     let cut = fs::read(&cut)
         .map_err(|error| format!("could not read the frames-no-room kernel file: {error}"))?;
@@ -3667,6 +3674,7 @@ fn boot_scenarios(update: bool) -> Result<()> {
                 .map(|marker| (marker, picture_path.as_str())),
             scenario.machine,
             &scenario.devices,
+            scenario.name == file_image::CONSOLE,
         )
     })
 }
@@ -3696,6 +3704,7 @@ fn run_scenarios(
                 | "nvme-file-bad-primary"
                 | "nvme-file-bad-backup"
                 | "nvme-file-chain"
+                | file_image::CONSOLE
                 | "nvme-middle-bus"
                 | "nvme-cmb"
                 | "nvme-1k"
@@ -3926,16 +3935,17 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
     // The ordered matcher allows intervening output. A directory listing
     // must also exclude any extra entries, even when the disk was refused.
     if scenario.name.starts_with("nvme-file") {
-        let prefix = "BISMUTH KERNEL DIR ";
+        let dialogue = |line: &&str| {
+            line.starts_with("BISMUTH KERNEL DIR ")
+                || (scenario.name == file_image::CONSOLE
+                    && (line.starts_with("BISMUTH KERNEL CONSOLE ")
+                        || line.starts_with("BISMUTH KERNEL FILE partition=")))
+        };
         let listed = serial
             .lines()
             .map(|line| line.trim_end_matches('\r'))
-            .filter(|line| line.starts_with(prefix));
-        let expected = scenario
-            .lines
-            .iter()
-            .map(String::as_str)
-            .filter(|line| line.starts_with(prefix));
+            .filter(dialogue);
+        let expected = scenario.lines.iter().map(String::as_str).filter(dialogue);
         if listed.ne(expected) {
             return Some("unexpected directory listing on the test disk".into());
         }
@@ -4026,6 +4036,7 @@ fn boot(
     capture: Option<(&str, &str)>,
     machine: Option<&str>,
     devices: &[String],
+    console: bool,
 ) -> Result<Booted> {
     let prepare = || -> Result<_> {
         let mut qemu = qemu_command(disk, memory)?;
@@ -4066,7 +4077,12 @@ fn boot(
             None => prepare(),
         }
     })?;
-    qemu.stdin(Stdio::null()).stdout(Stdio::piped());
+    qemu.stdin(if console {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped());
 
     let (id, stdout) = CHILDREN
         .spawn(&mut qemu)
@@ -4122,6 +4138,14 @@ fn boot(
                 .any(|line| line.starts_with(marker))
         })
     };
+    // Take the pipe out of the registry before writing. The entire script
+    // is shorter than a pipe buffer, even if the guest stops reading.
+    let mut input = CHILDREN
+        .list()
+        .iter_mut()
+        .find(|child| child.id() == id)
+        .and_then(|child| child.stdin.take());
+    let mut sent = 0;
     let mut picture = None;
     let deadline = Instant::now() + BOOT_TIMEOUT;
     let status = loop {
@@ -4139,7 +4163,21 @@ fn boot(
                 CHILDREN.stop(id);
                 break None;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                if let Some(pipe) = &mut input
+                    && let Some(command) = file_image::COMMANDS.get(sent)
+                    && captured
+                        .lock()
+                        .is_ok_and(|bytes| file_image::prompted(&bytes, sent))
+                {
+                    if let Err(error) = pipe.write_all(command) {
+                        CHILDREN.stop(id);
+                        return Err(format!("could not send console command: {error}"));
+                    }
+                    sent += 1;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
             Err(error) => {
                 CHILDREN.stop(id);
                 return Err(format!("could not wait for QEMU: {error}"));
@@ -4147,6 +4185,9 @@ fn boot(
         }
     };
     let _ = reader.join();
+    if console && status == Some(65) && sent != file_image::COMMANDS.len() {
+        return Err(format!("QEMU exited after only {sent} console commands"));
+    }
     let bytes = captured
         .lock()
         .map(|bytes| bytes.clone())
@@ -7747,6 +7788,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .chain([
+                    super::file_image::console(&kernel).unwrap(),
                     super::nvme_middle_bus(&kernel).unwrap(),
                     super::nvme_cmb(&kernel).unwrap(),
                     super::nvme_1k(&kernel).unwrap(),
@@ -7879,6 +7921,80 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn console_boot_requires_one_complete_prompt_for_each_command() {
+        use super::file_image::{COMMANDS, READY, prompted};
+        assert_eq!(
+            COMMANDS,
+            [
+                b"ls\n".as_slice(),
+                b"cat EXTRA.BIN\n",
+                b"cat HELLO.TXT\n",
+                b"exit\n"
+            ]
+        );
+        for raw in [
+            READY.to_owned(),
+            format!("{READY}\r"),
+            format!("quoted {READY}\n"),
+            format!("{READY}!\n"),
+        ] {
+            assert!(!prompted(raw.as_bytes(), 0));
+        }
+        let mut bytes = b"boot\n".to_vec();
+        for sent in 0..COMMANDS.len() {
+            bytes.extend_from_slice(READY.as_bytes());
+            assert!(!prompted(&bytes, sent));
+            bytes.extend_from_slice(if sent % 2 == 0 { b"\r\n" } else { b"\n" });
+            assert!(prompted(&bytes, sent));
+            assert!(!prompted(&bytes, sent + 1));
+        }
+    }
+
+    #[test]
+    fn console_boot_checks_rejection_before_file_and_no_automatic_output() {
+        let kernel = two_segment_kernel();
+        let mut run = super::file_image::console(&kernel).unwrap();
+        assert_eq!(run.name, "nvme-file-console");
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-file-console.img")
+        );
+        assert!(run.devices.windows(2).any(|p| p==["-drive","if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-file-console.img"]));
+        let ordinary = super::file_image::scenarios(&kernel).unwrap();
+        assert_eq!(run.contents.unwrap()(), ordinary[0].contents.unwrap()());
+        let start = super::line_starting(&run, "BISMUTH KERNEL CONSOLE ").unwrap();
+        let left = super::line_starting(&run, "BISMUTH KERNEL NVME LEFT ").unwrap();
+        assert!(run.lines[left].contains(" reads=18 kept=6;"));
+        run.lines = run.lines[start..left].to_vec();
+        let file =
+            "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"";
+        let ready = "BISMUTH KERNEL CONSOLE ready";
+        let good = [
+            ready,
+            "BISMUTH KERNEL DIR HELLO.TXT bytes=19",
+            "BISMUTH KERNEL DIR EXTRA.BIN bytes=7",
+            "BISMUTH KERNEL DIR partition=1 files=2",
+            ready,
+            "BISMUTH KERNEL CONSOLE rejected",
+            ready,
+            file,
+            ready,
+            "BISMUTH KERNEL CONSOLE exit",
+        ]
+        .join("\r\n");
+        assert_eq!(crate::boot_failure(&run, Some(65), &good), None);
+        for bad in [
+            format!("{file}\n{good}"),
+            format!("{good}\n{ready}"),
+            good.replace("rejected", "exit"),
+            good.replacen(ready, "", 1),
+            good.replace("bytes=7", "bytes=8"),
+        ] {
+            assert!(crate::boot_failure(&run, Some(65), &bad).is_some(), "{bad}");
+        }
+    }
+
     #[test]
     fn file_image_directory_lines_are_exact_even_when_other_output_is_allowed() {
         let cases = super::file_image::scenarios(&two_segment_kernel()).unwrap();

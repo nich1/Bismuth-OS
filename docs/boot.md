@@ -914,7 +914,7 @@ QEMU is a program that imitates a whole PC. `cargo xtask test` uses it:
    firmware stops the processor after its report. A triple fault resets
    the machine, which QEMU's `-no-reboot` turns into exit code 0.
 
-There are sixty-eight scenarios: the fifty-six rows of the table below,
+There are sixty-nine scenarios: the fifty-seven rows of the table below,
 then the twelve fault scenarios described after it. "Started" stands for the lines
 of a boot that gets as far as the kernel: `BISMUTH KERNEL FILE OK
 entry=... segments=... bytes=...`, matching what the ELF reader finds in the same file, then
@@ -1088,6 +1088,7 @@ frames, in use one more for the walk's.
 | The original read-only file disk with a bad primary header checksum, `nvme-file-bad-primary` | GPT uses the backup, `primary=header-checksum backup=ok`. After all three partitions, no directory lines, `BISMUTH KERNEL FILE ERROR: unsupported test volume`, no payload and `reads=7 kept=6` with queues left enabled | 65 |
 | The same disk with only the backup header checksum wrong, `nvme-file-bad-backup` | GPT uses the primary, `primary=ok backup=header-checksum`. The same partitions, no directory lines, file refusal and seven reads | 65 |
 | A read-only `HELLO.TXT` split between clusters 5 and 19, `nvme-file-chain` | The directory lists only `HELLO.TXT` with `bytes=520` and `files=1`, then `BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=520 fnv1a=0xb2c5e95ad97d56f8` and `reads=19 kept=6` | 65 |
+| The serial-only test dialogue on the ordinary read-only disk, `nvme-file-console` | After each ready line send `ls`, `cat EXTRA.BIN`, `cat HELLO.TXT`, then `exit`. Require the two entries and count, a rejection, the greeting and the exit line in that order, then `reads=18 kept=6` | 65 |
 | The kernel file built with `nvme-stale-frames`, on `pci-devices`'s machine, `nvme-stale-frames` | `pci-devices`'s lines, with `BISMUTH KERNEL NVME STALE frames=3` before the `ENABLE` line: the kernel filled the three frames the tracker hands out next with a stale completion entry repeated (phase tag 1, the first command's identifiers, `0xA5` bytes besides) and gave them back, and the driver, taking those, cleared them and read them back zero, so the bring-up goes as on `pci-devices`. Without the clearing, the read-back refuses the first frame and the `ENABLE` line is an error line (`a frame for its admin queues did not read back as zero at ...`), which fails this scenario and `pci-devices` too (the leak test leaves those frames written). After `IDENTIFY` and before `NAMESPACE`, `BISMUTH KERNEL NVME STALE IO filled=3 zero=3` reports three more frames filled before allocation and all three found entirely zero before queue creation. The test kernel stops if either count differs from three | 65 |
 | The real kernel file, with a PCI Express root port in slot 2, a PCI Express to PCI bridge behind it and a USB controller behind that, `pci-bridge` | Started, then the walk's lines: the root port `0000:00:02.0 ... class=0x060400 header=0x01 secondary=01 subordinate=02`, the bridge `0000:01:00.0 ... secondary=02 subordinate=02`, the controller `0000:02:01.0 ... class=0x0c0330`, every address register any address, and `buses=3 functions=8 skipped=0 hosts=0 frames=1` with one frame more in use; then `BISMUTH KERNEL OK` | 65 |
 | The real kernel file, with a second host bridge in slot 9 rooting bus 0x80 (`-device pxb-pcie,id=pxb1,bus_nr=0x80,bus=pcie.0,addr=0x9`), a PCI Express root port on that bus and an NVMe controller over an empty 1 MiB image behind it, `pci-host-bridge` | Started, then the walk's lines: the machine's five and `0000:00:09.0 vendor=0x1b36 device=0x000b class=0x060000 header=0x00`, followed by `BISMUTH KERNEL PCI HOST 0000:00:09.0 is another host bridge; any buses it roots are not walked`, and `buses=1 functions=6 skipped=0 hosts=1 frames=0`: QEMU's monitor lists the root port on bus 128 and the controller on bus 129, which the kernel cannot find without the ACPI namespace (`docs/kernel.md`, "Other host bridges"), so the NVMe line is the none line; then `BISMUTH KERNEL OK` | 65 |
@@ -1139,7 +1140,7 @@ The `qemu-exit`, `legacy-handoff`, `damage-handoff`, `damage-physical-map`,
 `unlisted-acpi-root`, `ram-acpi-root`, `damage-madt`, `move-listed-table`,
 `damage-mcfg`, `damage-hpet`, `damage-madt-copy`, `unreadable-tables`,
 `panic-at-entry`, `fault-*`,
-`frames-no-room`, `nvme-stale-frames`, `nvme-test-file`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
+`frames-no-room`, `nvme-stale-frames`, `nvme-test-file`, `nvme-test-console`, `timer-masked`, `wait-at-end` and `screen-scroll` features are off in normal builds. On a real PC nothing
 answers at that port, so the writes are left out entirely.
 
 ## Why our own boot stage
