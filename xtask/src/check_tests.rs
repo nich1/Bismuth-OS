@@ -996,6 +996,7 @@ fn expected_dispatch_steps() -> Vec<Step> {
         ),
         ("unit tests (display)", "lints (display)", "bismuth-display"),
         ("unit tests (elf)", "lints (elf)", "bismuth-elf"),
+        ("unit tests (fat32)", "lints (fat32)", "bismuth-fat32"),
         ("unit tests (frames)", "lints (frames)", "bismuth-frames"),
         ("unit tests (gpt)", "lints (gpt)", "bismuth-gpt"),
         ("unit tests (handoff)", "lints (handoff)", "bismuth-handoff"),
