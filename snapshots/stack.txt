@@ -64,6 +64,7 @@ scenario nvme-file-error: all
 scenario nvme-file-missing: all
 scenario nvme-file-moved: all
 scenario nvme-gpt-backup: all
+scenario nvme-middle-bus: all
 scenario nvme-no-table: all
 scenario nvme-stale-frames: all
 scenario pci-bridge: all
