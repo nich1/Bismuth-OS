@@ -344,6 +344,14 @@ decision, `screen::settle`, has a unit test of its own. Then it sends
 scenarios expect. The picture is kept in `target/screen/<scenario>.ppm`
 for a person to look at.
 
+Before each capture the runner removes any previous picture. If removal
+fails for a reason other than a missing file, the runner stops before
+sending the command. Otherwise a failed write followed by a monitor
+prompt could make an old picture look current. Host tests use a private
+directory and a loopback monitor to check replacement, a missing output
+and a destination that cannot be removed. On Windows they also hold a
+previous picture open for reading while blocking replacement.
+
 The test then renders, on the development machine, everything the kernel
 printed on the serial port from `BISMUTH KERNEL TABLES OK` on, carriage
 returns taken out and what came before the `SCREEN` line cut as the
