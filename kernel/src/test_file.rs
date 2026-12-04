@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use bismuth_elf::place::Fnv1a;
 use bismuth_gpt::Guid;
 
 use crate::acpi::Line;
@@ -20,7 +21,7 @@ const SECTORS: u64 = 960;
 const FAT_SECTORS: u64 = 3;
 const ROOT: u64 = 1 + 2 * FAT_SECTORS;
 const DATA: u64 = ROOT + 1;
-const MAX_TEXT: usize = 64;
+const MAX_QUOTED: usize = 64;
 
 type Sector = [u8; 512];
 
@@ -45,7 +46,7 @@ impl Error {
             Self::Volume => "unsupported test volume",
             Self::Missing => "HELLO.TXT not found",
             Self::Entry => "invalid HELLO.TXT entry",
-            Self::Chain => "expected one cluster for HELLO.TXT",
+            Self::Chain => "invalid HELLO.TXT cluster chain",
             Self::Text => "invalid HELLO.TXT text",
             Self::Read => "test disk read failed",
         });
@@ -134,7 +135,7 @@ fn find(root: &Sector) -> Result<(u64, usize), Error> {
             || entry[11] != 0x20
             || word(entry, 20) != 0
             || !(2..2 + SECTORS - DATA).contains(&cluster)
-            || !(1..=MAX_TEXT).contains(&length)
+            || !(1..=1024).contains(&length)
         {
             return Err(Error::Entry);
         }
@@ -199,26 +200,55 @@ pub fn hello(
     get(ROOT, &mut sector)?;
     list(&sector, index, emit);
     let (cluster, length) = find(&sector)?;
-    let first_end = fat_entry(1, cluster, &mut sector, &mut get)?;
-    let second_end = fat_entry(1 + FAT_SECTORS, cluster, &mut sector, &mut get)?;
-    if first_end < 0xff8 || first_end != second_end {
-        return Err(Error::Chain);
-    }
-    get(DATA + cluster - 2, &mut sector)?;
-    let bytes = &sector[..length];
-    if !bytes
-        .iter()
-        .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"')
-    {
-        return Err(Error::Text);
-    }
+    // Validate the entire bounded chain in both FATs before reading data.
+    let mut link = |at| {
+        let a = fat_entry(1, at, &mut sector, &mut get)?;
+        let b = fat_entry(1 + FAT_SECTORS, at, &mut sector, &mut get)?;
+        if a != b {
+            return Err(Error::Chain);
+        }
+        Ok(u64::from(a))
+    };
+    let next = link(cluster)?;
+    let tail = if length > 512 {
+        if next == cluster || !(2..2 + SECTORS - DATA).contains(&next) || link(next)? < 0xff8 {
+            return Err(Error::Chain);
+        }
+        Some(next)
+    } else {
+        if next < 0xff8 {
+            return Err(Error::Chain);
+        }
+        None
+    };
+
     let mut line = Line::new("BISMUTH KERNEL FILE partition=");
     line.push_decimal(index.into())
         .push(" name=HELLO.TXT bytes=")
-        .push_decimal(length as u64)
-        .push(" text=\"")
-        .push(core::str::from_utf8(bytes).map_err(|_| Error::Text)?)
-        .push("\"");
+        .push_decimal(length as u64);
+    let mut hash = Fnv1a::new();
+    let mut remaining = length;
+    for at in core::iter::once(cluster).chain(tail) {
+        get(DATA + at - 2, &mut sector)?;
+        let bytes = &sector[..remaining.min(512)];
+        if !bytes
+            .iter()
+            .all(|&b| (0x20..=0x7e).contains(&b) && b != b'"')
+        {
+            return Err(Error::Text);
+        }
+        if length <= MAX_QUOTED {
+            line.push(" text=\"")
+                .push(core::str::from_utf8(bytes).map_err(|_| Error::Text)?)
+                .push("\"");
+        } else {
+            hash.add(bytes);
+        }
+        remaining -= bytes.len();
+    }
+    if length > MAX_QUOTED {
+        line.push(" fnv1a=").push_hex(hash.value());
+    }
     Ok(line)
 }
 
@@ -431,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_regular_short_file_in_one_data_cluster_is_accepted() {
+    fn only_the_bounded_regular_short_file_is_accepted() {
         for (at, value) in [
             (11, 0x10),
             (11, 8),
@@ -442,7 +472,7 @@ mod tests {
             (26, 1),
             (27, 4),
             (28, 0),
-            (28, 65),
+            (29, 4),
             (31, 1),
         ] {
             let mut disk = image(5, 0, b"x");
@@ -482,10 +512,80 @@ mod tests {
         }
     }
 
+    // Even clusters 2 and 8. The sector between them and the slack after
+    // the declared text must never contribute to the result.
+    fn chain(length: usize) -> Vec<Sector> {
+        let mut disk = image(2, 0, &[b'A'; 512]);
+        disk[7][28..32].copy_from_slice(&(length as u32).to_le_bytes());
+        for copy in [1, 4] {
+            disk[copy][3..5].copy_from_slice(&8u16.to_le_bytes());
+            disk[copy][12..14].copy_from_slice(&0xff8u16.to_le_bytes());
+        }
+        disk[14].fill(0xff);
+        disk[14][..length - 512].fill(b'B');
+        disk
+    }
+
+    #[test]
+    fn checksum_covers_exactly_the_declared_bytes_in_chain_order() {
+        for length in [64, 65, 512, 513, 1024] {
+            let mut disk = if length <= 512 {
+                image(2, 0, &vec![b'A'; length])
+            } else {
+                chain(length)
+            };
+            let (line, reads) = run(&disk);
+            let line = line.unwrap();
+            if length == 64 {
+                assert!(line.ends_with(&format!(" text=\"{}\"", "A".repeat(64))));
+                continue;
+            }
+            let expected = std::iter::repeat_n(b'A', length.min(512))
+                .chain(std::iter::repeat_n(b'B', length.saturating_sub(512)))
+                .fold(0xcbf29ce484222325u64, |h, b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+            assert!(line.ends_with(&format!(" bytes={length} fnv1a={expected:#x}")));
+            if length > 512 {
+                assert_eq!(reads, [576, 583, 577, 580, 577, 580, 584, 590]);
+                for (sector, at) in [(8, 511), (14, length - 513)] {
+                    disk[sector][at] ^= 2;
+                    assert_ne!(run(&disk).0.unwrap(), line);
+                    disk[sector][at] ^= 2;
+                }
+                disk[14][length - 513] = 0;
+                assert_eq!(run(&disk).0, Err(Error::Text));
+            }
+        }
+    }
+
+    #[test]
+    fn both_links_must_agree_and_end_at_the_second_cluster_before_data() {
+        for (offset, first, second) in [
+            (3, 0u16, 0u16),
+            (3, 1, 1),
+            (3, 2, 2),
+            (3, 954, 954),
+            (3, 0xfff, 0xfff),
+            (3, 8, 9),
+            (12, 2, 2),
+            (12, 9, 9),
+            (12, 0xff7, 0xff7),
+            (12, 0xff8, 0xfff),
+        ] {
+            let mut disk = chain(513);
+            for (copy, value) in [(1, first), (4, second)] {
+                disk[copy][offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            let (result, reads) = run(&disk);
+            assert_eq!(result, Err(Error::Chain));
+            assert!(reads.iter().all(|&at| at < 584));
+        }
+    }
     #[test]
     fn failed_reads_stop_immediately() {
-        let disk = image(5, 0, b"x");
-        for fail in 0..5 {
+        let disk = chain(513);
+        for fail in 0..8 {
             let mut calls = 0;
             let mut listing = Vec::new();
             let result = hello(

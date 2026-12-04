@@ -74,6 +74,25 @@ fn ordinary() -> Vec<u8> {
     disk
 }
 
+/// HELLO.TXT spans clusters 5 and 19. A consecutive read would return
+/// printable but incorrect text. Bytes past the declared end are invalid.
+fn chain() -> Vec<u8> {
+    let mut disk = image(Some((0, 5, &[b'A'; 512])));
+    let root = 583 * 512;
+    disk[root + 28..root + 32].copy_from_slice(&520u32.to_le_bytes());
+    for fat in [577 * 512, 580 * 512] {
+        // Both entries are odd and occupy the high twelve bits.
+        disk[fat + 7..fat + 9].copy_from_slice(&(19u16 << 4).to_le_bytes());
+        disk[fat + 28..fat + 30].copy_from_slice(&[0xf0, 0xff]);
+    }
+    disk[588 * 512 - 8..588 * 512].copy_from_slice(b"Bismuth ");
+    disk[588 * 512..588 * 512 + 8].copy_from_slice(b"not here");
+    let last = &mut disk[601 * 512..602 * 512];
+    last[..8].copy_from_slice(b"on disk!");
+    last[8..].fill(0xff);
+    disk
+}
+
 /// Keep the file and both entry arrays intact. Only the low bit of one
 /// header's CRC-32 field (UEFI 2.10, table 5.5) differs from nvme-file.
 fn damaged_header(lba: u64) -> Vec<u8> {
@@ -82,7 +101,7 @@ fn damaged_header(lba: u64) -> Vec<u8> {
     disk
 }
 
-pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
+pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 7]> {
     let two = &["HELLO.TXT bytes=19", "EXTRA.BIN bytes=7"];
     let case = |name: &'static str,
                 contents: fn() -> Vec<u8>,
@@ -196,6 +215,13 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
             || damaged_header(gpt_image::BLOCKS - 1),
             "primary",
             "primary=ok backup=header-checksum",
+        )?,
+        case(
+            "nvme-file-chain",
+            chain,
+            Some(&["HELLO.TXT bytes=520"]),
+            "partition=1 name=HELLO.TXT bytes=520 fnv1a=0xb2c5e95ad97d56f8",
+            19,
         )?,
     ])
 }
