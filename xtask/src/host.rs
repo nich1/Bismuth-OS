@@ -356,7 +356,7 @@ struct Check {
 /// left empty, and an empty bucket counts as a failure.
 fn parse_checks(text: &str) -> Vec<Check> {
     text.lines()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| line.contains('\t') || !line.trim().is_empty())
         .map(|line| {
             let mut fields = line.trim_end_matches('\r').splitn(3, '\t');
             let mut next = || fields.next().unwrap_or("").to_string();
@@ -367,6 +367,29 @@ fn parse_checks(text: &str) -> Vec<Check> {
             }
         })
         .collect()
+}
+
+/// With checks pending, gh exits with 8; with none yet, with 1 and
+/// "no checks reported". A failed query can print partial results.
+/// Keep pending checks and failures for polling and log reporting, but
+/// never accept an all-green reply from an unsuccessful command.
+fn check_reply(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Vec<Check>> {
+    let checks = parse_checks(stdout);
+    if code == Some(0) {
+        return Ok(checks);
+    }
+    if checks.is_empty() {
+        if stderr.to_ascii_lowercase().contains("no checks reported") {
+            return Ok(checks);
+        }
+    } else if !matches!(decide(&checks, Duration::ZERO), Step::Passed) {
+        return Ok(checks);
+    }
+    let status = match code {
+        Some(code) => format!("exit code {code}"),
+        None => "no exit code".into(),
+    };
+    Err(format!("gh pr checks failed ({status}): {}", stderr.trim()))
 }
 
 /// What `pr-wait` does after reading the checks.
@@ -656,17 +679,7 @@ pub fn pr_wait(number: Option<&str>) -> Result<()> {
         let output = gh.output(&pr_checks_args(number))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // With checks pending, gh exits with 8; with none yet, with 1 and
-        // "no checks reported".
-        let checks = if !stdout.trim().is_empty() {
-            parse_checks(&stdout)
-        } else if output.status.success()
-            || stderr.to_ascii_lowercase().contains("no checks reported")
-        {
-            Vec::new()
-        } else {
-            return Err(format!("gh pr checks failed: {}", stderr.trim()));
-        };
+        let checks = check_reply(output.status.code(), &stdout, &stderr)?;
         match decide(&checks, start.elapsed()) {
             Step::Poll => thread::sleep(POLL_INTERVAL),
             Step::GiveUp(reason) => return Err(reason),
@@ -1195,6 +1208,47 @@ mod tests {
             name: name.into(),
             link: format!("https://github.com/o/r/actions/runs/9/job/{name}"),
         }
+    }
+
+    #[test]
+    fn incomplete_queries_cannot_pass_on_partial_output() {
+        for code in [Some(1), Some(8), None] {
+            for output in ["pass\tCI\turl\n", "skipping\tText\t\n"] {
+                let error = check_reply(code, output, "incomplete response").unwrap_err();
+                assert!(error.contains("incomplete response"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_status_record_is_not_a_blank_line() {
+        for output in ["\t\t\n", "pass\tCI\turl\r\n\t\t\r\n"] {
+            let checks = check_reply(Some(0), output, "").unwrap();
+            assert!(matches!(decide(&checks, Duration::ZERO), Step::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn ordinary_check_replies_retain_their_verdict_and_log_links() {
+        let passed = check_reply(Some(0), "\npass\tCI\turl\n \nskipping\tText\t\n", "").unwrap();
+        assert_eq!(decide(&passed, Duration::ZERO), Step::Passed);
+        let waiting = check_reply(Some(8), "pass\tCI\turl\npending\tText\t\n", "").unwrap();
+        assert_eq!(decide(&waiting, Duration::ZERO), Step::Poll);
+        let absent = check_reply(Some(1), "", "No checks reported for this branch").unwrap();
+        assert_eq!(decide(&absent, Duration::ZERO), Step::Poll);
+        assert!(matches!(
+            decide(&absent, FIRST_CHECK_LIMIT),
+            Step::GiveUp(_)
+        ));
+        assert!(check_reply(Some(1), "", "query failed").is_err());
+
+        let rows = "pass\tCI\turl\nfail\tText\thttps://github.com/o/r/actions/runs/42/job/3\n";
+        let failed = check_reply(Some(1), rows, "").unwrap();
+        let Step::Failed(failures) = decide(&failed, Duration::ZERO) else {
+            panic!("expected a failed check");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(run_id(&failures[0].link), Some("42"));
     }
 
     #[test]

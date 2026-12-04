@@ -742,6 +742,15 @@ it cannot exist under the test executable. Only the child's environment
 and panic hook change. This test does not start QEMU, exercise fallback
 discovery or check boot child registration.
 
+Another child calls the real boot rule with no workload replacement. It
+uses its own executable as the QEMU lookup result and a path beneath
+that file as the build program. It checks the Unicode `CARGO` value
+before dispatch so there is no fallback to the installed program. The
+rule must report that it could not start the build. The parent requires
+the child's confirmation within ten seconds. This covers entry into the
+boot workload and failure propagation. It does not check later builds or
+start QEMU.
+
 A separate subprocess calls actual `check()` with its real plan. At the
 entry to `runnable`, a replacement used only by this test thread records
 each step's name and action and checks the addresses of all six supplied

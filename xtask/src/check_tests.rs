@@ -691,11 +691,93 @@ impl Drop for CheckHelper {
     }
 }
 
-#[test]
-fn check_forwards_the_real_qemu_environment() {
+fn run_check_helper(command: &mut Command) -> (std::process::ExitStatus, String, String) {
     use std::io::Read;
     use std::time::{Duration, Instant};
 
+    let mut child = CheckHelper(command.spawn().expect("check helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "check helper timed out: {command:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stdout, stderr)
+}
+
+#[test]
+#[ignore = "subprocess helper for the real boot rule"]
+fn boot_rule_helper() {
+    let exe = std::env::current_exe().unwrap();
+    // cargo() falls back to PATH if the variable is missing or not Unicode.
+    let cargo = std::env::var("CARGO").expect("explicit Unicode build program");
+    assert_eq!(PathBuf::from(cargo), exe.join("missing build program"));
+    assert_eq!(
+        std::env::var_os("BISMUTH_QEMU").as_deref(),
+        Some(exe.as_os_str())
+    );
+    assert!(crate::BOOT_WORKLOAD.get().is_none());
+    let Err(Stop::Failed(reason)) = run_rule(Rule::BootTest, &RULES) else {
+        panic!("the real boot rule did not report a build failure");
+    };
+    assert!(
+        reason.starts_with("could not start cargo build: "),
+        "{reason}"
+    );
+    println!("\nBISMUTH_BOOT_RULE_BUILD_FAILED");
+}
+
+#[test]
+fn boot_rule_propagates_the_first_build_failure() {
+    let exe = std::env::current_exe().unwrap();
+    // The executable is a file, so no program can be started below it.
+    // QEMU lookup succeeds, but the first build fails before a guest starts.
+    let (status, stdout, stderr) = run_check_helper(
+        Command::new(&exe)
+            .args([
+                "--exact",
+                "check_tests::boot_rule_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_QEMU", &exe)
+            .env("CARGO", exe.join("missing build program"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert!(status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "BISMUTH_BOOT_RULE_BUILD_FAILED"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn check_forwards_the_real_qemu_environment() {
     for (value, exit, verdict) in [
         (None, 3, "boot test NOT RUN: QEMU is not installed"),
         (Some(""), 3, "boot test NOT RUN: QEMU is not installed"),
@@ -722,34 +804,7 @@ fn check_forwards_the_real_qemu_environment() {
         if let Some(value) = value {
             command.env("BISMUTH_REQUIRE_QEMU", value);
         }
-        let mut child = CheckHelper(command.spawn().expect("check helper starts"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "check helper timed out: {value:?}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let mut stdout = String::new();
-        child
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        let mut stderr = String::new();
-        child
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        let (status, stdout, stderr) = run_check_helper(&mut command);
         assert_eq!(status.code(), Some(exit), "{value:?}: {stdout}\n{stderr}");
         assert!(stderr.is_empty(), "{value:?}: {stderr}");
         let lines: Vec<_> = stdout.lines().collect();
