@@ -457,6 +457,9 @@ fn read_disk(
                 serial.write_serial("\n");
             };
 
+            #[cfg(feature = "nvme-test-console")]
+            let mut contents = crate::test_file::Contents::new();
+
             // Every request starts from the saved GPT, never a previous
             // result. A failed device command disables the queues below.
             let mut request = |target: Option<crate::test_file::ShortName>| {
@@ -470,6 +473,10 @@ fn read_disk(
                     reached,
                     clock,
                     target,
+                    #[cfg(feature = "nvme-test-console")]
+                    Some(&mut contents),
+                    #[cfg(not(feature = "nvme-test-console"))]
+                    None,
                     |line| {
                         if target.is_none() || !cfg!(feature = "nvme-test-console") {
                             show(line);
@@ -477,7 +484,11 @@ fn read_disk(
                     },
                 );
                 match result {
-                    Ok(Some(line)) => show(&line),
+                    Ok(Some(line)) => {
+                        show(&line);
+                        #[cfg(feature = "nvme-test-console")]
+                        contents.write(|text| serial.write_serial(text));
+                    }
                     Ok(None) => {}
                     Err(error) => show(&error.line(target)),
                 }
@@ -571,6 +582,7 @@ fn test_file_access(
     reached: &Reached,
     clock: &Timekeeper,
     target: Option<crate::test_file::ShortName>,
+    contents: Option<&mut crate::test_file::Contents>,
     show: impl FnMut(&crate::acpi::Line),
 ) -> Result<Option<crate::acpi::Line>, crate::test_file::Error> {
     use crate::test_file::{self, Error};
@@ -590,39 +602,46 @@ fn test_file_access(
         .map(|p| (p.index, p.unique_guid, p.first, p.last));
     let mut controller = Controller(&admin.registers);
     let capabilities = reached.values.capabilities;
-    let result = test_file::access(target, entries, ns.blocks, show, |start, sector| {
-        let command = Io::Read(Transfer {
-            namespace: ns.id,
-            start,
-            blocks: BlockCount::new(1).map_err(|_| Error::Read)?,
-            data: DataPointer {
-                prp1: io.data.physical(),
-                prp2: 0,
-            },
-        })
-        .encode();
-        disk::send(
-            &mut controller,
-            io,
-            pair,
-            command,
-            capabilities,
-            &Clock(clock),
-        )
-        .map_err(|_| Error::Read)?;
-        if admin.pair.outstanding() != 0 {
-            return Err(Error::Read);
-        }
-        read.reads += 1;
-        // send matched the completion and checked the pair is idle.
-        // Copy volatile words from the same data frame as the GPT reads
-        // before submitting another command, under the same DMA ordering.
-        for (index, word) in sector.chunks_exact_mut(4).enumerate() {
-            let value = io.data.read_u32(index * 4).ok_or(Error::Read)?;
-            word.copy_from_slice(&value.to_le_bytes());
-        }
-        Ok(())
-    });
+    let result = test_file::access(
+        target,
+        contents,
+        entries,
+        ns.blocks,
+        show,
+        |start, sector| {
+            let command = Io::Read(Transfer {
+                namespace: ns.id,
+                start,
+                blocks: BlockCount::new(1).map_err(|_| Error::Read)?,
+                data: DataPointer {
+                    prp1: io.data.physical(),
+                    prp2: 0,
+                },
+            })
+            .encode();
+            disk::send(
+                &mut controller,
+                io,
+                pair,
+                command,
+                capabilities,
+                &Clock(clock),
+            )
+            .map_err(|_| Error::Read)?;
+            if admin.pair.outstanding() != 0 {
+                return Err(Error::Read);
+            }
+            read.reads += 1;
+            // send matched the completion and checked the pair is idle.
+            // Copy volatile words from the same data frame as the GPT reads
+            // before submitting another command, under the same DMA ordering.
+            for (index, word) in sector.chunks_exact_mut(4).enumerate() {
+                let value = io.data.read_u32(index * 4).ok_or(Error::Read)?;
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            Ok(())
+        },
+    );
     if matches!(result, Err(Error::Read)) {
         // As for a failed GPT command, the device might still hold it.
         read.left = disk::Left::Disabled {

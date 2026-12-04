@@ -109,16 +109,25 @@ and two for the data. The checksum demonstrates the contents and
 does not authenticate them.
 
 Only the `nvme-file-console` boot pipes input to QEMU. The kernel built
-with `nvme-test-console` uses the ordinary read-only disk. After each
+with `nvme-test-console` uses a read-only disk with a third file. After each
 complete `BISMUTH KERNEL CONSOLE ready` line the runner sends one command
-ending in LF. `ls` lists both entries and the count. `cat ../BAD` is
+ending in LF. `ls` lists all three entries and the count. `cat ../BAD` is
 rejected before disk access. `cat EXTRA.BIN` prints `Example`. The stale
 entry beyond the end of the directory must stay invisible, so
 `cat STALE.TXT` reports `STALE.TXT not found`. The next command,
-`cat HELLO.TXT`, still prints the greeting. `exit` ends the dialogue.
-The runner checks these lines in order and rejects extra directory,
-file, error or console lines. It expects 25 reads, eleven for GPT, two
-for the listing, five for each file found and two for the missing name.
+`cat HELLO.TXT`, still prints the greeting. Then `cat LONG.TXT` prints
+the byte count and hash followed by all 520 bytes in one quoted
+`BISMUTH KERNEL FILE DATA` line. Only then does the runner send `exit`
+at the next prompt.
+
+The first 52 bytes are `BISMUTH KERNEL CONSOLE ready !!!! X64 Exception Type`.
+Neither marker starts a line. After 452 periods, `Bismuth ` ends cluster 7
+and `on disk!` starts cluster 21. The adjacent sector instead begins with
+`not here`, and bytes beyond the file in cluster 21 are 0xff. The runner
+checks the exact data and hash and rejects extra directory, file, error,
+data or console lines. It expects 33 reads, eleven for GPT, two for the
+listing, five per short file, two for the missing name and eight for
+the long file across two clusters and both copies of the FAT.
 It compares the disk bytes after boot. The usual timeout and child
 cleanup still apply.
 

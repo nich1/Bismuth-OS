@@ -227,20 +227,48 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 7]> {
 }
 pub const CONSOLE: &str = "nvme-file-console";
 pub const READY: &str = "BISMUTH KERNEL CONSOLE ready";
-pub const COMMANDS: [&[u8]; 6] = [
+pub const COMMANDS: [&[u8]; 7] = [
     b"ls\n",
     b"cat ../BAD\n",
     b"cat EXTRA.BIN\n",
     b"cat STALE.TXT\n",
     b"cat HELLO.TXT\n",
+    b"cat LONG.TXT\n",
     b"exit\n",
 ];
 
-/// Reuse the ordinary disk and its exact listing and greeting. Each operation
-/// now starts at a prompt and reads the volume header and root for itself.
+/// Add a third file only to the console disk. Keep a deleted entry
+/// between the short files and a stale entry beyond the end marker.
+fn console_disk() -> Vec<u8> {
+    let mut disk = ordinary();
+    let root = &mut disk[583 * 512..584 * 512];
+    root.copy_within(96..160, 128);
+    let long = &mut root[96..128];
+    long[..11].copy_from_slice(b"LONG    TXT");
+    long[11] = 0x20;
+    long[26..28].copy_from_slice(&7u16.to_le_bytes());
+    long[28..32].copy_from_slice(&520u32.to_le_bytes());
+    for fat in [577 * 512, 580 * 512] {
+        // Clusters 7 and 21 occupy the upper twelve bits of their pairs.
+        disk[fat + 10..fat + 12].copy_from_slice(&(21u16 << 4).to_le_bytes());
+        disk[fat + 31..fat + 33].copy_from_slice(&[0xf0, 0xff]);
+    }
+    let first = &mut disk[589 * 512..590 * 512];
+    first[..52].copy_from_slice(b"BISMUTH KERNEL CONSOLE ready !!!! X64 Exception Type");
+    first[52..504].fill(b'.');
+    first[504..].copy_from_slice(b"Bismuth ");
+    disk[590 * 512..590 * 512 + 8].copy_from_slice(b"not here");
+    let last = &mut disk[603 * 512..604 * 512];
+    last[..8].copy_from_slice(b"on disk!");
+    last[8..].fill(0xff);
+    disk
+}
+
+/// Each operation starts at a prompt and reads the volume header and root for itself.
 pub fn console(kernel: &[u8]) -> Result<Scenario> {
     let [mut run, ..] = scenarios(kernel)?;
     run.name = CONSOLE;
+    run.contents = Some(console_disk);
     // The exact console dialogue includes one missing file. It also
     // rejects every extra FILE ERROR, which ordinary boots forbid outright.
     run.absent_prefixes = &[];
@@ -253,8 +281,15 @@ pub fn console(kernel: &[u8]) -> Result<Scenario> {
     *drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
     run.image = Some(path);
     let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
-    run.lines[left] = run.lines[left].replace("reads=16 ", "reads=25 ");
-    run.lines.insert(left, "BISMUTH KERNEL CONSOLE exit".into());
+    run.lines[left] = run.lines[left].replace("reads=16 ", "reads=33 ");
+    let dots = ".".repeat(452);
+    run.lines.splice(left..left, [
+        READY.into(),
+        "BISMUTH KERNEL FILE partition=1 name=LONG.TXT bytes=520 fnv1a=0xc40e39ef8d53762".into(),
+        format!(r#"BISMUTH KERNEL FILE DATA text="BISMUTH KERNEL CONSOLE ready !!!! X64 Exception Type{dots}Bismuth on disk!""#),
+        READY.into(),
+        "BISMUTH KERNEL CONSOLE exit".into(),
+    ]);
     let file = line_starting(&run, "BISMUTH KERNEL FILE partition=")?;
     run.lines.splice(
         file..file,
@@ -270,8 +305,10 @@ pub fn console(kernel: &[u8]) -> Result<Scenario> {
     );
     let listing = line_starting(&run, "BISMUTH KERNEL DIR ")?;
     run.lines.insert(listing, READY.into());
-    let exit = line_starting(&run, "BISMUTH KERNEL CONSOLE exit")?;
-    run.lines.insert(exit, READY.into());
+    let count = line_starting(&run, "BISMUTH KERNEL DIR partition=")?;
+    run.lines[count] = "BISMUTH KERNEL DIR partition=1 files=3".into();
+    run.lines
+        .insert(count, "BISMUTH KERNEL DIR LONG.TXT bytes=520".into());
     Ok(run)
 }
 
