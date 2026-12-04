@@ -2687,7 +2687,7 @@ mod tests {
     fn fields_reserved_in_nvm_express_1_4_are_refused_before_any_read() {
         let start = "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 ";
         type Change = fn(&mut Fake);
-        let cases: [(Change, &str); 10] = [
+        let cases: [(Change, &str); 11] = [
             // The verifier's case: a 2.0 controller with 18 formats whose
             // FLBAS names format 17 by bits 6:5 and 3:0 (a later revision's
             // reading, not 1.4's): format 1 is plain 512-byte blocks, format
@@ -2710,6 +2710,12 @@ mod tests {
             ),
             (
                 |f| f.namespace[26] = 0x20,
+                "its FLBAS bits 7:5 read 0x1, reserved in NVM Express 1.4 (Figure 245), so the \
+                 format in use may not be the one bits 3:0 name",
+            ),
+            // With one format, index 1 is also invalid. Report the reserved bit first.
+            (
+                |f| f.namespace[26] = 0x21,
                 "its FLBAS bits 7:5 read 0x1, reserved in NVM Express 1.4 (Figure 245), so the \
                  format in use may not be the one bits 3:0 name",
             ),
