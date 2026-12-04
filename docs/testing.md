@@ -69,7 +69,12 @@ deleted entries, and puts different, shorter text in cluster 19 (LBA
 the GPT's eleven (volume header, directory, both FAT entries and data).
 The third stops after the directory. The host tests check absolute byte
 offsets without calling the kernel reader. The volume is attached
-read-only and the ordinary kernel has no file test enabled.
+read-only and the ordinary kernel has no file test enabled. After each
+of the six boots the runner compares the whole image with the generated
+bytes before checking the serial output. A host test runs this loop with
+private copies of all six images and the middle-bus disk. It substitutes
+the boot operation to check that unchanged disks pass and a one-byte
+change stops the loop, even when the serial output is also wrong.
 
 The fourth uses QEMU's blkdebug filter to fail reads overlapping sector
 587. Firmware also reads across this sector, so the error stays active.
