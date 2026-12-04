@@ -404,3 +404,77 @@ fn finding_the_file_size_reports_a_failed_rewind() {
     );
     assert_eq!(CALLS.take(), [Call::Set(u64::MAX), Call::Get, Call::Set(0)]);
 }
+
+#[cfg(test)]
+#[test]
+fn a_failed_read_after_one_byte_keeps_the_error_and_closes_the_file() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Read(*mut Protocol, usize, *mut c_void),
+        Close(*mut Protocol),
+    }
+    std::thread_local! {
+        static CALLS: std::cell::RefCell<Vec<Call>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const DEVICE_ERROR: Status = (1 << (usize::BITS - 1)) | 7;
+
+    /// # Safety
+    /// The caller supplies a writable count and a destination with room
+    /// for that many bytes, as required by the file protocol.
+    unsafe extern "efiapi" fn read(
+        file: *mut Protocol,
+        size: *mut usize,
+        buffer: *mut c_void,
+    ) -> Status {
+        // SAFETY: read_exact passes its local count by mutable reference.
+        let count = unsafe { &mut *size };
+        let call = CALLS.with_borrow_mut(|calls| {
+            calls.push(Call::Read(file, *count, buffer));
+            calls.len()
+        });
+        if call == 1 && *count > 0 {
+            // SAFETY: the request has room for the single byte returned.
+            unsafe { buffer.cast::<u8>().write(0xAB) };
+            *count = 1;
+            return SUCCESS;
+        }
+        *count = 0;
+        // A retry must not look like the original failure.
+        if call == 2 { DEVICE_ERROR } else { NOT_FOUND }
+    }
+
+    extern "efiapi" fn close(file: *mut Protocol) -> Status {
+        CALLS.with_borrow_mut(|calls| calls.push(Call::Close(file)));
+        SUCCESS
+    }
+
+    let mut protocol = Protocol {
+        revision: 0,
+        open: None,
+        close: Some(close),
+        _delete: 0,
+        read: Some(read),
+        _write: 0,
+        get_position: None,
+        set_position: None,
+    };
+    let mut bytes = [0xEE_u8; 3];
+    let buffer = NonNull::from(&mut bytes).cast::<u8>();
+    let handle = NonNull::from(&mut protocol);
+    let file = File(handle);
+    // SAFETY: buffer points to the entire writable array for this call.
+    let result = unsafe { file.read_exact(buffer, bytes.len()) };
+    drop(file);
+
+    let start = buffer.as_ptr();
+    assert_eq!(
+        CALLS.take(),
+        [
+            Call::Read(handle.as_ptr(), 3, start.cast()),
+            Call::Read(handle.as_ptr(), 2, start.wrapping_add(1).cast()),
+            Call::Close(handle.as_ptr()),
+        ]
+    );
+    assert_eq!(result, Err(Failure::Firmware(Step::Read, DEVICE_ERROR)));
+    assert_eq!(bytes, [0xAB, 0xEE, 0xEE]);
+}
