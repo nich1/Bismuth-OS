@@ -1579,3 +1579,128 @@ fn non_canonical_addresses_are_not_mapped() {
     assert_eq!(translate(&mut memory, root, 0x0001_0000_0000_0000), None);
     assert_eq!(translate(&mut memory, root, 0xFFFF_0000_0000_0000), None);
 }
+
+#[test]
+fn user_pages_are_lower_half_nonzero_and_never_writable_code() {
+    let mut m = Memory::new(8);
+    for (va, pa, p, why) in [
+        (0, PAGE, READ, UserError::OutsideUser),
+        (1 << 47, PAGE, READ, UserError::OutsideUser),
+        (0xffff_8000_0000_0000, PAGE, READ, UserError::OutsideUser),
+        (PAGE, PAGE, ALL, UserError::WritableCode),
+        (PAGE + 1, PAGE, READ, UserError::Mapping(Error::Unaligned)),
+        (PAGE, 1, READ, UserError::Mapping(Error::Unaligned)),
+        (
+            PAGE,
+            1 << 52,
+            READ,
+            UserError::Mapping(Error::PhysicalTooLarge),
+        ),
+    ] {
+        assert_eq!(map_user_page(&mut m, BASE, va, pa, p), Err(why));
+        assert_eq!(m.taken(), 0);
+    }
+    for (va, pa, p) in [
+        (PAGE, PAGE, READ),
+        (2 * PAGE, 3 * PAGE, READ_WRITE),
+        (3 * PAGE, 4 * PAGE, READ_EXECUTE),
+        ((1 << 47) - PAGE, (1 << 52) - PAGE, READ_EXECUTE),
+    ] {
+        map_user_page(&mut m, BASE, va, pa, p).unwrap();
+        assert_eq!(
+            translate_access(&mut m, BASE, va + 37),
+            Some((pa + 37, p, true))
+        );
+        assert_eq!(translate(&mut m, BASE, va + 37), Some((pa + 37, p)));
+        let before = m.frames.clone();
+        assert_eq!(
+            map_user_page(&mut m, BASE, va, 0, READ),
+            Err(UserError::Mapping(Error::AlreadyMapped(va)))
+        );
+        assert_eq!(m.frames, before);
+    }
+    assert_eq!(translate_access(&mut m, BASE, 0), None);
+}
+
+#[test]
+fn every_level_restricts_user_access_and_no_parent_is_widened() {
+    for level in 0..4 {
+        for (clear, set, p) in [
+            (4, 0, READ),
+            (WRITABLE, 0, READ_WRITE),
+            (0, NO_EXECUTE, READ_EXECUTE),
+        ] {
+            let (mut m, path) = lone();
+            for (f, i) in path {
+                m.frames[f][i] |= 4;
+            }
+            let (f, i) = path[level];
+            m.frames[f][i] = (m.frames[f][i] & !clear) | set;
+            let expected = Permissions {
+                write: clear != WRITABLE,
+                execute: set == 0,
+            };
+            assert_eq!(
+                translate_access(&mut m, BASE, LONE),
+                Some((0x9_8000, expected, clear != 4))
+            );
+            if level < 3 {
+                let before = m.frames.clone();
+                assert_eq!(
+                    map_user_page(&mut m, BASE, LONE + PAGE, PAGE, p),
+                    Err(UserError::RestrictedParent)
+                );
+                assert_eq!(m.frames, before);
+                if clear != 4 {
+                    map_user_page(&mut m, BASE, LONE + PAGE, PAGE, READ).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn user_mapper_keeps_supervisor_and_large_pages_and_reports_exhaustion() {
+    let mut m = Memory::new(6);
+    map(&mut m, BASE, 0xffff_8000_0000_0000, PAGE, PAGE, READ).unwrap();
+    let upper = m.frames[0][256..].to_vec();
+    map_user_page(&mut m, BASE, PAGE, 0, READ).unwrap();
+    assert_eq!(&m.frames[0][256..], upper);
+    assert_eq!(
+        translate_access(&mut m, BASE, 0xffff_8000_0000_0000),
+        Some((PAGE, READ, false))
+    );
+    for left in 0..3 {
+        let mut m = Memory::new(left);
+        assert_eq!(
+            map_user_page(&mut m, BASE, PAGE, 0, READ),
+            Err(UserError::Mapping(Error::OutOfFrames))
+        );
+        assert_eq!(m.taken(), left);
+        assert_eq!(translate_access(&mut m, BASE, PAGE), None);
+    }
+    for level in [1, 2] {
+        let (mut m, path) = lone();
+        for (f, i) in path {
+            m.frames[f][i] |= 4;
+        }
+        let (f, i) = path[level];
+        m.frames[f][i] = PRESENT | WRITABLE | 4 | PAGE_SIZE_BIT;
+        let mask = if level == 1 { (1 << 30) - 1 } else { LARGE - 1 };
+        assert_eq!(
+            translate_access(&mut m, BASE, LONE),
+            Some((LONE & mask, ALL, true))
+        );
+        let before = m.frames.clone();
+        assert_eq!(
+            map_user_page(&mut m, BASE, LONE, PAGE, READ),
+            Err(UserError::Mapping(Error::LargePage(LONE)))
+        );
+        assert_eq!(m.frames, before);
+        m.frames[f][i] &= !4;
+        assert_eq!(
+            translate_access(&mut m, BASE, LONE),
+            Some((LONE & mask, ALL, false))
+        );
+    }
+}
