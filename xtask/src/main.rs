@@ -4601,6 +4601,11 @@ fn check_steps() -> Vec<Step> {
         cargo_step("unit tests (elf)", vec!["test", "--package", "bismuth-elf"]),
         cargo_step("lints (elf)", lints("bismuth-elf", &["--all-targets"])),
         cargo_step(
+            "unit tests (fat32)",
+            vec!["test", "--package", "bismuth-fat32"],
+        ),
+        cargo_step("lints (fat32)", lints("bismuth-fat32", &["--all-targets"])),
+        cargo_step(
             "unit tests (frames)",
             vec!["test", "--package", "bismuth-frames"],
         ),
