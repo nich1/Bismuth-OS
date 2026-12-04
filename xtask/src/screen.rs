@@ -133,7 +133,13 @@ impl Monitor {
     /// QEMU runs in, and returns the file's bytes.
     pub fn screendump(&mut self, root: &Path, path: &str) -> Result<Vec<u8>> {
         let full = root.join(path);
-        let _ = std::fs::remove_file(&full);
+        // The monitor also returns a prompt on failure. Never read a
+        // previous picture as the result of a failed command.
+        if let Err(error) = std::fs::remove_file(&full)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("could not remove old picture at {path}: {error}"));
+        }
         self.command(&format!("screendump {path}"))?;
         std::fs::read(&full).map_err(|error| format!("QEMU wrote no picture at {path}: {error}"))
     }
@@ -367,6 +373,120 @@ pub fn kernel_text(serial: &str, first: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CaptureDir(std::path::PathBuf);
+
+    impl CaptureDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "bismuth-capture-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for CaptureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // The peer returns a prompt even when it writes no image, as QEMU does.
+    // Count commands until the real monitor closes its end of the connection.
+    fn capture(dir: &Path, write_picture: bool) -> (Result<Vec<u8>>, usize) {
+        use std::io::{BufRead, BufReader};
+        let listener = Listener::new().unwrap();
+        let limit = Duration::from_secs(5);
+        let socket =
+            TcpStream::connect_timeout(&listener.listener.local_addr().unwrap(), limit).unwrap();
+        socket.set_read_timeout(Some(limit)).unwrap();
+        socket.set_write_timeout(Some(limit)).unwrap();
+        std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let mut peer = BufReader::new(socket);
+                peer.get_mut().write_all(PROMPT).unwrap();
+                let mut count = 0;
+                loop {
+                    let mut line = String::new();
+                    if peer.read_line(&mut line).unwrap() == 0 {
+                        return count;
+                    }
+                    assert_eq!(line, "screendump test.ppm\n");
+                    count += 1;
+                    if write_picture {
+                        let path = dir.join("test.ppm");
+                        assert!(!path.exists(), "old picture still present at capture");
+                        std::fs::write(path, b"fresh").unwrap();
+                    }
+                    peer.get_mut().write_all(PROMPT).unwrap();
+                }
+            });
+            let mut monitor = listener.accept(limit).unwrap();
+            let result = monitor.settled_screendump(dir, "test.ppm", Duration::ZERO, 1);
+            drop(monitor);
+            (result, peer.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn capture_replaces_old_bytes_and_requires_a_new_picture() {
+        let dir = CaptureDir::new();
+        let file = dir.0.join("test.ppm");
+        assert_eq!(capture(&dir.0, true), (Ok(b"fresh".to_vec()), 2));
+        std::fs::write(&file, b"old").unwrap();
+        assert_eq!(capture(&dir.0, true), (Ok(b"fresh".to_vec()), 2));
+        let (result, commands) = capture(&dir.0, false);
+        assert_eq!(commands, 1);
+        assert!(
+            result
+                .unwrap_err()
+                .starts_with("QEMU wrote no picture at test.ppm: ")
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn capture_stops_before_the_command_if_removal_fails() {
+        let dir = CaptureDir::new();
+        let path = dir.0.join("test.ppm");
+        std::fs::create_dir(&path).unwrap();
+        let (result, commands) = capture(&dir.0, false);
+        assert_eq!(commands, 0);
+        assert!(
+            result
+                .unwrap_err()
+                .starts_with("could not remove old picture at test.ppm: ")
+        );
+        assert!(path.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_cannot_settle_on_a_locked_readable_picture() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = CaptureDir::new();
+        let path = dir.0.join("test.ppm");
+        std::fs::write(&path, b"old").unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let (result, commands) = capture(&dir.0, false);
+        assert!(
+            result
+                .unwrap_err()
+                .starts_with("could not remove old picture at test.ppm: ")
+        );
+        assert_eq!(commands, 0);
+        assert_eq!(std::fs::read(path).unwrap(), b"old");
+    }
 
     #[test]
     fn a_ppm_file_reads_back() {
