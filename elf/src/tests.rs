@@ -543,3 +543,188 @@ fn placement_uses_virtual_addresses_not_physical_ones() {
         [place::KERNEL_BASE + 0x1000, place::KERNEL_BASE + 0x2000]
     );
 }
+
+mod user_image {
+    use super::*;
+    use crate::place::user::{Error as Refusal, plan};
+    use crate::place::{PAGE_SIZE, Placed};
+
+    const WINDOW: core::ops::Range<u64> = 0x201000..0x204000;
+
+    #[test]
+    fn exact_plan() {
+        let mut rw = data();
+        rw.memory_size = 0x1ec0;
+        let file = build(&[code(), Ph { kind: 0, ..note() }, rw]);
+        let image = plan(&file, WINDOW, LEN, 3).unwrap();
+        assert_eq!(image.entry, ENTRY);
+        assert_eq!(image.placement.pages(), 3);
+        assert_eq!(
+            image.placement.segments(),
+            &[
+                Placed {
+                    segment: 0,
+                    page: 0x201000,
+                    pages: 1,
+                    start: 0x100,
+                    offset: 0x100,
+                    file_size: 0x40,
+                    flags: Flags {
+                        read: true,
+                        write: false,
+                        execute: true
+                    }
+                },
+                Placed {
+                    segment: 1,
+                    page: 0x202000,
+                    pages: 2,
+                    start: 0x140,
+                    offset: 0x140,
+                    file_size: 0x20,
+                    flags: Flags {
+                        read: true,
+                        write: true,
+                        execute: false
+                    }
+                },
+            ]
+        );
+        assert_eq!(
+            plan(&file, WINDOW, LEN - 1, 3).unwrap_err(),
+            Refusal::FileLimit
+        );
+        assert_eq!(plan(&file, WINDOW, LEN, 2).unwrap_err(), Refusal::PageLimit);
+        rw.memory_size += 1;
+        assert_eq!(reject(&[code(), rw]), Refusal::OutsideWindow);
+    }
+
+    fn reject(headers: &[Ph]) -> Refusal {
+        plan(&build(headers), WINDOW, LEN, 3).unwrap_err()
+    }
+
+    #[test]
+    fn static_subset() {
+        let mut file = build(&[code()]);
+        file[0] = 0;
+        assert_eq!(
+            plan(&file, WINDOW, LEN, 3).unwrap_err(),
+            Refusal::Malformed(Error::BadSignature)
+        );
+        let mut file = build(&[code()]);
+        put16(&mut file, 16, 3);
+        assert_eq!(
+            plan(&file, WINDOW, LEN, 3).unwrap_err(),
+            Refusal::NotExecutable
+        );
+        for kind in [2, 3, 4, 7, u32::MAX] {
+            assert_eq!(
+                reject(&[code(), Ph { kind, ..note() }]),
+                Refusal::UnsupportedHeader
+            );
+        }
+        for flags in [0, 1, 2, 3, 7, 0x104] {
+            assert_eq!(
+                reject(&[code(), Ph { flags, ..data() }]),
+                Refusal::Permissions
+            );
+        }
+        let empty = Ph {
+            memory_size: 0,
+            file_size: 0,
+            ..data()
+        };
+        let file = build(&[
+            empty,
+            code(),
+            Ph {
+                flags: 4,
+                file_size: 0,
+                ..data()
+            },
+        ]);
+        let image = plan(&file, WINDOW, LEN, 2).unwrap();
+        assert_eq!(image.placement.segments()[0].segment, 1);
+        assert_eq!(image.placement.segments()[1].file_size, 0);
+    }
+
+    #[test]
+    fn whole_disjoint_pages() {
+        let file = build(&[code()]);
+        for window in [
+            0..0x203000,
+            0x201001..0x203000,
+            0x201000..0x201fff,
+            4096..(1 << 47) + 1,
+        ] {
+            assert_eq!(
+                plan(&file, window, LEN, 3).unwrap_err(),
+                Refusal::OutsideWindow
+            );
+        }
+        assert!(plan(&file, PAGE_SIZE..1 << 47, LEN, 1).is_ok());
+        // Adjacent pages are disjoint in either header order.
+        assert!(plan(&build(&[data(), code()]), WINDOW, LEN, 2).is_ok());
+        let shared = Ph {
+            address: 0x201140,
+            ..data()
+        };
+        assert_eq!(reject(&[code(), shared]), Refusal::SharedPage);
+        assert_eq!(reject(&[shared, code()]), Refusal::SharedPage);
+        assert_eq!(
+            reject(&[
+                code(),
+                Ph {
+                    address: 0x202141,
+                    align: 1,
+                    ..data()
+                }
+            ]),
+            Refusal::PageOffsetMismatch
+        );
+        let huge = Ph {
+            memory_size: u64::MAX - data().address,
+            ..data()
+        };
+        assert_eq!(reject(&[code(), huge]), Refusal::OutsideWindow);
+    }
+
+    #[test]
+    fn entry_requires_executable_file_bytes() {
+        let mut file = build(&[
+            Ph {
+                memory_size: 0x80,
+                ..code()
+            },
+            data(),
+        ]);
+        for entry in [0x2010ff, 0x201140, 0x201180, 0x202140] {
+            put64(&mut file, 24, entry);
+            assert_eq!(plan(&file, WINDOW, LEN, 3).unwrap_err(), Refusal::Entry);
+        }
+        for entry in [0x201100, 0x20113f] {
+            put64(&mut file, 24, entry);
+            assert!(plan(&file, WINDOW, LEN, 3).is_ok());
+        }
+    }
+
+    #[test]
+    fn fixed_segment_budget() {
+        let mut file = build(&[code(); 8]);
+        file.resize(1024, 0);
+        file.copy_within(64..120, 512);
+        for i in 0..9 {
+            put64(
+                &mut file,
+                PH_AT + i * 56 + 16,
+                0x201100 + i as u64 * PAGE_SIZE,
+            );
+        }
+        assert!(plan(&file, PAGE_SIZE..1 << 47, 1024, 8).is_ok());
+        put16(&mut file, 56, 9);
+        assert_eq!(
+            plan(&file, PAGE_SIZE..1 << 47, 1024, 9).unwrap_err(),
+            Refusal::SegmentLimit
+        );
+    }
+}

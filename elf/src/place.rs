@@ -12,6 +12,8 @@ use crate::{Elf, FileType, Flags, Segment};
 #[cfg(test)]
 mod tests;
 
+pub mod user;
+
 /// The lowest address the kernel may use: the start of the top 2 GiB of the
 /// address range, where the kernel is linked (see `docs/decisions.md`).
 pub const KERNEL_BASE: u64 = 0xFFFF_FFFF_8000_0000;
