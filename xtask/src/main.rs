@@ -3120,6 +3120,41 @@ fn pci_devices(kernel: &[u8]) -> Result<Scenario> {
     Ok(devices)
 }
 
+/// Identify the controller normally, then refuse the namespace before
+/// creating an I/O queue. The 512-byte GPT image must never be parsed.
+fn nvme_1k(kernel: &[u8]) -> Result<Scenario> {
+    let mut run = pci_devices(kernel)?;
+    run.name = "nvme-1k";
+    let image = format!("{SCENARIO_DISKS}/nvme-1k.img");
+    for arg in &mut run.devices {
+        if arg.starts_with("if=none,id=nv0,") {
+            *arg = format!("if=none,id=nv0,format=raw,readonly=on,file={image}");
+        } else if arg.starts_with("nvme,") {
+            *arg = arg.replace(
+                "logical_block_size=512",
+                "logical_block_size=1024,physical_block_size=1024",
+            );
+        }
+    }
+    run.image = Some(image);
+    let namespace = line_starting(&run, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    let screen = line_starting(&run, "BISMUTH KERNEL SCREEN ")?;
+    run.lines[screen] = screen_line(
+        device_area_before_screen(true, 1) + QEMU_NVME_BYTES,
+        TABLE_FRAMES_TAKEN + NVME_ADMIN_FRAMES,
+    );
+    run.lines.splice(namespace..screen, [
+        "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 its blocks are 1024 bytes, not 512 or 4096, which the kernel reads".into(),
+        "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its admin queues, no I/O queue".into(),
+    ]);
+    run.absent_prefixes = &[
+        "BISMUTH KERNEL NVME NAMESPACE 0000:",
+        "BISMUTH KERNEL NVME IO",
+        "BISMUTH KERNEL GPT",
+    ];
+    Ok(run)
+}
+
 /// Advertise a controller memory buffer and attach the GPT disk read-only.
 /// After reset the driver refuses to start its own queues.
 fn nvme_cmb(kernel: &[u8]) -> Result<Scenario> {
@@ -3243,6 +3278,7 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         host,
         nvme_middle_bus(kernel)?,
         nvme_cmb(kernel)?,
+        nvme_1k(kernel)?,
     ])
 }
 
@@ -3661,6 +3697,7 @@ fn run_scenarios(
                 | "nvme-file-bad-backup"
                 | "nvme-middle-bus"
                 | "nvme-cmb"
+                | "nvme-1k"
         ) {
             let path = scenario
                 .image
@@ -6615,6 +6652,72 @@ mod tests {
     }
 
     #[test]
+    fn nvme_1k_refuses_the_namespace_after_identifying_the_controller() {
+        let cases = pci_scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|r| r.name == "nvme-1k")
+            .expect("missing namespace refusal boot");
+        assert_eq!(run.exit_code, KERNEL_SUCCESS_EXIT);
+        assert_eq!(
+            run.devices,
+            [
+                "-device",
+                "qemu-xhci,addr=0x4",
+                "-drive",
+                "if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-1k.img",
+                "-device",
+                "nvme,serial=bismuth0,mdts=7,logical_block_size=1024,physical_block_size=1024,drive=nv0,addr=0x5",
+            ]
+        );
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-1k.img")
+        );
+        assert_eq!(run.contents.unwrap()(), crate::gpt_image::image());
+        let ordinary = &cases[0].lines;
+        let at = super::line_starting(&cases[0], "BISMUTH KERNEL NVME NAMESPACE ").unwrap();
+        let screen = super::line_starting(&cases[0], "BISMUTH KERNEL SCREEN ").unwrap();
+        assert_eq!(run.lines[..at], ordinary[..at]);
+        assert_eq!(run.lines[at - 1], super::NVME_IDENTIFY);
+        let refusal = "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 its blocks are 1024 bytes, not 512 or 4096, which the kernel reads";
+        let left = "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its admin queues, no I/O queue";
+        assert_eq!(run.lines[at..at + 2], [refusal, left]);
+        assert_eq!(
+            run.lines[at + 2],
+            ordinary[screen].replace("inuse+12]", "inuse+9]")
+        );
+        assert_eq!(run.lines[at + 3..], ordinary[screen + 1..]);
+        let mut check = Scenario::new("namespace", None, String::new(), 65);
+        check.lines = run.lines[at..at + 2].to_vec();
+        check.absent_prefixes = run.absent_prefixes;
+        let good = format!("{refusal}\n{left}\n");
+        assert_eq!(super::boot_failure(&check, Some(65), &good), None);
+        for bad in [
+            format!("{left}\n"),
+            format!("{left}\n{refusal}\n"),
+            good.replace("1024 bytes", "2048 bytes"),
+            good.replace("reads=0", "reads=1"),
+            good.replace("kept=3", "kept=6"),
+            good.replace("no I/O queue", "I/O queue pair 1"),
+            format!("{good}BISMUTH KERNEL NVME IO ERROR: failed\n"),
+            format!("{good}BISMUTH KERNEL GPT ERROR: block-size\n"),
+        ] {
+            assert!(
+                super::boot_failure(&check, Some(65), &bad).is_some(),
+                "{bad}"
+            );
+        }
+        for unexpected in &ordinary[at..screen - 1] {
+            let bad = format!("{good}{unexpected}\n");
+            assert!(
+                super::boot_failure(&check, Some(65), &bad).is_some(),
+                "{unexpected}"
+            );
+        }
+    }
+
+    #[test]
     fn nvme_cmb_refuses_after_reset_and_never_reports_a_disk_read() {
         let cases = pci_scenarios(&two_segment_kernel()).unwrap();
         let run = cases
@@ -6738,7 +6841,8 @@ mod tests {
                 "pci-bridge",
                 "pci-host-bridge",
                 "nvme-middle-bus",
-                "nvme-cmb"
+                "nvme-cmb",
+                "nvme-1k"
             ]
         );
         let (devices, bridge, host) = (&all[0], &all[1], &all[2]);
@@ -7624,6 +7728,7 @@ mod tests {
                 .chain([
                     super::nvme_middle_bus(&kernel).unwrap(),
                     super::nvme_cmb(&kernel).unwrap(),
+                    super::nvme_1k(&kernel).unwrap(),
                 ])
         };
         #[derive(Clone, Copy)]
