@@ -3560,18 +3560,10 @@ fn boot_scenarios(update: bool) -> Result<()> {
         all.push(fault_scenario(fault, &file)?);
     }
     check_scenario_counts(all.len(), DELIBERATE_FAULTS.len())?;
-    let total = all.len();
-    let mut measured = figures::Measured::new();
-    let mut failed = Vec::new();
-    for scenario in all {
-        let started = Instant::now();
-        let disk = scenario_disk(&scenario)?;
+    run_scenarios(all, update, |scenario| {
+        let disk = scenario_disk(scenario)?;
         let picture_path = format!("{SCREEN_CAPTURES}/{}.ppm", scenario.name);
-        let Booted {
-            status,
-            serial,
-            picture,
-        } = boot(
+        boot(
             &disk,
             scenario.cpu,
             scenario.memory,
@@ -3583,10 +3575,32 @@ fn boot_scenarios(update: bool) -> Result<()> {
                 .map(|marker| (marker, picture_path.as_str())),
             scenario.machine,
             &scenario.devices,
-        )?;
+        )
+    })
+}
+
+// Host tests replace the boot, keeping the same post-boot checks and ordering.
+fn run_scenarios(
+    all: Vec<Scenario>,
+    update: bool,
+    mut run: impl FnMut(&Scenario) -> Result<Booted>,
+) -> Result<()> {
+    let total = all.len();
+    let mut measured = figures::Measured::new();
+    let mut failed = Vec::new();
+    for scenario in all {
+        let started = Instant::now();
+        let Booted {
+            status,
+            serial,
+            picture,
+        } = run(&scenario)?;
         if matches!(
             scenario.name,
-            "nvme-file-error"
+            "nvme-file"
+                | "nvme-file-moved"
+                | "nvme-file-missing"
+                | "nvme-file-error"
                 | "nvme-file-bad-primary"
                 | "nvme-file-bad-backup"
                 | "nvme-middle-bus"
@@ -7471,6 +7485,116 @@ mod tests {
                     .contains(&"BISMUTH KERNEL FILE partition=")
             );
         }
+    }
+
+    #[test]
+    fn runner_checks_read_only_images_after_boot() {
+        use std::fs;
+        struct Images(std::path::PathBuf);
+        impl Drop for Images {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bismuth-runner-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let images = Images(dir);
+        let kernel = two_segment_kernel();
+        let cases = || {
+            super::file_image::scenarios(&kernel)
+                .unwrap()
+                .into_iter()
+                .chain([super::nvme_middle_bus(&kernel).unwrap()])
+        };
+        #[derive(Clone, Copy)]
+        enum Disk {
+            Clean,
+            Changed,
+            Removed,
+        }
+        // The second boot stops the loop before it can consult the stack snapshot.
+        let check = |mut case: Scenario, disk: Disk, serial: &str| {
+            let name = case.name;
+            let path = images.0.join(name);
+            if case.image.is_some() {
+                case.image = Some(path.to_str().unwrap().to_owned());
+            }
+            case.lines = vec!["booted".into()];
+            let stop = Scenario::new("stop", None, String::new(), 65);
+            let mut visited = Vec::new();
+            let error = super::run_scenarios(vec![case, stop], false, |run| {
+                visited.push(run.name);
+                if run.name == "stop" {
+                    return Err("next boot".into());
+                }
+                if let Some(make) = run.contents {
+                    let mut bytes = make();
+                    fs::write(&path, &bytes).unwrap();
+                    match disk {
+                        Disk::Clean => {}
+                        Disk::Changed => {
+                            bytes[587 * 512] ^= 1;
+                            fs::write(&path, bytes).unwrap();
+                        }
+                        Disk::Removed => fs::remove_file(&path).unwrap(),
+                    }
+                }
+                Ok(super::Booted {
+                    status: Some(run.exit_code),
+                    serial: serial.into(),
+                    picture: None,
+                })
+            })
+            .unwrap_err();
+            let expected = if error == "next boot" {
+                vec![name, "stop"]
+            } else {
+                vec![name]
+            };
+            assert_eq!(visited, expected, "{name}: {error}");
+            error
+        };
+        for case in cases() {
+            assert_eq!(check(case, Disk::Clean, "booted\n"), "next boot");
+        }
+        // A changed disk takes precedence even when the serial check would fail.
+        for serial in ["booted\n", ""] {
+            for case in cases() {
+                let path = images.0.join(case.name);
+                assert_eq!(
+                    check(case, Disk::Changed, serial),
+                    format!("read-only test disk changed: {}", path.display())
+                );
+            }
+        }
+        let first = || cases().next().unwrap();
+        let lost = images.0.join("nvme-file");
+        assert!(
+            check(first(), Disk::Removed, "booted\n")
+                .starts_with(&format!("could not check {}: ", lost.display()))
+        );
+        let mut missing = first();
+        missing.image = None;
+        assert_eq!(
+            check(missing, Disk::Clean, "booted\n"),
+            "missing read-only test disk"
+        );
+        let mut missing = first();
+        missing.contents = None;
+        assert_eq!(
+            check(missing, Disk::Clean, "booted\n"),
+            "missing read-only test contents"
+        );
+        let mut other = first();
+        other.name = "nvme-file-unrelated";
+        assert_eq!(check(other, Disk::Changed, ""), "next boot");
     }
 
     #[test]
