@@ -3370,7 +3370,7 @@ of 0xFFFFFF, though a disk of 2048 blocks could be given in CHS (the
 verifier's reading of UEFI, from memory); the firmware accepts it, and the
 kernel's reader does not look at the CHS fields.
 
-**One file from a test disk.** Only the `nvme-test-file` test kernel,
+**A directory and one file from a test disk.** Only the `nvme-test-file` test kernel,
 which also enables `qemu-exit`, reads a file. The boot test supplies
 private, read-only images made by `xtask/src/file_image.rs`. This is a
 demonstration on controlled input. The partition ID is a selector, not
@@ -3393,7 +3393,29 @@ bus-master shutdown path. A refused file needs no reset.
 The layout follows the FAT specification, version 1.03, sections
 "Boot Sector and BPB", "FAT Data Structure" and "FAT Directory Structure".
 The volume has 960 sectors, one reserved, two three-sector FATs, one
-sector for 16 root entries and one sector per cluster. The reader looks
+sector for 16 root entries and one sector per cluster. Before looking up
+the file, the kernel lists supported entries in slot order from that same
+root sector. It skips deleted slots and stops at the first zero entry
+byte. It shows only archive entries (attribute 0x20) with an uppercase
+short name made of letters, digits, hyphens and underscores. Each field
+has its trailing spaces removed. The base name must be nonempty and a
+dot is printed only for a nonempty extension. The byte size comes from
+the directory entry. Listing a size does not cause a data read or verify
+the listed file's allocation.
+
+On `nvme-file` the kernel prints the listing before the file contents.
+
+```text
+BISMUTH KERNEL DIR HELLO.TXT bytes=19
+BISMUTH KERNEL DIR EXTRA.BIN bytes=7
+BISMUTH KERNEL DIR partition=1 files=2
+```
+
+The empty root gives just the count line with `files=0`. A damaged GPT
+copy prevents listing. A later file-data read error leaves the listing
+visible. Only the test kernel emits these lines.
+
+For the separate payload read, the reader looks
 for the exact short name `HELLO   TXT`, stops at the end of the directory,
 skips deleted entries and refuses a duplicate. It accepts only the
 fixture's archive attribute, a single data cluster and 1 to 64 printable
@@ -3401,7 +3423,7 @@ ASCII bytes without a double quote. Both packed 12-bit FAT entries must
 agree on an end marker. No chain is followed. The reader checks the
 fields it relies on, not every byte or every other file's allocation.
 
-On `nvme-file` the kernel prints
+The payload line on `nvme-file` is
 `BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text="Hello from Bismuth!"`.
 On `nvme-file-moved` it finds the entry in slot 3 instead of slot 0
 and reads `Moved on disk!` from cluster 19 instead of 5. These two

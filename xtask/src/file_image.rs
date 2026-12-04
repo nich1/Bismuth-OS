@@ -53,17 +53,40 @@ fn image(file: Option<(usize, u16, &[u8])>) -> Vec<u8> {
     disk
 }
 
+/// A second file beyond a deleted slot and stale bytes beyond the end.
+fn ordinary() -> Vec<u8> {
+    let mut disk = image(Some((0, 5, b"Hello from Bismuth!")));
+    for fat in [577 * 512, 580 * 512] {
+        // Cluster 19, the upper 12 bits of the pair at byte 28.
+        disk[fat + 28..fat + 30].copy_from_slice(&[0xf0, 0xff]);
+    }
+    let root = &mut disk[583 * 512..584 * 512];
+    root[32] = 0xe5;
+    let extra = &mut root[64..96];
+    extra[..11].copy_from_slice(b"EXTRA   BIN");
+    extra[11] = 0x20;
+    extra[26..28].copy_from_slice(&19u16.to_le_bytes());
+    extra[28..32].copy_from_slice(&7u32.to_le_bytes());
+    // Slot 3 stays zero. Slot 4 would look like another file if scanned.
+    root.copy_within(64..96, 128);
+    root[128..139].copy_from_slice(b"STALE   TXT");
+    disk[601 * 512..601 * 512 + 7].copy_from_slice(b"Example");
+    disk
+}
+
 /// Keep the file and both entry arrays intact. Only the low bit of one
 /// header's CRC-32 field (UEFI 2.10, table 5.5) differs from nvme-file.
 fn damaged_header(lba: u64) -> Vec<u8> {
-    let mut disk = image(Some((0, 5, b"Hello from Bismuth!")));
+    let mut disk = ordinary();
     disk[(lba * gpt_image::BLOCK_BYTES) as usize + 16] ^= 1;
     disk
 }
 
 pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
+    let two = &["HELLO.TXT bytes=19", "EXTRA.BIN bytes=7"];
     let case = |name: &'static str,
                 contents: fn() -> Vec<u8>,
+                directory: Option<&[&str]>,
                 line: &str,
                 reads: u8|
      -> Result<Scenario> {
@@ -102,6 +125,17 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
         run.contents = Some(contents);
         run.lines
             .insert(left, format!("BISMUTH KERNEL FILE {line}"));
+        if let Some(entries) = directory {
+            let mut listing = entries
+                .iter()
+                .map(|entry| format!("BISMUTH KERNEL DIR {entry}"))
+                .collect::<Vec<_>>();
+            listing.push(format!(
+                "BISMUTH KERNEL DIR partition=1 files={}",
+                entries.len()
+            ));
+            run.lines.splice(left..left, listing);
+        }
         run.absent_prefixes = if line.starts_with("ERROR:") {
             &["BISMUTH KERNEL FILE partition="]
         } else {
@@ -112,7 +146,7 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
     // One valid header still lets the GPT reader list the partitions.
     // Stop there, after block zero, two headers and one array (four reads).
     let refused = |name, contents, copy: &str, health: &str| -> Result<Scenario> {
-        let mut run = case(name, contents, "ERROR: unsupported test volume", 7)?;
+        let mut run = case(name, contents, None, "ERROR: unsupported test volume", 7)?;
         let table = line_starting(&run, "BISMUTH KERNEL GPT ")?;
         run.lines[table] = format!(
             "BISMUTH KERNEL GPT 0000:00:05.0 copy={copy} mbr=protective disk={} entries={} used={} {health}",
@@ -125,25 +159,29 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
     Ok([
         case(
             "nvme-file",
-            || image(Some((0, 5, b"Hello from Bismuth!"))),
+            ordinary,
+            Some(two),
             "partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"",
             16,
         )?,
         case(
             "nvme-file-moved",
             || image(Some((3, 19, b"Moved on disk!"))),
+            Some(&["HELLO.TXT bytes=14"]),
             "partition=1 name=HELLO.TXT bytes=14 text=\"Moved on disk!\"",
             16,
         )?,
         case(
             "nvme-file-missing",
             || image(None),
+            Some(&[]),
             "ERROR: HELLO.TXT not found",
             13,
         )?,
         case(
             "nvme-file-error",
-            || image(Some((0, 5, b"Hello from Bismuth!"))),
+            ordinary,
+            Some(two),
             "ERROR: test disk read failed",
             15,
         )?,
@@ -164,6 +202,24 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 6]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_image_directory_has_two_files_and_a_stale_entry_after_the_end() {
+        let disk = ordinary();
+        let root = &disk[583 * 512..584 * 512];
+        assert_eq!(&root[..12], b"HELLO   TXT\x20");
+        assert_eq!(&root[26..32], &[5, 0, 19, 0, 0, 0]);
+        assert_eq!(root[32], 0xe5);
+        assert_eq!(&root[64..76], b"EXTRA   BIN\x20");
+        assert_eq!(&root[84..86], &[0, 0]);
+        assert_eq!(&root[90..96], &[19, 0, 7, 0, 0, 0]);
+        assert_eq!(root[96], 0);
+        assert_eq!(&root[128..140], b"STALE   TXT\x20");
+        for fat in [577 * 512, 580 * 512] {
+            assert_eq!(&disk[fat + 28..fat + 30], &[0xf0, 0xff]);
+        }
+        assert_eq!(&disk[601 * 512..601 * 512 + 7], b"Example");
+    }
 
     #[test]
     fn file_image_layout_is_pinned_at_absolute_disk_offsets() {
