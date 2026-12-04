@@ -3874,17 +3874,22 @@ fn scenario_disk(scenario: &Scenario) -> Result<String> {
 /// kernel, before it stops the processor for good.
 const FIRMWARE_EXCEPTION: &str = "!!!! X64 Exception Type";
 
+/// The processor may already have stopped, so the last line need not
+/// have a newline. The marker in the middle of a line is ordinary text.
+fn firmware_exception(serial: &[u8]) -> Option<&[u8]> {
+    serial
+        .split(|&byte| byte == b'\n')
+        .find(|line| line.starts_with(FIRMWARE_EXCEPTION.as_bytes()))
+}
+
 /// Says why a boot that ended with exit code `status` (`None` for a hang)
 /// and printed `serial` does not meet `scenario`, or `None` if it does.
 fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Option<String> {
     let Some(code) = status else {
-        if let Some(line) = serial
-            .lines()
-            .find(|line| line.contains(FIRMWARE_EXCEPTION))
-        {
+        if let Some(line) = firmware_exception(serial.as_bytes()) {
             return Some(format!(
                 "the firmware reported a processor exception and QEMU was stopped: {}",
-                line.trim()
+                String::from_utf8_lossy(line).trim_end()
             ));
         }
         return Some(format!(
@@ -4073,11 +4078,9 @@ fn boot(
         })
     };
     let faulted = || {
-        captured.lock().is_ok_and(|bytes| {
-            bytes
-                .windows(FIRMWARE_EXCEPTION.len())
-                .any(|window| window == FIRMWARE_EXCEPTION.as_bytes())
-        })
+        captured
+            .lock()
+            .is_ok_and(|bytes| firmware_exception(&bytes).is_some())
     };
 
     let mut monitor = match &listener {

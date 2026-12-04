@@ -1213,6 +1213,102 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+const QUOTED_EXCEPTION: &str =
+    "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=23 text=\"!!!! X64 Exception Type\"";
+
+/// Give boot time to inspect the output while the native child is still live.
+/// Natural expiry prints a final line even if the runner misses a real report.
+#[test]
+#[ignore = "serial output stand-in for the firmware exception test"]
+fn firmware_serial_child() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let report = std::env::var("BISMUTH_SERIAL_REPORT").unwrap();
+    println!("\nBISMUTH BOOT OK\r\n{QUOTED_EXCEPTION}\r");
+    if report == "yes" {
+        print!("!!!! X64 Excep");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        print!("tion Type");
+    }
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_secs(if report == "yes" { 5 } else { 1 }));
+    println!("BISMUTH KERNEL OK");
+}
+
+#[test]
+fn boot_stops_only_on_a_firmware_exception_at_line_start() {
+    let mut scenario = Scenario::new("serial", None, QUOTED_EXCEPTION.into(), 0);
+    scenario.lines.push("BISMUTH KERNEL OK".into());
+    for report in ["no", "yes"] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "check_tests::firmware_serial_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_SERIAL_REPORT", report);
+        BOOT_COMMAND_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(command));
+        let result = crate::boot(
+            "unused",
+            None,
+            "unused",
+            None,
+            false,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(crate::CHILDREN.list().is_empty());
+        let reason = crate::boot_failure(&scenario, result.status, &result.serial);
+        if report == "no" {
+            assert_eq!(reason, None, "{}", result.serial);
+            assert_eq!(result.status, Some(0));
+        } else {
+            assert_eq!(result.status, None);
+            assert!(
+                result.serial.ends_with("\n!!!! X64 Exception Type"),
+                "{}",
+                result.serial
+            );
+            assert_eq!(
+                reason.as_deref(),
+                Some(
+                    "the firmware reported a processor exception and QEMU was stopped: !!!! X64 Exception Type"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn firmware_exception_diagnostic_uses_the_first_report_line() {
+    let scenario = Scenario::new("serial", None, String::new(), 0);
+    let reason = |serial: &str| crate::boot_failure(&scenario, None, serial).unwrap();
+    for prefix in ["", "noise\n", "noise\r\n"] {
+        assert_eq!(
+            reason(&format!(
+                "{prefix}!!!! X64 Exception Type - first\r\n!!!! X64 Exception Type - second"
+            )),
+            "the firmware reported a processor exception and QEMU was stopped: !!!! X64 Exception Type - first"
+        );
+    }
+    for text in [
+        QUOTED_EXCEPTION,
+        " !!!! X64 Exception Type",
+        "noise\r!!!! X64 Exception Type",
+        "!!!! X64 Exception Typ",
+    ] {
+        assert!(reason(text).contains("did not exit"), "{text}");
+    }
+}
+
 /// Native stand-in for QEMU. Stdin is null in boot, so readiness and the
 /// fallback release use files. Its own deadline also bounds orphan lifetime
 /// if the parent is killed or registration loses ownership of the child.
