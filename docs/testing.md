@@ -111,12 +111,16 @@ does not authenticate them.
 Only the `nvme-file-console` boot pipes input to QEMU. The kernel built
 with `nvme-test-console` uses the ordinary read-only disk. After each
 complete `BISMUTH KERNEL CONSOLE ready` line the runner sends one command
-ending in LF. `ls` lists both entries and the count. `cat EXTRA.BIN` is
-rejected. `cat HELLO.TXT` prints the greeting. `exit` ends the dialogue.
+ending in LF. `ls` lists both entries and the count. `cat ../BAD` is
+rejected before disk access. `cat EXTRA.BIN` prints `Example`. The stale
+entry beyond the end of the directory must stay invisible, so
+`cat STALE.TXT` reports `STALE.TXT not found`. The next command,
+`cat HELLO.TXT`, still prints the greeting. `exit` ends the dialogue.
 The runner checks these lines in order and rejects extra directory,
-file or console lines. It expects 18 reads, eleven for GPT, two for the
-listing and five for the named file. It compares the disk bytes after
-boot. The usual timeout and child cleanup still apply.
+file, error or console lines. It expects 25 reads, eleven for GPT, two
+for the listing, five for each file found and two for the missing name.
+It compares the disk bytes after boot. The usual timeout and child
+cleanup still apply.
 
 `nvme-middle-bus` requires the driver to reach the earlier NVMe controller
 through its own bus mapping after walking the USB bus. The test checks

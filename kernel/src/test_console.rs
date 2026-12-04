@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::test_file::ShortName;
 use crate::timing::{Counter, Tally, turn_limit};
 use bismuth_timers::{Rate, Rounding};
 
@@ -15,7 +16,7 @@ const LINE_BYTES: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Command {
     List,
-    Cat,
+    Cat(ShortName),
 }
 
 /// Run at most eight lines, including rejected ones. A command returns
@@ -71,7 +72,9 @@ pub fn run(
         }
         let request = match &bytes[..len] {
             b"ls" if !invalid => Some(Command::List),
-            b"cat HELLO.TXT" if !invalid => Some(Command::Cat),
+            [b'c', b'a', b't', b' ', name @ ..] if !invalid => {
+                ShortName::parse(name).map(Command::Cat)
+            }
             b"exit" if !invalid => {
                 emit("BISMUTH KERNEL CONSOLE exit\n");
                 return;
@@ -132,16 +135,36 @@ mod tests {
     fn only_complete_exact_commands_dispatch_and_exit_stops_input() {
         let input = b"cat HELLO.TXT\r\nls\rcat EXTRA.BIN\nexit\nls\n";
         let (calls, output, read) = session(input, true);
-        assert_eq!(calls, [Command::Cat, Command::List]);
         assert_eq!(
-            output,
-            [READY, READY, READY, REJECTED, READY, EXIT].concat()
+            calls,
+            [
+                Command::Cat(ShortName::parse(b"HELLO.TXT").unwrap()),
+                Command::List,
+                Command::Cat(ShortName::parse(b"EXTRA.BIN").unwrap()),
+            ]
         );
+        assert_eq!(output, [READY, READY, READY, READY, EXIT].concat());
         assert_eq!(&input[read..], b"ls\n");
         assert_eq!(
             session(b"ls\ncat HELLO.TXT\n", false),
             (vec![Command::List], READY.into(), 3)
         );
+    }
+
+    #[test]
+    fn cat_passes_the_exact_short_name_and_stops_on_a_disk_error() {
+        let input = b"cat A\ncat AZ09_-12.3_X\r\ncat STALE.TXT\nexit\n";
+        let (calls, output, _) = session(input, true);
+        assert_eq!(
+            calls,
+            [
+                Command::Cat(ShortName::parse(b"A").unwrap()),
+                Command::Cat(ShortName::parse(b"AZ09_-12.3_X").unwrap()),
+                Command::Cat(ShortName::parse(b"STALE.TXT").unwrap()),
+            ]
+        );
+        assert_eq!(output, [READY, READY, READY, READY, EXIT].concat());
+        assert_eq!(session(input, false), (vec![calls[0]], READY.into(), 6));
     }
 
     #[test]
@@ -151,6 +174,25 @@ mod tests {
             b"\x80ls",
             b"l\ts",
             b"cat hello.txt",
+            b"cat ../BAD",
+            b"cat A/B",
+            b"cat A\\B",
+            b"cat *.TXT",
+            b"cat A?",
+            b"cat",
+            b"cat ",
+            b"cat  A",
+            b"cat A ",
+            b"cat A B",
+            b"cat .TXT",
+            b"cat A.",
+            b"cat A.B.C",
+            b"cat 123456789",
+            b"cat A.1234",
+            b"cat A\0",
+            b"cat \xffA",
+            b"cat A\tB",
+            b"CAT A",
             b"ls ",
             b"",
             b"exit\x7f",

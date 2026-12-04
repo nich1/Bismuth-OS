@@ -3415,7 +3415,7 @@ The empty root gives just the count line with `files=0`. A damaged GPT
 copy prevents listing. A later file-data read error leaves the listing
 visible. Only the test kernel emits these lines.
 
-For the separate payload read, the reader looks
+For the automatic payload read, the reader looks
 for the exact short name `HELLO   TXT`, stops at the end of the directory,
 skips deleted entries and refuses a duplicate. It accepts only the
 fixture's archive attribute and 1 to 1024 printable ASCII bytes without
@@ -3451,16 +3451,24 @@ the directory and file automatically. After the GPT report, wait for
 `BISMUTH KERNEL CONSOLE ready` on COM1 before sending each line.
 
 - `ls` reads the volume header and root, then stops after the count.
-- `cat HELLO.TXT` checks the volume and root again, then reads and
-  reports the named file using the same size, chain and text checks.
+- `cat NAME` checks the volume and root again and reads the exact name.
+  For example, `cat EXTRA.BIN` prints `Example`. The same size, chain and
+  printable text checks apply to every selected file.
 - `exit` resumes the rest of the boot. No command writes to the disk.
 
-Other input, including `cat EXTRA.BIN`, is rejected without disk access.
+Use the displayed spelling with one to eight uppercase ASCII letters,
+digits, underscores or hyphens, optionally followed by a dot and one to
+three more such characters. Paths, extra spaces and wildcards are
+rejected before disk access. The reader compares all eleven padded
+bytes and refuses duplicate matches. A missing name returns to the
+prompt after the root read. The stale entry after the end marker does
+not make `STALE.TXT` available.
+
 The reader uses the saved GPT and existing queue pair on each request.
 A device read failure ends the session and follows the same reset and
 bus-master shutdown path as the automatic read. The scripted boot
-completes 18 reads, eleven for GPT, two for the listing and five for
-the file.
+completes 25 reads, eleven for GPT, two for the listing, five each for
+`EXTRA.BIN` and `HELLO.TXT`, and two for the missing file.
 
 The session polls COM1 with interrupts off. Prompts and replies go
 only to the serial port, so repeated requests cannot exhaust the early
