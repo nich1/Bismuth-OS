@@ -225,6 +225,55 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 7]> {
         )?,
     ])
 }
+pub const CONSOLE: &str = "nvme-file-console";
+pub const READY: &str = "BISMUTH KERNEL CONSOLE ready";
+pub const COMMANDS: [&[u8]; 4] = [b"ls\n", b"cat EXTRA.BIN\n", b"cat HELLO.TXT\n", b"exit\n"];
+
+/// Reuse the ordinary disk and its exact listing and greeting. Each operation
+/// now starts at a prompt and reads the volume header and root for itself.
+pub fn console(kernel: &[u8]) -> Result<Scenario> {
+    let [mut run, ..] = scenarios(kernel)?;
+    run.name = CONSOLE;
+    let path = format!("{SCENARIO_DISKS}/{CONSOLE}.img");
+    let drive = run
+        .devices
+        .iter_mut()
+        .find(|arg| arg.starts_with("if=none,id=nv0,"))
+        .ok_or("missing console drive")?;
+    *drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
+    run.image = Some(path);
+    let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
+    run.lines[left] = run.lines[left].replace("reads=16 ", "reads=18 ");
+    run.lines.insert(left, "BISMUTH KERNEL CONSOLE exit".into());
+    let file = line_starting(&run, "BISMUTH KERNEL FILE partition=")?;
+    run.lines.splice(
+        file..file,
+        [
+            READY.into(),
+            "BISMUTH KERNEL CONSOLE rejected".into(),
+            READY.into(),
+        ],
+    );
+    let listing = line_starting(&run, "BISMUTH KERNEL DIR ")?;
+    run.lines.insert(listing, READY.into());
+    let exit = line_starting(&run, "BISMUTH KERNEL CONSOLE exit")?;
+    run.lines.insert(exit, READY.into());
+    Ok(run)
+}
+
+/// Count only complete prompt lines. The same bytes can be polled many
+/// times, and a prompt can arrive in several reads.
+pub fn prompted(bytes: &[u8], sent: usize) -> bool {
+    bytes
+        .split_inclusive(|&byte| byte == b'\n')
+        .filter(|line| {
+            line.strip_suffix(b"\n")
+                .is_some_and(|line| line.strip_suffix(b"\r").unwrap_or(line) == READY.as_bytes())
+        })
+        .count()
+        == sent + 1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

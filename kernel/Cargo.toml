@@ -81,6 +81,8 @@ frames-no-room = []
 nvme-stale-frames = []
 # Only the private QEMU FAT12 test disks. No normal kernel reads a file.
 nvme-test-file = ["qemu-exit"]
+# Bounded serial commands on that same controlled test disk only.
+nvme-test-console = ["nvme-test-file"]
 # With `qemu-exit`: halt instead of making QEMU exit, once the kernel has
 # printed its last line (its normal end, an error or a fault), so the boot
 # test can capture the screen and then end QEMU itself. Only the boot test

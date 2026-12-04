@@ -173,12 +173,13 @@ fn fat_entry(
 
 /// Select by GPT identifier and check the entire extent before the first
 /// read. Locations below are partition-relative until the call to read.
-pub fn hello(
+pub fn access(
+    list_only: bool,
     entries: impl Iterator<Item = (u32, Guid, u64, u64)>,
     blocks: u64,
     emit: impl FnMut(&Line),
     mut read: impl FnMut(u64, &mut Sector) -> Result<(), Error>,
-) -> Result<Line, Error> {
+) -> Result<Option<Line>, Error> {
     let mut matching = entries.filter(|e| e.1 == ID);
     let (index, _, first, last) = matching.next().ok_or(Error::Partition)?;
     if matching.next().is_some() || first != FIRST || last != FIRST + SECTORS - 1 || last >= blocks
@@ -199,6 +200,9 @@ pub fn hello(
     }
     get(ROOT, &mut sector)?;
     list(&sector, index, emit);
+    if list_only {
+        return Ok(None);
+    }
     let (cluster, length) = find(&sector)?;
     // Validate the entire bounded chain in both FATs before reading data.
     let mut link = |at| {
@@ -249,7 +253,7 @@ pub fn hello(
     if length > MAX_QUOTED {
         line.push(" fnv1a=").push_hex(hash.value());
     }
-    Ok(line)
+    Ok(Some(line))
 }
 
 #[cfg(test)]
@@ -298,7 +302,8 @@ mod tests {
 
     fn observe(disk: &[Sector], emit: impl FnMut(&Line)) -> (Result<String, Error>, Vec<u64>) {
         let mut reads = Vec::new();
-        let result = hello(
+        let result = access(
+            false,
             [(0, Guid::ZERO, 64, 575), PART].into_iter(),
             2048,
             emit,
@@ -309,7 +314,35 @@ mod tests {
                 Ok(())
             },
         );
-        (result.map(|line| line.as_str().to_owned()), reads)
+        (result.map(|line| line.unwrap().as_str().to_owned()), reads)
+    }
+
+    #[test]
+    fn listing_stops_after_the_root_even_when_the_payload_is_invalid() {
+        let disk = image(5, 0, &[0xff]);
+        let mut lines = Vec::new();
+        let mut reads = Vec::new();
+        let result = access(
+            true,
+            [PART].into_iter(),
+            1536,
+            |line| lines.push(line.as_str().to_owned()),
+            |at, bytes| {
+                reads.push(at);
+                *bytes = disk[at as usize - 576];
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(reads, [576, 583]);
+        assert_eq!(
+            lines,
+            [
+                "BISMUTH KERNEL DIR HELLO.TXT bytes=1",
+                "BISMUTH KERNEL DIR partition=1 files=1"
+            ]
+        );
+        assert_eq!(run(&disk).0, Err(Error::Text));
     }
 
     fn put(root: &mut Sector, slot: usize, name: &[u8; 11], attr: u8, size: u32) {
@@ -421,7 +454,8 @@ mod tests {
             (vec![PART], 1535),
         ] {
             assert_eq!(
-                hello(
+                access(
+                    false,
                     entries.into_iter(),
                     blocks,
                     |_| panic!("unexpected listing"),
@@ -588,7 +622,8 @@ mod tests {
         for fail in 0..8 {
             let mut calls = 0;
             let mut listing = Vec::new();
-            let result = hello(
+            let result = access(
+                false,
                 [PART].into_iter(),
                 1536,
                 |line| listing.push(line.as_str().to_owned()),

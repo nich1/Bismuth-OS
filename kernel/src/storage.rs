@@ -449,10 +449,51 @@ fn read_disk(
         if read.left == disk::Left::Io
             && let Some((frames, pair)) = io.as_mut()
         {
-            let line = test_file_line(
-                &mut read, buffer, frames, pair, admin, config, reached, clock, serial,
+            #[cfg(not(feature = "nvme-test-console"))]
+            let show = |line: &crate::acpi::Line| crate::print_line(serial, line);
+            #[cfg(feature = "nvme-test-console")]
+            let show = |line: &crate::acpi::Line| {
+                serial.write_serial(line.as_str());
+                serial.write_serial("\n");
+            };
+
+            // Every request starts from the saved GPT, never a previous
+            // result. A failed device command disables the queues below.
+            let mut request = |list_only: bool| {
+                let result = test_file_access(
+                    &mut read,
+                    buffer,
+                    frames,
+                    pair,
+                    admin,
+                    config,
+                    reached,
+                    clock,
+                    list_only,
+                    |line| {
+                        if list_only || !cfg!(feature = "nvme-test-console") {
+                            show(line);
+                        }
+                    },
+                );
+                match result {
+                    Ok(Some(line)) => show(&line),
+                    Ok(None) => {}
+                    Err(error) => show(&error.line()),
+                }
+                read.left == disk::Left::Io
+            };
+            #[cfg(not(feature = "nvme-test-console"))]
+            request(false);
+            #[cfg(feature = "nvme-test-console")]
+            crate::test_console::run(
+                clock.rate,
+                clock.counter,
+                || clock.read(),
+                || serial.read_byte(),
+                |s| serial.write_serial(s),
+                |cmd| request(matches!(cmd, crate::test_console::Command::List)),
             );
-            crate::print_line(serial, &line);
         }
         io
     };
@@ -517,7 +558,7 @@ fn stale_io_frames(
 /// already printed, and the entry array is still the reader's final copy.
 #[cfg(feature = "nvme-test-file")]
 #[allow(clippy::too_many_arguments)]
-fn test_file_line(
+fn test_file_access(
     read: &mut disk::Read,
     buffer: &[u8],
     io: &mut QueueFrames,
@@ -526,27 +567,27 @@ fn test_file_line(
     config: &mut ecam::Config<'_>,
     reached: &Reached,
     clock: &Timekeeper,
-    serial: &serial::Com1,
-) -> crate::acpi::Line {
+    list_only: bool,
+    show: impl FnMut(&crate::acpi::Line),
+) -> Result<Option<crate::acpi::Line>, crate::test_file::Error> {
     use crate::test_file::{self, Error};
     use bismuth_nvme::{BlockCount, DataPointer, Io, Transfer};
 
     let (Ok(ns), Some(Ok(bismuth_gpt::Outcome::Found(table)))) = (&read.namespace, &read.table)
     else {
-        return Error::Partition.line();
+        return Err(Error::Partition);
     };
     // The successful GPT reads already established that a block fits
     // both the transfer limit and the single-page data frame.
     if ns.block_shift != 9 || table.primary.is_err() || table.backup.is_err() {
-        return Error::Volume.line();
+        return Err(Error::Volume);
     }
     let entries = table
         .partitions(buffer)
         .map(|p| (p.index, p.unique_guid, p.first, p.last));
     let mut controller = Controller(&admin.registers);
     let capabilities = reached.values.capabilities;
-    let show = |line: &crate::acpi::Line| crate::print_line(serial, line);
-    let result = test_file::hello(entries, ns.blocks, show, |start, sector| {
+    let result = test_file::access(list_only, entries, ns.blocks, show, |start, sector| {
         let command = Io::Read(Transfer {
             namespace: ns.id,
             start,
@@ -579,19 +620,14 @@ fn test_file_line(
         }
         Ok(())
     });
-    match result {
-        Ok(line) => line,
-        Err(error) => {
-            if error == Error::Read {
-                // As for a failed GPT command, the device might still hold it.
-                read.left = disk::Left::Disabled {
-                    reset: nvme::reset(&mut controller, capabilities, &Clock(clock)),
-                    master: found::stop_bus_mastering(config),
-                };
-            }
-            error.line()
-        }
+    if matches!(result, Err(Error::Read)) {
+        // As for a failed GPT command, the device might still hold it.
+        read.left = disk::Left::Disabled {
+            reset: nvme::reset(&mut controller, capabilities, &Clock(clock)),
+            master: found::stop_bus_mastering(config),
+        };
     }
+    result
 }
 
 /// Three frames lent to the controller: a submission queue, a completion

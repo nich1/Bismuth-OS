@@ -108,6 +108,16 @@ for the volume header and root, four for the two links in both FATs
 and two for the data. The checksum demonstrates the contents and
 does not authenticate them.
 
+Only the `nvme-file-console` boot pipes input to QEMU. The kernel built
+with `nvme-test-console` uses the ordinary read-only disk. After each
+complete `BISMUTH KERNEL CONSOLE ready` line the runner sends one command
+ending in LF. `ls` lists both entries and the count. `cat EXTRA.BIN` is
+rejected. `cat HELLO.TXT` prints the greeting. `exit` ends the dialogue.
+The runner checks these lines in order and rejects extra directory,
+file or console lines. It expects 18 reads, eleven for GPT, two for the
+listing and five for the named file. It compares the disk bytes after
+boot. The usual timeout and child cleanup still apply.
+
 `nvme-middle-bus` requires the driver to reach the earlier NVMe controller
 through its own bus mapping after walking the USB bus. The test checks
 its address through Identify, both GPT copies and the final queue state,
@@ -128,7 +138,7 @@ requires the refusal, zero completed reads and no GPT or I/O queue line.
 The ordinary GPT bytes are for 512-byte blocks. The test compares the
 read-only image after boot without expecting the kernel to parse it.
 
-There are sixty-eight scenarios: the fifty-six rows of the table in
+There are sixty-nine scenarios: the fifty-seven rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -147,7 +157,7 @@ interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
 before reading the good one, one whose table of tables names nine tables
 the kernel may not read, of which it prints eight skip lines and then
-the count of the rest, seventeen with devices added
+the count of the rest, eighteen with devices added
 to the machine (an
 NVMe and a USB controller, the NVMe controller's disk a partition table
 the test writes; the same with the frames the NVMe driver
@@ -155,7 +165,7 @@ takes next filled first with a stale completion queue's entries, by the
 kernel's `nvme-stale-frames` feature; the same with the table's primary
 header damaged, so the kernel uses the backup, and with a blank disk,
 both read-only; the independent `sfdisk` image on 4096-byte blocks,
-also read-only; the seven read-only file tests above; a USB controller behind a bridge
+also read-only; the seven read-only file tests and the serial dialogue above; a USB controller behind a bridge
 behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots; two sibling root ports with a read-only
 NVMe disk on bus 01 and USB on bus 02; a root-bus controller with a

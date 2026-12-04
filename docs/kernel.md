@@ -3445,6 +3445,32 @@ root, one sector of each FAT and the file data. With no entry on
 `BISMUTH KERNEL FILE ERROR: HELLO.TXT not found`. All six driver frames
 stay in use. No command writes the disk.
 
+**Serial commands on the test disk.** The opt-in `nvme-test-console`
+kernel enables `nvme-test-file` but waits for requests instead of printing
+the directory and file automatically. After the GPT report, wait for
+`BISMUTH KERNEL CONSOLE ready` on COM1 before sending each line.
+
+- `ls` reads the volume header and root, then stops after the count.
+- `cat HELLO.TXT` checks the volume and root again, then reads and
+  reports the named file using the same size, chain and text checks.
+- `exit` resumes the rest of the boot. No command writes to the disk.
+
+Other input, including `cat EXTRA.BIN`, is rejected without disk access.
+The reader uses the saved GPT and existing queue pair on each request.
+A device read failure ends the session and follows the same reset and
+bus-master shutdown path as the automatic read. The scripted boot
+completes 18 reads, eleven for GPT, two for the listing and five for
+the file.
+
+The session polls COM1 with interrupts off. Prompts and replies go
+only to the serial port, so repeated requests cannot exhaust the early
+screen replay buffer. Ordinary boot diagnostics still reach the screen.
+The session accepts up to eight lines of at most 32 printable bytes.
+A carriage return, line feed or CRLF ends a line. Each line has a 30-second
+deadline and a poll limit. The session reads at most 512 bytes including
+line endings. Input is not echoed. This is a test interface
+for the controlled disk only.
+
 **Where the rules come from, for the first read.** Checked against the
 NVM Express 1.4 text: the Identify command's single-page buffer, CNS
 00h and 02h and the 1.0/1.1 note (5.15.1, Figure 244); the active list's

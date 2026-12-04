@@ -63,6 +63,7 @@ scenario nvme-file: all
 scenario nvme-file-bad-backup: all
 scenario nvme-file-bad-primary: all
 scenario nvme-file-chain: all
+scenario nvme-file-console: all
 scenario nvme-file-error: all
 scenario nvme-file-missing: all
 scenario nvme-file-moved: all

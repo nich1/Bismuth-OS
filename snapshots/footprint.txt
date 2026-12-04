@@ -69,6 +69,7 @@ unsafe attributes in kernel/src/serial.rs: 0
 unsafe attributes in kernel/src/space.rs: 0
 unsafe attributes in kernel/src/storage.rs: 0
 unsafe attributes in kernel/src/takeover.rs: 0
+unsafe attributes in kernel/src/test_console.rs: 0
 unsafe attributes in kernel/src/test_file.rs: 0
 unsafe attributes in kernel/src/timing.rs: 0
 unsafe attributes in kernel/src/vectors.rs: 0
@@ -149,10 +150,11 @@ unsafe blocks in kernel/src/physical.rs: 14
 unsafe blocks in kernel/src/port.rs: 3
 unsafe blocks in kernel/src/proof.rs: 0
 unsafe blocks in kernel/src/screen.rs: 0
-unsafe blocks in kernel/src/serial.rs: 3
+unsafe blocks in kernel/src/serial.rs: 4
 unsafe blocks in kernel/src/space.rs: 0
 unsafe blocks in kernel/src/storage.rs: 6
 unsafe blocks in kernel/src/takeover.rs: 6
+unsafe blocks in kernel/src/test_console.rs: 0
 unsafe blocks in kernel/src/test_file.rs: 0
 unsafe blocks in kernel/src/timing.rs: 0
 unsafe blocks in kernel/src/vectors.rs: 4
@@ -237,6 +239,7 @@ unsafe extern blocks in kernel/src/serial.rs: 0
 unsafe extern blocks in kernel/src/space.rs: 0
 unsafe extern blocks in kernel/src/storage.rs: 0
 unsafe extern blocks in kernel/src/takeover.rs: 0
+unsafe extern blocks in kernel/src/test_console.rs: 0
 unsafe extern blocks in kernel/src/test_file.rs: 0
 unsafe extern blocks in kernel/src/timing.rs: 0
 unsafe extern blocks in kernel/src/vectors.rs: 1
@@ -321,6 +324,7 @@ unsafe fn declarations in kernel/src/serial.rs: 0
 unsafe fn declarations in kernel/src/space.rs: 0
 unsafe fn declarations in kernel/src/storage.rs: 1
 unsafe fn declarations in kernel/src/takeover.rs: 0
+unsafe fn declarations in kernel/src/test_console.rs: 0
 unsafe fn declarations in kernel/src/test_file.rs: 0
 unsafe fn declarations in kernel/src/timing.rs: 0
 unsafe fn declarations in kernel/src/vectors.rs: 1
@@ -405,6 +409,7 @@ unsafe impls in kernel/src/serial.rs: 0
 unsafe impls in kernel/src/space.rs: 0
 unsafe impls in kernel/src/storage.rs: 0
 unsafe impls in kernel/src/takeover.rs: 1
+unsafe impls in kernel/src/test_console.rs: 0
 unsafe impls in kernel/src/test_file.rs: 0
 unsafe impls in kernel/src/timing.rs: 0
 unsafe impls in kernel/src/vectors.rs: 0
