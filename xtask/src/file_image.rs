@@ -227,13 +227,23 @@ pub fn scenarios(kernel: &[u8]) -> Result<[Scenario; 7]> {
 }
 pub const CONSOLE: &str = "nvme-file-console";
 pub const READY: &str = "BISMUTH KERNEL CONSOLE ready";
-pub const COMMANDS: [&[u8]; 4] = [b"ls\n", b"cat EXTRA.BIN\n", b"cat HELLO.TXT\n", b"exit\n"];
+pub const COMMANDS: [&[u8]; 6] = [
+    b"ls\n",
+    b"cat ../BAD\n",
+    b"cat EXTRA.BIN\n",
+    b"cat STALE.TXT\n",
+    b"cat HELLO.TXT\n",
+    b"exit\n",
+];
 
 /// Reuse the ordinary disk and its exact listing and greeting. Each operation
 /// now starts at a prompt and reads the volume header and root for itself.
 pub fn console(kernel: &[u8]) -> Result<Scenario> {
     let [mut run, ..] = scenarios(kernel)?;
     run.name = CONSOLE;
+    // The exact console dialogue includes one missing file. It also
+    // rejects every extra FILE ERROR, which ordinary boots forbid outright.
+    run.absent_prefixes = &[];
     let path = format!("{SCENARIO_DISKS}/{CONSOLE}.img");
     let drive = run
         .devices
@@ -243,7 +253,7 @@ pub fn console(kernel: &[u8]) -> Result<Scenario> {
     *drive = format!("if=none,id=nv0,format=raw,readonly=on,file={path}");
     run.image = Some(path);
     let left = line_starting(&run, "BISMUTH KERNEL NVME LEFT ")?;
-    run.lines[left] = run.lines[left].replace("reads=16 ", "reads=18 ");
+    run.lines[left] = run.lines[left].replace("reads=16 ", "reads=25 ");
     run.lines.insert(left, "BISMUTH KERNEL CONSOLE exit".into());
     let file = line_starting(&run, "BISMUTH KERNEL FILE partition=")?;
     run.lines.splice(
@@ -251,6 +261,10 @@ pub fn console(kernel: &[u8]) -> Result<Scenario> {
         [
             READY.into(),
             "BISMUTH KERNEL CONSOLE rejected".into(),
+            READY.into(),
+            r#"BISMUTH KERNEL FILE partition=1 name=EXTRA.BIN bytes=7 text="Example""#.into(),
+            READY.into(),
+            "BISMUTH KERNEL FILE ERROR: STALE.TXT not found".into(),
             READY.into(),
         ],
     );

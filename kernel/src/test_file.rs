@@ -38,18 +38,28 @@ pub enum Error {
 }
 
 impl Error {
-    /// A refusal never echoes bytes from the disk.
-    pub fn line(self) -> Line {
+    /// Only a validated request name may appear in a refusal.
+    pub fn line(self, target: Option<ShortName>) -> Line {
         let mut line = Line::new("BISMUTH KERNEL FILE ERROR: ");
-        line.push(match self {
-            Self::Partition => "expected one test data partition",
-            Self::Volume => "unsupported test volume",
-            Self::Missing => "HELLO.TXT not found",
-            Self::Entry => "invalid HELLO.TXT entry",
-            Self::Chain => "invalid HELLO.TXT cluster chain",
-            Self::Text => "invalid HELLO.TXT text",
-            Self::Read => "test disk read failed",
-        });
+        match self {
+            Self::Partition => line.push("expected one test data partition"),
+            Self::Volume => line.push("unsupported test volume"),
+            Self::Read => line.push("test disk read failed"),
+            error => {
+                if error != Self::Missing {
+                    line.push("invalid ");
+                }
+                if let Some(name) = target {
+                    name.write(&mut line);
+                }
+                line.push(match error {
+                    Self::Missing => " not found",
+                    Self::Entry => " entry",
+                    Self::Chain => " cluster chain",
+                    _ => " text",
+                })
+            }
+        };
         line
     }
 }
@@ -83,8 +93,48 @@ fn name_part(field: &[u8]) -> Option<&str> {
         .then_some(text)
 }
 
+/// The canonical 8.3 spelling in an eleven-byte FAT directory field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ShortName([u8; 11]);
+
+impl ShortName {
+    pub fn parse(input: &[u8]) -> Option<Self> {
+        let mut parts = input.split(|&b| b == b'.');
+        let base = parts.next()?;
+        let extension = parts.next();
+        if !(1..=8).contains(&base.len())
+            || extension.is_some_and(|part| !(1..=3).contains(&part.len()))
+            || parts.next().is_some()
+            || input.contains(&b' ')
+        {
+            return None;
+        }
+        let ext = extension.unwrap_or_default();
+        name_part(base)?;
+        name_part(ext)?;
+        let mut field = [b' '; 11];
+        field[..base.len()].copy_from_slice(base);
+        field[8..8 + ext.len()].copy_from_slice(ext);
+        Some(Self(field))
+    }
+
+    fn write(self, line: &mut Line) -> bool {
+        let (Some(base), Some(ext)) = (name_part(&self.0[..8]), name_part(&self.0[8..])) else {
+            return false;
+        };
+        if base.is_empty() {
+            return false;
+        }
+        line.push(base);
+        if !ext.is_empty() {
+            line.push(".").push(ext);
+        }
+        true
+    }
+}
+
 // List metadata from the root already in memory. No file's size here
-// authorizes a read. The HELLO.TXT lookup checks its own limits below.
+// authorizes a read. The named lookup checks its own limits below.
 fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
     let mut count = 0;
     for entry in root.chunks_exact(32) {
@@ -94,17 +144,11 @@ fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
         if entry[0] == 0xe5 || entry[11] != 0x20 {
             continue;
         }
-        let (Some(base), Some(extension)) = (name_part(&entry[..8]), name_part(&entry[8..11]))
-        else {
-            continue;
-        };
-        if base.is_empty() {
-            continue;
-        }
         let mut line = Line::new("BISMUTH KERNEL DIR ");
-        line.push(base);
-        if !extension.is_empty() {
-            line.push(".").push(extension);
+        let mut field = [0; 11];
+        field.copy_from_slice(&entry[..11]);
+        if !ShortName(field).write(&mut line) {
+            continue;
         }
         let size = u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]);
         line.push(" bytes=").push_decimal(size.into());
@@ -120,13 +164,13 @@ fn list(root: &Sector, index: u32, mut emit: impl FnMut(&Line)) {
 
 // FAT short directory entries. A zero first byte ends the directory,
 // even if bytes resembling another live entry follow it.
-fn find(root: &Sector) -> Result<(u64, usize), Error> {
+fn find(root: &Sector, name: ShortName) -> Result<(u64, usize), Error> {
     let mut found = None;
     for entry in root.chunks_exact(32) {
         if entry[0] == 0 {
             break;
         }
-        if entry[0] == 0xe5 || &entry[..11] != b"HELLO   TXT" {
+        if entry[0] == 0xe5 || entry[..11] != name.0 {
             continue;
         }
         let cluster = u64::from(word(entry, 26));
@@ -174,7 +218,7 @@ fn fat_entry(
 /// Select by GPT identifier and check the entire extent before the first
 /// read. Locations below are partition-relative until the call to read.
 pub fn access(
-    list_only: bool,
+    target: Option<ShortName>,
     entries: impl Iterator<Item = (u32, Guid, u64, u64)>,
     blocks: u64,
     emit: impl FnMut(&Line),
@@ -200,10 +244,10 @@ pub fn access(
     }
     get(ROOT, &mut sector)?;
     list(&sector, index, emit);
-    if list_only {
+    let Some(name) = target else {
         return Ok(None);
-    }
-    let (cluster, length) = find(&sector)?;
+    };
+    let (cluster, length) = find(&sector, name)?;
     // Validate the entire bounded chain in both FATs before reading data.
     let mut link = |at| {
         let a = fat_entry(1, at, &mut sector, &mut get)?;
@@ -227,9 +271,9 @@ pub fn access(
     };
 
     let mut line = Line::new("BISMUTH KERNEL FILE partition=");
-    line.push_decimal(index.into())
-        .push(" name=HELLO.TXT bytes=")
-        .push_decimal(length as u64);
+    line.push_decimal(index.into()).push(" name=");
+    name.write(&mut line);
+    line.push(" bytes=").push_decimal(length as u64);
     let mut hash = Fnv1a::new();
     let mut remaining = length;
     for at in core::iter::once(cluster).chain(tail) {
@@ -301,9 +345,17 @@ mod tests {
     }
 
     fn observe(disk: &[Sector], emit: impl FnMut(&Line)) -> (Result<String, Error>, Vec<u64>) {
+        selected(disk, b"HELLO.TXT", emit)
+    }
+
+    fn selected(
+        disk: &[Sector],
+        name: &[u8],
+        emit: impl FnMut(&Line),
+    ) -> (Result<String, Error>, Vec<u64>) {
         let mut reads = Vec::new();
         let result = access(
-            false,
+            Some(ShortName::parse(name).unwrap()),
             [(0, Guid::ZERO, 64, 575), PART].into_iter(),
             2048,
             emit,
@@ -318,12 +370,74 @@ mod tests {
     }
 
     #[test]
+    fn selected_name_uses_all_eleven_bytes_and_the_matching_data() {
+        let mut disk = image(19, 3, b"changed");
+        disk[7][96..107].copy_from_slice(b"REPORT_9DAT");
+        let (result, reads) = selected(&disk, b"REPORT_9.DAT", |_| {});
+        assert_eq!(
+            result.unwrap(),
+            "BISMUTH KERNEL FILE partition=1 name=REPORT_9.DAT bytes=7 text=\"changed\""
+        );
+        assert_eq!(reads, [576, 583, 577, 580, 601]);
+        for name in [b"REPORT_9.DAX", b"REPORT_8.DAT"] {
+            assert_eq!(
+                selected(&disk, name, |_| {}),
+                (Err(Error::Missing), vec![576, 583])
+            );
+        }
+        disk[7].copy_within(96..128, 128);
+        assert_eq!(
+            selected(&disk, b"REPORT_9.DAT", |_| {}).0,
+            Err(Error::Entry)
+        );
+        disk[7][96] = 0;
+        assert_eq!(
+            selected(&disk, b"REPORT_9.DAT", |_| {}).0,
+            Err(Error::Missing)
+        );
+        disk[7][96] = 0xe5;
+        disk[7][128] = 0xe5;
+        assert_eq!(
+            selected(&disk, b"REPORT_9.DAT", |_| {}).0,
+            Err(Error::Missing)
+        );
+    }
+
+    #[test]
+    fn renamed_two_cluster_file_keeps_length_chain_and_content_checks() {
+        let mut disk = chain(513);
+        let original = run(&disk).0.unwrap();
+        disk[7][..11].copy_from_slice(b"LOG        ");
+        let read = |disk: &[Sector]| selected(disk, b"LOG", |_| {}).0;
+        assert_eq!(read(&disk).unwrap(), original.replace("HELLO.TXT", "LOG"));
+        let refused = |error: Error| error.line(ShortName::parse(b"LOG")).as_str().to_owned();
+        disk[14][0] = 0;
+        assert_eq!(read(&disk), Err(Error::Text));
+        assert_eq!(
+            refused(Error::Text),
+            "BISMUTH KERNEL FILE ERROR: invalid LOG text"
+        );
+        disk[4][12] = 0;
+        assert_eq!(read(&disk), Err(Error::Chain));
+        assert_eq!(
+            refused(Error::Chain),
+            "BISMUTH KERNEL FILE ERROR: invalid LOG cluster chain"
+        );
+        disk[7][28..32].copy_from_slice(&1025u32.to_le_bytes());
+        assert_eq!(read(&disk), Err(Error::Entry));
+        assert_eq!(
+            refused(Error::Entry),
+            "BISMUTH KERNEL FILE ERROR: invalid LOG entry"
+        );
+    }
+
+    #[test]
     fn listing_stops_after_the_root_even_when_the_payload_is_invalid() {
         let disk = image(5, 0, &[0xff]);
         let mut lines = Vec::new();
         let mut reads = Vec::new();
         let result = access(
-            true,
+            None,
             [PART].into_iter(),
             1536,
             |line| lines.push(line.as_str().to_owned()),
@@ -455,7 +569,7 @@ mod tests {
         ] {
             assert_eq!(
                 access(
-                    false,
+                    ShortName::parse(b"HELLO.TXT"),
                     entries.into_iter(),
                     blocks,
                     |_| panic!("unexpected listing"),
@@ -484,7 +598,7 @@ mod tests {
         disk[7][0] = 0;
         assert_eq!(run(&disk), (Err(Error::Missing), vec![576, 583]));
         assert_eq!(
-            Error::Missing.line().as_str(),
+            Error::Missing.line(ShortName::parse(b"HELLO.TXT")).as_str(),
             "BISMUTH KERNEL FILE ERROR: HELLO.TXT not found"
         );
         disk[7].copy_within(32..64, 0);
@@ -623,7 +737,7 @@ mod tests {
             let mut calls = 0;
             let mut listing = Vec::new();
             let result = access(
-                false,
+                ShortName::parse(b"HELLO.TXT"),
                 [PART].into_iter(),
                 1536,
                 |line| listing.push(line.as_str().to_owned()),

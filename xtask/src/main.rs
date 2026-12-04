@@ -3939,7 +3939,8 @@ fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Optio
             line.starts_with("BISMUTH KERNEL DIR ")
                 || (scenario.name == file_image::CONSOLE
                     && (line.starts_with("BISMUTH KERNEL CONSOLE ")
-                        || line.starts_with("BISMUTH KERNEL FILE partition=")))
+                        || line.starts_with("BISMUTH KERNEL FILE partition=")
+                        || line.starts_with("BISMUTH KERNEL FILE ERROR:")))
         };
         let listed = serial
             .lines()
@@ -7925,10 +7926,12 @@ mod tests {
     fn console_boot_requires_one_complete_prompt_for_each_command() {
         use super::file_image::{COMMANDS, READY, prompted};
         assert_eq!(
-            COMMANDS,
+            COMMANDS.as_slice(),
             [
                 b"ls\n".as_slice(),
+                b"cat ../BAD\n",
                 b"cat EXTRA.BIN\n",
+                b"cat STALE.TXT\n",
                 b"cat HELLO.TXT\n",
                 b"exit\n"
             ]
@@ -7965,10 +7968,12 @@ mod tests {
         assert_eq!(run.contents.unwrap()(), ordinary[0].contents.unwrap()());
         let start = super::line_starting(&run, "BISMUTH KERNEL CONSOLE ").unwrap();
         let left = super::line_starting(&run, "BISMUTH KERNEL NVME LEFT ").unwrap();
-        assert!(run.lines[left].contains(" reads=18 kept=6;"));
+        assert!(run.lines[left].contains(" reads=25 kept=6;"));
         run.lines = run.lines[start..left].to_vec();
         let file =
             "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text=\"Hello from Bismuth!\"";
+        let extra = r#"BISMUTH KERNEL FILE partition=1 name=EXTRA.BIN bytes=7 text="Example""#;
+        let missing = "BISMUTH KERNEL FILE ERROR: STALE.TXT not found";
         let ready = "BISMUTH KERNEL CONSOLE ready";
         let good = [
             ready,
@@ -7977,6 +7982,10 @@ mod tests {
             "BISMUTH KERNEL DIR partition=1 files=2",
             ready,
             "BISMUTH KERNEL CONSOLE rejected",
+            ready,
+            extra,
+            ready,
+            missing,
             ready,
             file,
             ready,
@@ -7988,6 +7997,10 @@ mod tests {
             format!("{file}\n{good}"),
             format!("{good}\n{ready}"),
             good.replace("rejected", "exit"),
+            good.replace(extra, file),
+            good.replace(missing, extra),
+            good.replace("STALE.TXT", "HELLO.TXT"),
+            format!("{good}\n{missing}"),
             good.replacen(ready, "", 1),
             good.replace("bytes=7", "bytes=8"),
         ] {

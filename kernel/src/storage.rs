@@ -459,7 +459,7 @@ fn read_disk(
 
             // Every request starts from the saved GPT, never a previous
             // result. A failed device command disables the queues below.
-            let mut request = |list_only: bool| {
+            let mut request = |target: Option<crate::test_file::ShortName>| {
                 let result = test_file_access(
                     &mut read,
                     buffer,
@@ -469,9 +469,9 @@ fn read_disk(
                     config,
                     reached,
                     clock,
-                    list_only,
+                    target,
                     |line| {
-                        if list_only || !cfg!(feature = "nvme-test-console") {
+                        if target.is_none() || !cfg!(feature = "nvme-test-console") {
                             show(line);
                         }
                     },
@@ -479,12 +479,12 @@ fn read_disk(
                 match result {
                     Ok(Some(line)) => show(&line),
                     Ok(None) => {}
-                    Err(error) => show(&error.line()),
+                    Err(error) => show(&error.line(target)),
                 }
                 read.left == disk::Left::Io
             };
             #[cfg(not(feature = "nvme-test-console"))]
-            request(false);
+            request(crate::test_file::ShortName::parse(b"HELLO.TXT"));
             #[cfg(feature = "nvme-test-console")]
             crate::test_console::run(
                 clock.rate,
@@ -492,7 +492,10 @@ fn read_disk(
                 || clock.read(),
                 || serial.read_byte(),
                 |s| serial.write_serial(s),
-                |cmd| request(matches!(cmd, crate::test_console::Command::List)),
+                |cmd| match cmd {
+                    crate::test_console::Command::List => request(None),
+                    crate::test_console::Command::Cat(name) => request(Some(name)),
+                },
             );
         }
         io
@@ -567,7 +570,7 @@ fn test_file_access(
     config: &mut ecam::Config<'_>,
     reached: &Reached,
     clock: &Timekeeper,
-    list_only: bool,
+    target: Option<crate::test_file::ShortName>,
     show: impl FnMut(&crate::acpi::Line),
 ) -> Result<Option<crate::acpi::Line>, crate::test_file::Error> {
     use crate::test_file::{self, Error};
@@ -587,7 +590,7 @@ fn test_file_access(
         .map(|p| (p.index, p.unique_guid, p.first, p.last));
     let mut controller = Controller(&admin.registers);
     let capabilities = reached.values.capabilities;
-    let result = test_file::access(list_only, entries, ns.blocks, show, |start, sector| {
+    let result = test_file::access(target, entries, ns.blocks, show, |start, sector| {
         let command = Io::Read(Transfer {
             namespace: ns.id,
             start,
