@@ -691,11 +691,93 @@ impl Drop for CheckHelper {
     }
 }
 
-#[test]
-fn check_forwards_the_real_qemu_environment() {
+fn run_check_helper(command: &mut Command) -> (std::process::ExitStatus, String, String) {
     use std::io::Read;
     use std::time::{Duration, Instant};
 
+    let mut child = CheckHelper(command.spawn().expect("check helper starts"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "check helper timed out: {command:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    child
+        .0
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    (status, stdout, stderr)
+}
+
+#[test]
+#[ignore = "subprocess helper for the real boot rule"]
+fn boot_rule_helper() {
+    let exe = std::env::current_exe().unwrap();
+    // cargo() falls back to PATH if the variable is missing or not Unicode.
+    let cargo = std::env::var("CARGO").expect("explicit Unicode build program");
+    assert_eq!(PathBuf::from(cargo), exe.join("missing build program"));
+    assert_eq!(
+        std::env::var_os("BISMUTH_QEMU").as_deref(),
+        Some(exe.as_os_str())
+    );
+    assert!(crate::BOOT_WORKLOAD.get().is_none());
+    let Err(Stop::Failed(reason)) = run_rule(Rule::BootTest, &RULES) else {
+        panic!("the real boot rule did not report a build failure");
+    };
+    assert!(
+        reason.starts_with("could not start cargo build: "),
+        "{reason}"
+    );
+    println!("\nBISMUTH_BOOT_RULE_BUILD_FAILED");
+}
+
+#[test]
+fn boot_rule_propagates_the_first_build_failure() {
+    let exe = std::env::current_exe().unwrap();
+    // The executable is a file, so no program can be started below it.
+    // QEMU lookup succeeds, but the first build fails before a guest starts.
+    let (status, stdout, stderr) = run_check_helper(
+        Command::new(&exe)
+            .args([
+                "--exact",
+                "check_tests::boot_rule_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_QEMU", &exe)
+            .env("CARGO", exe.join("missing build program"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    assert!(status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line == "BISMUTH_BOOT_RULE_BUILD_FAILED"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn check_forwards_the_real_qemu_environment() {
     for (value, exit, verdict) in [
         (None, 3, "boot test NOT RUN: QEMU is not installed"),
         (Some(""), 3, "boot test NOT RUN: QEMU is not installed"),
@@ -722,34 +804,7 @@ fn check_forwards_the_real_qemu_environment() {
         if let Some(value) = value {
             command.env("BISMUTH_REQUIRE_QEMU", value);
         }
-        let mut child = CheckHelper(command.spawn().expect("check helper starts"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = child.0.try_wait().expect("check helper can be waited for") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "check helper timed out: {value:?}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let mut stdout = String::new();
-        child
-            .0
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
-        let mut stderr = String::new();
-        child
-            .0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
+        let (status, stdout, stderr) = run_check_helper(&mut command);
         assert_eq!(status.code(), Some(exit), "{value:?}: {stdout}\n{stderr}");
         assert!(stderr.is_empty(), "{value:?}: {stderr}");
         let lines: Vec<_> = stdout.lines().collect();
@@ -1156,6 +1211,102 @@ thread_local! {
     pub(super) static BOOT_COMMAND_OVERRIDE: RefCell<Option<Command>> = const { RefCell::new(None) };
     pub(super) static BOOT_REGISTERED_OBSERVER: RefCell<Option<BootRegisteredObserver>> =
         const { RefCell::new(None) };
+}
+
+const QUOTED_EXCEPTION: &str =
+    "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=23 text=\"!!!! X64 Exception Type\"";
+
+/// Give boot time to inspect the output while the native child is still live.
+/// Natural expiry prints a final line even if the runner misses a real report.
+#[test]
+#[ignore = "serial output stand-in for the firmware exception test"]
+fn firmware_serial_child() {
+    use std::io::Write;
+    use std::time::Duration;
+
+    let report = std::env::var("BISMUTH_SERIAL_REPORT").unwrap();
+    println!("\nBISMUTH BOOT OK\r\n{QUOTED_EXCEPTION}\r");
+    if report == "yes" {
+        print!("!!!! X64 Excep");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        print!("tion Type");
+    }
+    std::io::stdout().flush().unwrap();
+    std::thread::sleep(Duration::from_secs(if report == "yes" { 5 } else { 1 }));
+    println!("BISMUTH KERNEL OK");
+}
+
+#[test]
+fn boot_stops_only_on_a_firmware_exception_at_line_start() {
+    let mut scenario = Scenario::new("serial", None, QUOTED_EXCEPTION.into(), 0);
+    scenario.lines.push("BISMUTH KERNEL OK".into());
+    for report in ["no", "yes"] {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "check_tests::firmware_serial_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("BISMUTH_SERIAL_REPORT", report);
+        BOOT_COMMAND_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(command));
+        let result = crate::boot(
+            "unused",
+            None,
+            "unused",
+            None,
+            false,
+            false,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(crate::CHILDREN.list().is_empty());
+        let reason = crate::boot_failure(&scenario, result.status, &result.serial);
+        if report == "no" {
+            assert_eq!(reason, None, "{}", result.serial);
+            assert_eq!(result.status, Some(0));
+        } else {
+            assert_eq!(result.status, None);
+            assert!(
+                result.serial.ends_with("\n!!!! X64 Exception Type"),
+                "{}",
+                result.serial
+            );
+            assert_eq!(
+                reason.as_deref(),
+                Some(
+                    "the firmware reported a processor exception and QEMU was stopped: !!!! X64 Exception Type"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn firmware_exception_diagnostic_uses_the_first_report_line() {
+    let scenario = Scenario::new("serial", None, String::new(), 0);
+    let reason = |serial: &str| crate::boot_failure(&scenario, None, serial).unwrap();
+    for prefix in ["", "noise\n", "noise\r\n"] {
+        assert_eq!(
+            reason(&format!(
+                "{prefix}!!!! X64 Exception Type - first\r\n!!!! X64 Exception Type - second"
+            )),
+            "the firmware reported a processor exception and QEMU was stopped: !!!! X64 Exception Type - first"
+        );
+    }
+    for text in [
+        QUOTED_EXCEPTION,
+        " !!!! X64 Exception Type",
+        "noise\r!!!! X64 Exception Type",
+        "!!!! X64 Exception Typ",
+    ] {
+        assert!(reason(text).contains("did not exit"), "{text}");
+    }
 }
 
 /// Native stand-in for QEMU. Stdin is null in boot, so readiness and the

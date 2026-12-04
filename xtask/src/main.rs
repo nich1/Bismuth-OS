@@ -3085,23 +3085,8 @@ fn pci_scenario(
     Ok(scenario)
 }
 
-/// The scenarios that add devices to the machine, checked against what
-/// QEMU's monitor lists for it (`info pci`): an NVMe controller (class 01,
-/// subclass 08, interface 02) over a 1 MiB GPT image the test makes, and
-/// a USB controller, xHCI (0c, 03, 30), at the slots `pci/tests/data/qemu-q35.md`
-/// used, both on bus 0; and a PCI Express root port in slot 2 with a PCI
-/// Express to PCI bridge behind it and the USB controller behind that, so
-/// the walk follows a bridge and a bridge behind it, to buses 1 and 2. Bus
-/// 0's MiB fits in the device area's first last-level table; bus 1's
-/// crosses into a second, which bus 2's shares, so the three buses take one
-/// frame. Then a second host bridge (QEMU's `pxb-pcie`, `1b36:000b`, in
-/// slot 9) rooting bus 0x80, with a PCI Express root port there to bus
-/// 0x81 and an NVMe controller behind it, as QEMU's monitor lists them: the
-/// kernel cannot find root buses yet, so it names that host bridge on a
-/// line of its own and walks neither bus. Last, two sibling root ports
-/// with NVMe on the first bus and USB on the second. The address
-/// registers' addresses are any.
-fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
+/// The root-bus disk and USB controller, also used for the CMB refusal.
+fn pci_devices(kernel: &[u8]) -> Result<Scenario> {
     let image = format!("{SCENARIO_DISKS}/pci-devices.img");
     let nvme_drive = format!("if=none,id=nv0,format=raw,file={image}");
     let mut devices = pci_scenario(
@@ -3132,6 +3117,106 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
     with_nvme(&mut devices, true, 1, 0)?;
     devices.image = Some(image);
     devices.contents = Some(gpt_image::image);
+    Ok(devices)
+}
+
+/// Identify the controller normally, then refuse the namespace before
+/// creating an I/O queue. The 512-byte GPT image must never be parsed.
+fn nvme_1k(kernel: &[u8]) -> Result<Scenario> {
+    let mut run = pci_devices(kernel)?;
+    run.name = "nvme-1k";
+    let image = format!("{SCENARIO_DISKS}/nvme-1k.img");
+    for arg in &mut run.devices {
+        if arg.starts_with("if=none,id=nv0,") {
+            *arg = format!("if=none,id=nv0,format=raw,readonly=on,file={image}");
+        } else if arg.starts_with("nvme,") {
+            *arg = arg.replace(
+                "logical_block_size=512",
+                "logical_block_size=1024,physical_block_size=1024",
+            );
+        }
+    }
+    run.image = Some(image);
+    let namespace = line_starting(&run, "BISMUTH KERNEL NVME NAMESPACE ")?;
+    let screen = line_starting(&run, "BISMUTH KERNEL SCREEN ")?;
+    run.lines[screen] = screen_line(
+        device_area_before_screen(true, 1) + QEMU_NVME_BYTES,
+        TABLE_FRAMES_TAKEN + NVME_ADMIN_FRAMES,
+    );
+    run.lines.splice(namespace..screen, [
+        "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 its blocks are 1024 bytes, not 512 or 4096, which the kernel reads".into(),
+        "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its admin queues, no I/O queue".into(),
+    ]);
+    run.absent_prefixes = &[
+        "BISMUTH KERNEL NVME NAMESPACE 0000:",
+        "BISMUTH KERNEL NVME IO",
+        "BISMUTH KERNEL GPT",
+    ];
+    Ok(run)
+}
+
+/// Advertise a controller memory buffer and attach the GPT disk read-only.
+/// After reset the driver refuses to start its own queues.
+fn nvme_cmb(kernel: &[u8]) -> Result<Scenario> {
+    let mut run = pci_devices(kernel)?;
+    run.name = "nvme-cmb";
+    let image = format!("{SCENARIO_DISKS}/nvme-cmb.img");
+    for arg in &mut run.devices {
+        if arg.starts_with("if=none,id=nv0,") {
+            *arg = format!("if=none,id=nv0,format=raw,readonly=on,file={image}");
+        } else if arg.starts_with("nvme,") {
+            arg.push_str(",cmb_size_mb=1");
+        }
+    }
+    run.image = Some(image);
+    let pci = line_starting(&run, "BISMUTH KERNEL PCI 0000:00:05.0 ")?;
+    run.lines[pci].push_str(" bar2=m64p:[hex]");
+    let enable = line_starting(&run, "BISMUTH KERNEL NVME ENABLE ")?;
+    let screen = line_starting(&run, "BISMUTH KERNEL SCREEN ")?;
+    // Three frames were lent before the refusal. No I/O frames were taken.
+    run.lines[screen] = screen_line(
+        device_area_before_screen(true, 1) + QEMU_NVME_BYTES,
+        TABLE_FRAMES_TAKEN + NVME_ADMIN_FRAMES,
+    );
+    run.lines.splice(
+        enable..screen,
+        [
+            "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 it has a controller memory buffer \
+             a reset may leave enabled, so it is not brought up; left disabled, bus mastering off, \
+             as the reset left it"
+                .into(),
+        ],
+    );
+    run.absent_prefixes = &[
+        "BISMUTH KERNEL NVME ENABLE 0000:",
+        "BISMUTH KERNEL NVME IDENTIFY",
+        "BISMUTH KERNEL NVME NAMESPACE",
+        "BISMUTH KERNEL NVME IO",
+        "BISMUTH KERNEL GPT",
+        "BISMUTH KERNEL NVME LEFT",
+    ];
+    Ok(run)
+}
+
+/// The scenarios that add devices to the machine, checked against what
+/// QEMU's monitor lists for it (`info pci`): an NVMe controller (class 01,
+/// subclass 08, interface 02) over a 1 MiB GPT image the test makes, and
+/// a USB controller, xHCI (0c, 03, 30), at the slots `pci/tests/data/qemu-q35.md`
+/// used, both on bus 0; and a PCI Express root port in slot 2 with a PCI
+/// Express to PCI bridge behind it and the USB controller behind that, so
+/// the walk follows a bridge and a bridge behind it, to buses 1 and 2. Bus
+/// 0's MiB fits in the device area's first last-level table; bus 1's
+/// crosses into a second, which bus 2's shares, so the three buses take one
+/// frame. Then a second host bridge (QEMU's `pxb-pcie`, `1b36:000b`, in
+/// slot 9) rooting bus 0x80, with a PCI Express root port there to bus
+/// 0x81 and an NVMe controller behind it, as QEMU's monitor lists them: the
+/// kernel cannot find root buses yet, so it names that host bridge on a
+/// line of its own and walks neither bus. Then two sibling root ports
+/// with NVMe on the first and USB on the second, and finally the root-bus
+/// controller with a memory buffer. The address
+/// registers' addresses are any.
+fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
+    let devices = pci_devices(kernel)?;
     let bridge = pci_scenario(
         "pci-bridge",
         kernel,
@@ -3187,7 +3272,14 @@ fn pci_scenarios(kernel: &[u8]) -> Result<Vec<Scenario>> {
         0,
     )?;
     host.image = Some(host_image);
-    Ok(vec![devices, bridge, host, nvme_middle_bus(kernel)?])
+    Ok(vec![
+        devices,
+        bridge,
+        host,
+        nvme_middle_bus(kernel)?,
+        nvme_cmb(kernel)?,
+        nvme_1k(kernel)?,
+    ])
 }
 
 /// Walk the USB controller on bus two last. The driver must still reach
@@ -3604,6 +3696,8 @@ fn run_scenarios(
                 | "nvme-file-bad-primary"
                 | "nvme-file-bad-backup"
                 | "nvme-middle-bus"
+                | "nvme-cmb"
+                | "nvme-1k"
         ) {
             let path = scenario
                 .image
@@ -3780,17 +3874,22 @@ fn scenario_disk(scenario: &Scenario) -> Result<String> {
 /// kernel, before it stops the processor for good.
 const FIRMWARE_EXCEPTION: &str = "!!!! X64 Exception Type";
 
+/// The processor may already have stopped, so the last line need not
+/// have a newline. The marker in the middle of a line is ordinary text.
+fn firmware_exception(serial: &[u8]) -> Option<&[u8]> {
+    serial
+        .split(|&byte| byte == b'\n')
+        .find(|line| line.starts_with(FIRMWARE_EXCEPTION.as_bytes()))
+}
+
 /// Says why a boot that ended with exit code `status` (`None` for a hang)
 /// and printed `serial` does not meet `scenario`, or `None` if it does.
 fn boot_failure(scenario: &Scenario, status: Option<i32>, serial: &str) -> Option<String> {
     let Some(code) = status else {
-        if let Some(line) = serial
-            .lines()
-            .find(|line| line.contains(FIRMWARE_EXCEPTION))
-        {
+        if let Some(line) = firmware_exception(serial.as_bytes()) {
             return Some(format!(
                 "the firmware reported a processor exception and QEMU was stopped: {}",
-                line.trim()
+                String::from_utf8_lossy(line).trim_end()
             ));
         }
         return Some(format!(
@@ -3979,11 +4078,9 @@ fn boot(
         })
     };
     let faulted = || {
-        captured.lock().is_ok_and(|bytes| {
-            bytes
-                .windows(FIRMWARE_EXCEPTION.len())
-                .any(|window| window == FIRMWARE_EXCEPTION.as_bytes())
-        })
+        captured
+            .lock()
+            .is_ok_and(|bytes| firmware_exception(&bytes).is_some())
     };
 
     let mut monitor = match &listener {
@@ -6558,6 +6655,124 @@ mod tests {
     }
 
     #[test]
+    fn nvme_1k_refuses_the_namespace_after_identifying_the_controller() {
+        let cases = pci_scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|r| r.name == "nvme-1k")
+            .expect("missing namespace refusal boot");
+        assert_eq!(run.exit_code, KERNEL_SUCCESS_EXIT);
+        assert_eq!(
+            run.devices,
+            [
+                "-device",
+                "qemu-xhci,addr=0x4",
+                "-drive",
+                "if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-1k.img",
+                "-device",
+                "nvme,serial=bismuth0,mdts=7,logical_block_size=1024,physical_block_size=1024,drive=nv0,addr=0x5",
+            ]
+        );
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-1k.img")
+        );
+        assert_eq!(run.contents.unwrap()(), crate::gpt_image::image());
+        let ordinary = &cases[0].lines;
+        let at = super::line_starting(&cases[0], "BISMUTH KERNEL NVME NAMESPACE ").unwrap();
+        let screen = super::line_starting(&cases[0], "BISMUTH KERNEL SCREEN ").unwrap();
+        assert_eq!(run.lines[..at], ordinary[..at]);
+        assert_eq!(run.lines[at - 1], super::NVME_IDENTIFY);
+        let refusal = "BISMUTH KERNEL NVME NAMESPACE ERROR: 0000:00:05.0 its blocks are 1024 bytes, not 512 or 4096, which the kernel reads";
+        let left = "BISMUTH KERNEL NVME LEFT 0000:00:05.0 reads=0 kept=3; left enabled with its admin queues, no I/O queue";
+        assert_eq!(run.lines[at..at + 2], [refusal, left]);
+        assert_eq!(
+            run.lines[at + 2],
+            ordinary[screen].replace("inuse+12]", "inuse+9]")
+        );
+        assert_eq!(run.lines[at + 3..], ordinary[screen + 1..]);
+        let mut check = Scenario::new("namespace", None, String::new(), 65);
+        check.lines = run.lines[at..at + 2].to_vec();
+        check.absent_prefixes = run.absent_prefixes;
+        let good = format!("{refusal}\n{left}\n");
+        assert_eq!(super::boot_failure(&check, Some(65), &good), None);
+        for bad in [
+            format!("{left}\n"),
+            format!("{left}\n{refusal}\n"),
+            good.replace("1024 bytes", "2048 bytes"),
+            good.replace("reads=0", "reads=1"),
+            good.replace("kept=3", "kept=6"),
+            good.replace("no I/O queue", "I/O queue pair 1"),
+            format!("{good}BISMUTH KERNEL NVME IO ERROR: failed\n"),
+            format!("{good}BISMUTH KERNEL GPT ERROR: block-size\n"),
+        ] {
+            assert!(
+                super::boot_failure(&check, Some(65), &bad).is_some(),
+                "{bad}"
+            );
+        }
+        for unexpected in &ordinary[at..screen - 1] {
+            let bad = format!("{good}{unexpected}\n");
+            assert!(
+                super::boot_failure(&check, Some(65), &bad).is_some(),
+                "{unexpected}"
+            );
+        }
+    }
+
+    #[test]
+    fn nvme_cmb_refuses_after_reset_and_never_reports_a_disk_read() {
+        let cases = pci_scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|r| r.name == "nvme-cmb")
+            .expect("missing CMB refusal boot");
+        assert_eq!(
+            run.devices,
+            [
+                "-device",
+                "qemu-xhci,addr=0x4",
+                "-drive",
+                "if=none,id=nv0,format=raw,readonly=on,file=target/boot-scenarios/nvme-cmb.img",
+                "-device",
+                "nvme,serial=bismuth0,mdts=7,logical_block_size=512,drive=nv0,addr=0x5,cmb_size_mb=1",
+            ]
+        );
+        assert_eq!(
+            run.image.as_deref(),
+            Some("target/boot-scenarios/nvme-cmb.img")
+        );
+        assert_eq!(run.contents.unwrap()(), crate::gpt_image::image());
+        let ordinary = &cases[0].lines;
+        assert_eq!(run.lines[..27], ordinary[..27]);
+        assert_eq!(run.lines[27], format!("{} bar2=m64p:[hex]", ordinary[27]));
+        assert_eq!(run.lines[28..34], ordinary[28..34]);
+        assert_eq!(run.lines[35], ordinary[43].replace("inuse+12]", "inuse+9]"));
+        assert_eq!(run.lines[36..], ordinary[44..]);
+        let refusal = "BISMUTH KERNEL NVME ENABLE ERROR: 0000:00:05.0 it has a controller memory buffer a reset may leave enabled, so it is not brought up; left disabled, bus mastering off, as the reset left it";
+        assert_eq!(run.lines[34], refusal);
+        let mut check = Scenario::new("cmb", None, String::new(), 65);
+        check.lines = run.lines[33..35].to_vec();
+        check.absent_prefixes = run.absent_prefixes;
+        let reset = "BISMUTH KERNEL NVME RESET 0000:00:05.0 was-enabled=1 was-ready=1 wrote=1 enabled=0 ready=0 fatal=0 waited=6us was-master=1 master=0 command=0x3";
+        let good = format!("{reset}\n{refusal}\n");
+        assert_eq!(super::boot_failure(&check, Some(65), &good), None);
+        for bad in [
+            format!("{refusal}\n"),
+            format!("{reset}\n"),
+            format!("{refusal}\n{reset}\n"),
+        ] {
+            assert!(super::boot_failure(&check, Some(65), &bad).is_some());
+        }
+        for unexpected in &ordinary[34..43] {
+            assert!(
+                super::boot_failure(&check, Some(65), &format!("{good}{unexpected}\n")).is_some(),
+                "{unexpected}"
+            );
+        }
+    }
+
+    #[test]
     fn pci_middle_bus_keeps_the_nvme_address_after_walking_usb() {
         let cases = pci_scenarios(&two_segment_kernel()).unwrap();
         let run = cases
@@ -6628,7 +6843,9 @@ mod tests {
                 "pci-devices",
                 "pci-bridge",
                 "pci-host-bridge",
-                "nvme-middle-bus"
+                "nvme-middle-bus",
+                "nvme-cmb",
+                "nvme-1k"
             ]
         );
         let (devices, bridge, host) = (&all[0], &all[1], &all[2]);
@@ -7511,7 +7728,11 @@ mod tests {
             super::file_image::scenarios(&kernel)
                 .unwrap()
                 .into_iter()
-                .chain([super::nvme_middle_bus(&kernel).unwrap()])
+                .chain([
+                    super::nvme_middle_bus(&kernel).unwrap(),
+                    super::nvme_cmb(&kernel).unwrap(),
+                    super::nvme_1k(&kernel).unwrap(),
+                ])
         };
         #[derive(Clone, Copy)]
         enum Disk {
