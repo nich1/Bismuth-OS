@@ -776,6 +776,14 @@ cleanup, which cannot supply the waited killed-child proof. This covers the real
 host test build, not the production abort profile, actual `boot()` child
 registration, or a real QEMU hang.
 
+A native child writes a quoted firmware exception marker in a file
+message and stays alive briefly. The boot loop must let it finish. In a
+second run the child also writes a real report prefix in two pieces
+after a newline. The runner must stop it without waiting for a final
+newline, identify the report instead of the quotation and leave no
+registered child. Only the start of the stream and the byte after LF
+start a line. A carriage return alone does not.
+
 A bounded subprocess calls actual `boot()` with only command preparation
 replaced by a test-only, thread-local override. It starts one exact ignored
 native test helper, whose readiness file names its PID, and observes that
