@@ -59,7 +59,7 @@ The `top-page` scenario puts one byte of zero-filled memory on the last
 page of the address range. The ELF reader accepts the file, then the
 placement check refuses the last segment for using that page.
 
-The six `nvme-test-file` boots use read-only copies of the
+The seven `nvme-test-file` boots use read-only copies of the
 synthetic 1 MiB disk. The host writes a controlled FAT12 volume at LBA
 576. Its root is at 583. The first boot lists `HELLO.TXT` (19 bytes) and
 `EXTRA.BIN` (7 bytes) in slot order, skipping a deleted slot between them
@@ -76,9 +76,9 @@ the GPT's eleven (volume header, directory, both FAT entries and data).
 The third stops after the directory. The host tests check absolute byte
 offsets without calling the kernel reader. The volume is attached
 read-only and the ordinary kernel has no file test enabled. After each
-of the six boots the runner compares the whole image with the generated
+of the seven boots the runner compares the whole image with the generated
 bytes before checking the serial output. A host test runs this loop with
-private copies of all six images, the middle-bus disk and both refusal
+private copies of all seven images, the middle-bus disk and both refusal
 disks below. It substitutes
 the boot operation to check that unchanged disks pass and a one-byte
 change stops the loop, even when the serial output is also wrong.
@@ -97,6 +97,16 @@ reads. The file test requires both copies to be sound, so it refuses the
 volume before reading the file system. The test requires the refusal,
 no payload, six frames kept and the queues still enabled. It compares
 each image after the boot with the bytes written before it.
+
+The seventh, `nvme-file-chain`, puts 504 copies of `A` and `Bismuth `
+in cluster 5 (LBA 587) and `on disk!` in cluster 19 (LBA 601). The
+next sector after the first contains `not here`. Bytes after the last
+eight in cluster 19 are 0xff. The expected 64-bit FNV-1a checksum
+covers exactly 520 bytes in file order. The test pins that value
+independently of the kernel. It requires 19 reads: eleven for GPT, two
+for the volume header and root, four for the two links in both FATs
+and two for the data. The checksum demonstrates the contents and
+does not authenticate them.
 
 `nvme-middle-bus` requires the driver to reach the earlier NVMe controller
 through its own bus mapping after walking the USB bus. The test checks
@@ -118,7 +128,7 @@ requires the refusal, zero completed reads and no GPT or I/O queue line.
 The ordinary GPT bytes are for 512-byte blocks. The test compares the
 read-only image after boot without expecting the kernel to parse it.
 
-There are sixty-seven scenarios: the fifty-five rows of the table in
+There are sixty-eight scenarios: the fifty-six rows of the table in
 `docs/boot.md`, "How it is tested", and the twelve fault scenarios after
 it. The boot test fails before it boots if this count, or the one in
 `docs/boot.md`, is not the number it runs, and after, if the stack
@@ -137,7 +147,7 @@ interval timer, one that
 lists a damaged copy of the MADT before the good one, which it skips
 before reading the good one, one whose table of tables names nine tables
 the kernel may not read, of which it prints eight skip lines and then
-the count of the rest, sixteen with devices added
+the count of the rest, seventeen with devices added
 to the machine (an
 NVMe and a USB controller, the NVMe controller's disk a partition table
 the test writes; the same with the frames the NVMe driver
@@ -145,7 +155,7 @@ takes next filled first with a stale completion queue's entries, by the
 kernel's `nvme-stale-frames` feature; the same with the table's primary
 header damaged, so the kernel uses the backup, and with a blank disk,
 both read-only; the independent `sfdisk` image on 4096-byte blocks,
-also read-only; the six read-only file tests above; a USB controller behind a bridge
+also read-only; the seven read-only file tests above; a USB controller behind a bridge
 behind a root port; a second host bridge with a root port and an NVMe
 controller on the buses it roots; two sibling root ports with a read-only
 NVMe disk on bus 01 and USB on bus 02; a root-bus controller with a

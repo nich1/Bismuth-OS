@@ -3695,6 +3695,7 @@ fn run_scenarios(
                 | "nvme-file-error"
                 | "nvme-file-bad-primary"
                 | "nvme-file-bad-backup"
+                | "nvme-file-chain"
                 | "nvme-middle-bus"
                 | "nvme-cmb"
                 | "nvme-1k"
@@ -7891,7 +7892,13 @@ mod tests {
             "BISMUTH KERNEL DIR partition=1 files=1",
         ];
         let empty = ["BISMUTH KERNEL DIR partition=1 files=0"];
-        for (run, expected) in cases.iter().zip([&two[..], &moved, &empty, &two, &[], &[]]) {
+        let chain = [
+            "BISMUTH KERNEL DIR HELLO.TXT bytes=520",
+            "BISMUTH KERNEL DIR partition=1 files=1",
+        ];
+        let expected_lines = [&two[..], &moved, &empty, &two, &[], &[], &chain];
+        assert_eq!(cases.len(), expected_lines.len());
+        for (run, expected) in cases.iter().zip(expected_lines) {
             let file = super::line_starting(run, "BISMUTH KERNEL NVME LEFT ").unwrap() - 1;
             let start = file - expected.len();
             assert!(
@@ -7910,6 +7917,30 @@ mod tests {
                 assert!(crate::boot_failure(&check, Some(65), &duplicate).is_some());
             }
         }
+    }
+
+    #[test]
+    fn file_image_chain_crosses_the_gap_and_stops_at_the_declared_length() {
+        let cases = super::file_image::scenarios(&two_segment_kernel()).unwrap();
+        let run = cases
+            .iter()
+            .find(|case| case.name == "nvme-file-chain")
+            .unwrap();
+        let disk = run.contents.unwrap()();
+        let root = &disk[583 * 512..584 * 512];
+        assert_eq!(&root[..12], b"HELLO   TXT\x20");
+        assert_eq!(&root[26..33], &[5, 0, 8, 2, 0, 0, 0]);
+        for fat in [577 * 512, 580 * 512] {
+            assert_eq!(&disk[fat + 7..fat + 9], &[0x30, 0x01]);
+            assert_eq!(&disk[fat + 28..fat + 30], &[0xf0, 0xff]);
+        }
+        let first = &disk[587 * 512..588 * 512];
+        assert_eq!(&first[..504], &[b'A'; 504]);
+        assert_eq!(&first[504..], b"Bismuth ");
+        assert_eq!(&disk[588 * 512..588 * 512 + 8], b"not here");
+        let last = &disk[601 * 512..602 * 512];
+        assert_eq!(&last[..8], b"on disk!");
+        assert_eq!(&last[8..], &[0xff; 504]);
     }
 
     #[test]
@@ -7940,6 +7971,14 @@ mod tests {
                 &b"\0"[..],
                 "BISMUTH KERNEL FILE ERROR: HELLO.TXT not found",
                 13,
+            ),
+            (
+                &cases[6],
+                "nvme-file-chain",
+                601,
+                &b"on disk!"[..],
+                "BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=520 fnv1a=0xb2c5e95ad97d56f8",
+                19,
             ),
         ] {
             assert_eq!(run.name, name);

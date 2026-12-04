@@ -3418,10 +3418,22 @@ visible. Only the test kernel emits these lines.
 For the separate payload read, the reader looks
 for the exact short name `HELLO   TXT`, stops at the end of the directory,
 skips deleted entries and refuses a duplicate. It accepts only the
-fixture's archive attribute, a single data cluster and 1 to 64 printable
-ASCII bytes without a double quote. Both packed 12-bit FAT entries must
-agree on an end marker. No chain is followed. The reader checks the
-fields it relies on, not every byte or every other file's allocation.
+fixture's archive attribute and 1 to 1024 printable ASCII bytes without
+a double quote. Up to 512 bytes require one data cluster. Longer files
+require a distinct second data cluster inside the partition. The reader
+checks that both FAT copies agree on every link and the final end marker
+before reading either data sector. It checks the fields it relies on,
+not every byte or every other file's allocation.
+
+The reader quotes up to 64 bytes. For longer files it reuses one sector
+buffer and computes FNV-1a over exactly the declared bytes in chain order.
+The checksum demonstrates the contents without filling the early screen
+buffer. It does not authenticate the file. On `nvme-file-chain` the
+reader follows cluster 5 to 19 and completes 19 disk reads in all.
+
+```text
+BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=520 fnv1a=0xb2c5e95ad97d56f8
+```
 
 The payload line on `nvme-file` is
 `BISMUTH KERNEL FILE partition=1 name=HELLO.TXT bytes=19 text="Hello from Bismuth!"`.
