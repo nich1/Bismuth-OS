@@ -2294,7 +2294,7 @@ prints, after its own line,
 
 `BISMUTH KERNEL PCI NOT KEPT functions=<n> buses=<n>: the walk keeps the first 64 functions and the first 32 buses' mappings`
 
-which no machine the boot test runs reaches (QEMU's have at most eight
+which no machine the boot test runs reaches (QEMU's have at most nine
 functions and three buses); its counts are tested on the development
 machine. A function the walk skipped is not kept: a bridge it did not
 follow, or a function whose address registers the reader refused, which

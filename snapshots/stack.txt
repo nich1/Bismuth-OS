@@ -57,6 +57,7 @@ scenario no-execute: none
 scenario no-hpet: all
 scenario normal: all
 scenario nvme-4k: all
+scenario nvme-cmb: all
 scenario nvme-file: all
 scenario nvme-file-bad-backup: all
 scenario nvme-file-bad-primary: all
